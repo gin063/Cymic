@@ -1,0 +1,262 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
+use rustfft::{num_complex::Complex, FftPlanner};
+use serde::Serialize;
+use std::f32::consts::PI;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+
+const FFT_SIZE: usize = 2048;
+const BAND_COUNT: usize = 32;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpectrumPayload {
+    pub bins: Vec<f32>,
+    pub bass_energy: f32,
+    pub overall_energy: f32,
+}
+
+fn push_mono_samples(ring: &Arc<Mutex<Vec<f32>>>, mono_iter: impl ExactSizeIterator<Item = f32>) {
+    if let Ok(mut buf) = ring.try_lock() {
+        let count = mono_iter.len();
+        if count >= FFT_SIZE {
+            let skip = count - FFT_SIZE;
+            for (i, sample) in mono_iter.skip(skip).enumerate() {
+                buf[i] = sample;
+            }
+        } else if count > 0 {
+            buf.rotate_left(count);
+            let offset = FFT_SIZE - count;
+            for (i, sample) in mono_iter.enumerate() {
+                buf[offset + i] = sample;
+            }
+        }
+    }
+}
+
+/// Precomputes exact musical logarithmic FFT bin ranges spanning 55 Hz .. 11,500 Hz
+/// so lows (left), vocals/mids (center), and highs/cymbals (right) distribute evenly across all 32 bands.
+fn build_musical_band_ranges(sample_rate: f32) -> Vec<(usize, usize)> {
+    let nyquist = (sample_rate * 0.5).max(12_000.0);
+    let f_min = 55.0_f32;
+    let f_max = 11_500.0_f32.min(nyquist * 0.92);
+    let bin_hz = sample_rate / FFT_SIZE as f32;
+    let half = FFT_SIZE / 2;
+
+    let mut ranges = Vec::with_capacity(BAND_COUNT);
+    let mut prev_end = 1usize;
+
+    for b in 0..BAND_COUNT {
+        let t0 = b as f32 / BAND_COUNT as f32;
+        let t1 = (b + 1) as f32 / BAND_COUNT as f32;
+        let freq0 = f_min * (f_max / f_min).powf(t0);
+        let freq1 = f_min * (f_max / f_min).powf(t1);
+
+        let start = ((freq0 / bin_hz).floor() as usize).max(prev_end).min(half - 1);
+        let end = ((freq1 / bin_hz).ceil() as usize)
+            .max(start + 1)
+            .min(half);
+        ranges.push((start, end));
+        prev_end = start.max(1);
+    }
+    ranges
+}
+
+/// Captures system playback audio via WASAPI Loopback (`cpal`) supporting F32/I16/U16 devices
+/// and emits 32 musically balanced logarithmic FFT bands at ~60fps with smooth studio AGC.
+pub fn spawn_audio_spectrum_worker(app: AppHandle) {
+    std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return;
+        };
+        let Ok(supported_cfg) = device.default_output_config() else {
+            return;
+        };
+
+        let sample_rate = supported_cfg.sample_rate().0 as f32;
+        let ring = Arc::new(Mutex::new(vec![0.0f32; FFT_SIZE]));
+        let channels = (supported_cfg.channels() as usize).max(1);
+        let sample_format = supported_cfg.sample_format();
+        let stream_cfg: cpal::StreamConfig = supported_cfg.into();
+
+        let ring_w = Arc::clone(&ring);
+        let stream_res = match sample_format {
+            SampleFormat::F32 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let frames = data.len() / channels;
+                    // Mix stereo to mono so panned instruments on L or R always register cleanly
+                    push_mono_samples(
+                        &ring_w,
+                        (0..frames).map(|f| {
+                            let base = f * channels;
+                            if channels >= 2 {
+                                0.5 * (data[base] + data[base + 1])
+                            } else {
+                                data[base]
+                            }
+                        }),
+                    );
+                },
+                |_| {},
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let frames = data.len() / channels;
+                    push_mono_samples(
+                        &ring_w,
+                        (0..frames).map(|f| {
+                            let base = f * channels;
+                            let inv = 1.0 / i16::MAX as f32;
+                            if channels >= 2 {
+                                0.5 * (data[base] as f32 + data[base + 1] as f32) * inv
+                            } else {
+                                data[base] as f32 * inv
+                            }
+                        }),
+                    );
+                },
+                |_| {},
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let frames = data.len() / channels;
+                    push_mono_samples(
+                        &ring_w,
+                        (0..frames).map(|f| {
+                            let base = f * channels;
+                            let norm = |s: u16| (s as f32 / u16::MAX as f32) * 2.0 - 1.0;
+                            if channels >= 2 {
+                                0.5 * (norm(data[base]) + norm(data[base + 1]))
+                            } else {
+                                norm(data[base])
+                            }
+                        }),
+                    );
+                },
+                |_| {},
+                None,
+            ),
+            _ => return,
+        };
+
+        let Ok(stream) = stream_res else {
+            return;
+        };
+        if stream.play().is_err() {
+            return;
+        }
+
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let hann: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+            .collect();
+        let band_ranges = build_musical_band_ranges(sample_rate);
+
+        let mut smoothed = vec![0.0f32; BAND_COUNT];
+        let mut raw_bands = vec![0.0f32; BAND_COUNT];
+        let mut spatial = vec![0.0f32; BAND_COUNT];
+        let mut complex_buf = vec![Complex { re: 0.0f32, im: 0.0f32 }; FFT_SIZE];
+        let mut agc_peak: f32 = 0.08;
+
+        loop {
+            std::thread::sleep(Duration::from_millis(16));
+
+            {
+                let Ok(samples) = ring.lock() else { continue };
+                for i in 0..FFT_SIZE {
+                    complex_buf[i] = Complex {
+                        re: samples[i] * hann[i],
+                        im: 0.0,
+                    };
+                }
+            }
+
+            fft.process(&mut complex_buf);
+
+            let mut frame_max = 0.0f32;
+            let norm_div = FFT_SIZE as f32 * 0.22;
+
+            for (band, &(start, end)) in band_ranges.iter().enumerate() {
+                // RMS-weighted peak blend inside each musical band for smooth, rich density
+                let mut sum_sq = 0.0f32;
+                let mut peak = 0.0f32;
+                let n = (end - start).max(1) as f32;
+                for k in start..end {
+                    let mag = complex_buf[k].norm() / norm_div;
+                    sum_sq += mag * mag;
+                    if mag > peak {
+                        peak = mag;
+                    }
+                }
+                let rms = (sum_sq / n).sqrt();
+                let energy = peak * 0.65 + rms * 0.35;
+
+                // Pink-noise musical tilt compensation (+10..12 dB rise from bass to treble)
+                // so mids and crisp highs dance evenly alongside low-end bass kicks
+                let ratio = band as f32 / (BAND_COUNT - 1) as f32;
+                let tilt = 0.68 + 2.4 * ratio.powf(1.25);
+                let weighted = energy * tilt;
+
+                raw_bands[band] = weighted;
+                if weighted > frame_max {
+                    frame_max = weighted;
+                }
+            }
+
+            // Subtle 3-tap spatial smoothing keeps visual contour cohesive without muddying peaks
+            for b in 0..BAND_COUNT {
+                let left = raw_bands[b.saturating_sub(1)];
+                let mid = raw_bands[b];
+                let right = raw_bands[(b + 1).min(BAND_COUNT - 1)];
+                spatial[b] = left * 0.16 + mid * 0.68 + right * 0.16;
+            }
+
+            // Smooth studio AGC with clean silence gate
+            if frame_max > 0.0022 {
+                if frame_max > agc_peak {
+                    agc_peak += (frame_max - agc_peak) * 0.26;
+                } else {
+                    agc_peak = (agc_peak * 0.992).max(frame_max).max(0.012);
+                }
+            } else {
+                agc_peak = (agc_peak * 0.985).max(0.025);
+            }
+
+            let mut sum = 0.0f32;
+            let mut bass_sum = 0.0f32;
+
+            for band in 0..BAND_COUNT {
+                let target = if frame_max <= 0.0022 {
+                    0.0
+                } else {
+                    let norm = (spatial[band] / agc_peak.max(0.012)).clamp(0.0, 1.5);
+                    // Perceptual compression curve: lively dynamics across lows, mids, and highs
+                    (norm.powf(0.68) * 0.96).clamp(0.0, 1.0)
+                };
+
+                let alpha = if target > smoothed[band] { 0.62 } else { 0.24 };
+                smoothed[band] += (target - smoothed[band]) * alpha;
+
+                sum += smoothed[band];
+                if band < 6 {
+                    bass_sum += smoothed[band];
+                }
+            }
+
+            let payload = SpectrumPayload {
+                bins: smoothed.clone(),
+                bass_energy: (bass_sum / 6.0).clamp(0.0, 1.0),
+                overall_energy: (sum / BAND_COUNT as f32).clamp(0.0, 1.0),
+            };
+            let _ = app.emit("media://spectrum", payload);
+        }
+    });
+}

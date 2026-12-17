@@ -1,0 +1,416 @@
+use crate::audio_vol;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::AppHandle;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaStatePayload {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_data_uri: Option<String>,
+    pub is_playing: bool,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub source_app: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub repeat_mode: String, // "off" | "context" | "track"
+}
+
+impl Default for MediaStatePayload {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            cover_data_uri: None,
+            is_playing: false,
+            position_sec: 0.0,
+            duration_sec: 1.0,
+            source_app: "Spotify".to_string(),
+            volume: 1.0,
+            muted: false,
+            shuffle: false,
+            repeat_mode: "off".to_string(),
+        }
+    }
+}
+
+pub struct SmtcController {
+    latest: Arc<Mutex<Option<MediaStatePayload>>>,
+    spotify_only: Arc<AtomicBool>,
+}
+
+impl SmtcController {
+    pub fn new() -> Self {
+        Self {
+            latest: Arc::new(Mutex::new(None)),
+            spotify_only: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn latest_state(&self) -> Option<MediaStatePayload> {
+        self.latest.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn current_source_hint(&self) -> String {
+        self.latest_state()
+            .map(|s| s.source_app)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Spotify".to_string())
+    }
+
+    pub fn set_spotify_only(&self, only: bool) {
+        self.spotify_only.store(only, Ordering::Relaxed);
+    }
+
+    pub fn is_spotify_only(&self) -> bool {
+        self.spotify_only.load(Ordering::Relaxed)
+    }
+
+    pub fn spawn_watcher(&self, app: AppHandle) {
+        let latest = Arc::clone(&self.latest);
+        let spotify_only = Arc::clone(&self.spotify_only);
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            windows_impl::run_watcher_loop(app, latest, spotify_only);
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (app, latest, spotify_only);
+            }
+        });
+    }
+
+    pub fn toggle_play(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::toggle_play(self.is_spotify_only());
+        #[cfg(not(target_os = "windows"))]
+        Ok(())
+    }
+
+    pub fn next_track(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::next_track(self.is_spotify_only());
+        #[cfg(not(target_os = "windows"))]
+        Ok(())
+    }
+
+    pub fn prev_track(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::prev_track(self.is_spotify_only());
+        #[cfg(not(target_os = "windows"))]
+        Ok(())
+    }
+
+    pub fn seek(&self, position_sec: f64) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::seek(self.is_spotify_only(), position_sec);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = position_sec;
+            Ok(())
+        }
+    }
+
+    pub fn set_shuffle(&self, active: bool) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::set_shuffle(self.is_spotify_only(), active);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = active;
+            Ok(false)
+        }
+    }
+
+    pub fn set_repeat(&self, mode: &str) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        return windows_impl::set_repeat(self.is_spotify_only(), mode);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = mode;
+            Ok(false)
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) -> Result<audio_vol::AppAudioState, String> {
+        let hint = self.current_source_hint();
+        audio_vol::set_app_volume(&hint, volume)
+    }
+
+    pub fn set_mute(&self, muted: bool) -> Result<audio_vol::AppAudioState, String> {
+        let hint = self.current_source_hint();
+        audio_vol::set_app_mute(&hint, muted)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::MediaStatePayload;
+    use crate::audio_vol;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tauri::{AppHandle, Emitter};
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Media::MediaPlaybackAutoRepeatMode;
+    use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+
+    fn friendly_app_name(aumid: &str) -> String {
+        let lower = aumid.to_lowercase();
+        if lower.contains("spotify") {
+            "Spotify".to_string()
+        } else if lower.contains("applemusic") {
+            "Apple Music".to_string()
+        } else if lower.contains("cloudmusic") {
+            "网易云音乐".to_string()
+        } else if lower.contains("qqmusic") {
+            "QQ音乐".to_string()
+        } else if lower.contains("chrome") || lower.contains("msedge") || lower.contains("firefox") {
+            "浏览器媒体".to_string()
+        } else {
+            aumid
+                .split(['\\', '!'])
+                .next_back()
+                .unwrap_or("Media")
+                .trim_end_matches(".exe")
+                .to_string()
+        }
+    }
+
+    fn read_thumbnail_data_uri(thumb: &IRandomAccessStreamReference) -> Option<String> {
+        let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()? as u32;
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let reader = DataReader::CreateDataReader(&stream).ok()?;
+        reader.LoadAsync(size).ok()?.get().ok()?;
+        let mut bytes = vec![0u8; size as usize];
+        reader.ReadBytes(&mut bytes).ok()?;
+        let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        Some(format!("data:{};base64,{}", mime, BASE64.encode(&bytes)))
+    }
+
+    fn pick_session(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+        spotify_only: bool,
+    ) -> Option<GlobalSystemMediaTransportControlsSession> {
+        if let Ok(sessions) = manager.GetSessions() {
+            if let Ok(count) = sessions.Size() {
+                for idx in 0..count {
+                    if let Ok(sess) = sessions.GetAt(idx) {
+                        if let Ok(aumid) = sess.SourceAppUserModelId() {
+                            if aumid.to_string_lossy().to_lowercase().contains("spotify") {
+                                return Some(sess);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if spotify_only {
+            return None;
+        }
+        manager.GetCurrentSession().ok()
+    }
+
+    fn snapshot_session(
+        session: &GlobalSystemMediaTransportControlsSession,
+        last_track_key: &mut String,
+        cached_cover: &mut Option<String>,
+    ) -> Option<MediaStatePayload> {
+        let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+        let title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let album = props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default();
+
+        let track_key = format!("{}|{}|{}", title, artist, album);
+        if *last_track_key != track_key {
+            *last_track_key = track_key;
+            *cached_cover = props
+                .Thumbnail()
+                .ok()
+                .and_then(|thumb| read_thumbnail_data_uri(&thumb));
+        }
+
+        let playback = session.GetPlaybackInfo().ok()?;
+        let is_playing = playback
+            .PlaybackStatus()
+            .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+            .unwrap_or(false);
+
+        let shuffle = playback
+            .IsShuffleActive()
+            .ok()
+            .and_then(|r| r.Value().ok())
+            .unwrap_or(false);
+
+        let repeat_mode = playback
+            .AutoRepeatMode()
+            .ok()
+            .and_then(|r| r.Value().ok())
+            .map(|m| match m {
+                MediaPlaybackAutoRepeatMode::Track => "track",
+                MediaPlaybackAutoRepeatMode::List => "context",
+                _ => "off",
+            })
+            .unwrap_or("off")
+            .to_string();
+
+        let timeline = session.GetTimelineProperties().ok();
+        let (position_sec, duration_sec) = if let Some(tl) = timeline {
+            let base_pos = tl
+                .Position()
+                .map(|t| t.Duration as f64 / 10_000_000.0)
+                .unwrap_or(0.0);
+            let dur = tl
+                .EndTime()
+                .map(|t| t.Duration as f64 / 10_000_000.0)
+                .unwrap_or(1.0)
+                .max(1.0);
+
+            // Windows SMTC Position is a snapshot at LastUpdatedTime, NOT a ticking clock.
+            // Extrapolate elapsed time while Playing so timeline & synced lyrics stay dead-accurate.
+            let mut pos = base_pos;
+            if is_playing {
+                if let Ok(last_updated) = tl.LastUpdatedTime() {
+                    const WINDOWS_TO_UNIX_SECS: f64 = 11_644_473_600.0;
+                    let updated_unix =
+                        (last_updated.UniversalTime as f64 / 10_000_000.0) - WINDOWS_TO_UNIX_SECS;
+                    if let Ok(now_dur) =
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    {
+                        let elapsed = now_dur.as_secs_f64() - updated_unix;
+                        if (0.0..=600.0).contains(&elapsed) {
+                            pos = base_pos + elapsed;
+                        }
+                    }
+                }
+            }
+            (pos.clamp(0.0, dur), dur)
+        } else {
+            (0.0, 1.0)
+        };
+
+        let aumid = session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let source_app = friendly_app_name(&aumid);
+        let audio = audio_vol::get_app_audio_state(&source_app);
+
+        Some(MediaStatePayload {
+            title,
+            artist,
+            album,
+            cover_data_uri: cached_cover.clone(),
+            is_playing,
+            position_sec,
+            duration_sec,
+            source_app,
+            volume: audio.volume,
+            muted: audio.muted,
+            shuffle,
+            repeat_mode,
+        })
+    }
+
+    pub fn run_watcher_loop(
+        app: AppHandle,
+        latest: Arc<Mutex<Option<MediaStatePayload>>>,
+        spotify_only: Arc<AtomicBool>,
+    ) {
+        let Ok(manager) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.get())
+        else {
+            return;
+        };
+
+        let mut last_track_key = String::new();
+        let mut cached_cover: Option<String> = None;
+
+        loop {
+            let only = spotify_only.load(Ordering::Relaxed);
+            if let Some(session) = pick_session(&manager, only) {
+                if let Some(payload) =
+                    snapshot_session(&session, &mut last_track_key, &mut cached_cover)
+                {
+                    if let Ok(mut guard) = latest.lock() {
+                        *guard = Some(payload.clone());
+                    }
+                    let _ = app.emit("media://state", payload);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(160));
+        }
+    }
+
+    fn with_current_session<F, R>(spotify_only: bool, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&GlobalSystemMediaTransportControlsSession) -> windows::core::Result<R>,
+    {
+        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.get())
+            .map_err(|e| e.to_string())?;
+        let session = pick_session(&manager, spotify_only)
+            .ok_or_else(|| "当前没有检测到活跃媒体会话".to_string())?;
+        f(&session).map_err(|e| e.to_string())
+    }
+
+    pub fn toggle_play(spotify_only: bool) -> Result<(), String> {
+        with_current_session(spotify_only, |s| {
+            let _ = s.TryTogglePlayPauseAsync()?.get()?;
+            Ok(())
+        })
+    }
+
+    pub fn next_track(spotify_only: bool) -> Result<(), String> {
+        with_current_session(spotify_only, |s| {
+            let _ = s.TrySkipNextAsync()?.get()?;
+            Ok(())
+        })
+    }
+
+    pub fn prev_track(spotify_only: bool) -> Result<(), String> {
+        with_current_session(spotify_only, |s| {
+            let _ = s.TrySkipPreviousAsync()?.get()?;
+            Ok(())
+        })
+    }
+
+    pub fn seek(spotify_only: bool, position_sec: f64) -> Result<(), String> {
+        let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
+        with_current_session(spotify_only, |s| {
+            let _ = s.TryChangePlaybackPositionAsync(ticks)?.get()?;
+            Ok(())
+        })
+    }
+
+    pub fn set_shuffle(spotify_only: bool, active: bool) -> Result<bool, String> {
+        with_current_session(spotify_only, |s| s.TryChangeShuffleActiveAsync(active)?.get())
+    }
+
+    pub fn set_repeat(spotify_only: bool, mode: &str) -> Result<bool, String> {
+        let target = match mode {
+            "track" => MediaPlaybackAutoRepeatMode::Track,
+            "context" => MediaPlaybackAutoRepeatMode::List,
+            _ => MediaPlaybackAutoRepeatMode::None,
+        };
+        with_current_session(spotify_only, |s| {
+            s.TryChangeAutoRepeatModeAsync(target)?.get()
+        })
+    }
+}
