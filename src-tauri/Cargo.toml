@@ -3,6 +3,7 @@ name = "cymic"
 version = "0.1.0"
 description = "Cymic — Obsidian floating acoustic companion for desktop"
 authors = ["Levi"]
+license = "MIT"
 edition = "2021"
 
 [lib]

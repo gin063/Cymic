@@ -74,3 +74,10 @@ npm run tauri build
 ## 变更日志
 
 完整迭代记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
