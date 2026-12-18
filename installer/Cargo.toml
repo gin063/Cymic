@@ -1,0 +1,38 @@
+[package]
+name = "cymic-setup"
+version = "0.1.0"
+edition = "2021"
+authors = ["Levi"]
+license = "MIT"
+description = "Cymic Obsidian Installer & Uninstaller for Windows"
+
+[build-dependencies]
+flate2 = "1.1"
+serde_json = "1"
+tauri-winres = "0.3"
+
+[dependencies]
+flate2 = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.38"
+wry = "0.58"
+winreg = "0.56"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"

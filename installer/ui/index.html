@@ -1,0 +1,1776 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cymic Setup</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.94);
+    font-family: "Inter", "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* =========================================================
+     ACTUAL CYMIC INSTALLER WINDOW (756 x 444, borderless obsidian)
+     ========================================================= */
+  .installer-window {
+    position: relative;
+    width: 756px;
+    height: 444px;
+    border-radius: 24px;
+    overflow: hidden;
+    background: #08080c;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.095),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.055);
+    display: flex;
+    isolation: isolate;
+  }
+
+  /* Continuous seamless midnight indigo-violet obsidian atmosphere (ZERO split divider) */
+  .installer-atmosphere {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 68% 76% at 24% 46%, rgba(102, 96, 218, 0.26) 0%, rgba(56, 52, 128, 0.12) 44%, rgba(8, 8, 12, 0) 76%),
+      radial-gradient(ellipse 54% 58% at 34% 76%, rgba(84, 96, 198, 0.16) 0%, rgba(36, 40, 96, 0.06) 48%, rgba(8, 8, 12, 0) 78%),
+      radial-gradient(ellipse 62% 54% at 86% 16%, rgba(110, 106, 224, 0.11) 0%, rgba(8, 8, 12, 0) 68%),
+      linear-gradient(135deg, #100f1e 0%, #0a0a12 52%, #07070b 100%);
+  }
+
+  /* Subtle tactile obsidian grain */
+  .installer-grain {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    opacity: 0.036;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  /* Top-right borderless window controls */
+  .win-controls {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .win-btn {
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.44);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: color 150ms ease, background 150ms ease;
+  }
+  .win-btn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .lang-chip {
+    height: 24px;
+    padding: 0 7px;
+    margin-right: 4px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.36);
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: color 150ms ease, background 150ms ease;
+  }
+  .lang-chip:hover {
+    color: rgba(255, 255, 255, 0.88);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  /* =========================================================
+     LEFT HALF: VIRTUAL ARCHITECTURAL SHOWCASE (SEAMLESS)
+     ========================================================= */
+  .stage-left {
+    position: relative;
+    z-index: 2;
+    width: 396px;
+    height: 100%;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    perspective: 1200px;
+    overflow: visible;
+  }
+
+  .stage-rings {
+    position: absolute;
+    left: 50%;
+    top: 49%;
+    transform: translate(-50%, -50%);
+    width: 356px;
+    height: 356px;
+    pointer-events: none;
+    opacity: 0.78;
+  }
+
+  .stage-floor-glow {
+    position: absolute;
+    bottom: 62px;
+    left: 50%;
+    transform: translateX(-48%) rotateX(76deg);
+    width: 300px;
+    height: 126px;
+    border-radius: 999px;
+    background: radial-gradient(
+      ellipse at center,
+      rgba(122, 118, 232, 0.30) 0%,
+      rgba(74, 70, 168, 0.14) 44%,
+      rgba(0, 0, 0, 0) 74%
+    );
+    filter: blur(18px);
+    pointer-events: none;
+  }
+
+  .showcase-rig {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    transform-style: preserve-3d;
+    transform: rotateY(9deg) rotateX(3deg) translateX(6px) translateY(-4px);
+    transition: transform 620ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .installer-window:hover .showcase-rig {
+    transform: rotateY(5.5deg) rotateX(1.6deg) translateX(8px) translateY(-5px);
+  }
+
+  .pill-scale-slot {
+    width: 221px;
+    height: 39px;
+    position: relative;
+    transform: translateZ(18px) translateX(-16px);
+  }
+  .card-scale-slot {
+    width: 326px;
+    height: 170px;
+    position: relative;
+    transform: translateZ(34px);
+  }
+
+  /* 1:1 Faithful Cymic Compact Pill (276 x 48 native, scaled 0.80) */
+  .cymic-compact-native {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 276px;
+    height: 48px;
+    transform: scale(0.80);
+    transform-origin: top left;
+    border-radius: 999px;
+    background:
+      radial-gradient(ellipse 64% 120% at 14% 50%, rgba(92, 88, 198, 0.24) 0%, rgba(16, 15, 28, 0) 68%),
+      linear-gradient(135deg, #131220 0%, #0b0b12 58%, #09090e 100%);
+    box-shadow:
+      0 18px 38px -8px rgba(0, 0, 0, 0.82),
+      inset 0 1px 0 rgba(255, 255, 255, 0.085),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.045);
+    padding: 8px 16px 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .compact-cover-wrap {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    overflow: hidden;
+    flex-shrink: 0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.52);
+  }
+  .compact-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+  }
+  .compact-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    letter-spacing: -0.005em;
+    color: #ffffff;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .compact-sub {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.68);
+    line-height: 1.25;
+  }
+  .mini-spectrum {
+    width: 36px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2.5px;
+    flex-shrink: 0;
+  }
+  .mini-spectrum-bar {
+    width: 3px;
+    height: 100%;
+    border-radius: 999px;
+    transform-origin: center center;
+    will-change: transform;
+  }
+
+  /* 1:1 Faithful Cymic Small Card (412 x 214 native, scaled 0.79) */
+  .cymic-expanded-native {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 412px;
+    height: 214px;
+    transform: scale(0.79);
+    transform-origin: top left;
+    border-radius: 30px;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 68% 72% at 16% 22%, rgba(102, 96, 218, 0.32) 0%, rgba(62, 58, 148, 0.12) 48%, rgba(10, 10, 16, 0) 76%),
+      radial-gradient(ellipse 76% 64% at 62% 84%, rgba(76, 72, 168, 0.22) 0%, rgba(10, 10, 16, 0) 72%),
+      linear-gradient(155deg, #161527 0%, #100f1c 48%, #0a0a11 100%);
+    box-shadow:
+      0 32px 64px -12px rgba(0, 0, 0, 0.88),
+      0 10px 24px -4px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(255, 255, 255, 0.10),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+    padding: 15px 17px 13px;
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+  }
+
+  .expanded-main {
+    height: 186px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .expanded-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: relative;
+    z-index: 2;
+  }
+  .expanded-cover-wrap {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    border-radius: 13px;
+    overflow: hidden;
+    flex-shrink: 0;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.56);
+  }
+  .cover-mono-corner {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    width: 17px;
+    height: 17px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 10, 16, 0.62);
+    color: rgba(255, 255, 255, 0.94);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+  .expanded-meta-grid {
+    flex: 1;
+    min-width: 0;
+    height: 54px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 1px;
+  }
+  .expanded-title {
+    width: calc(100% - 26px);
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: #ffffff;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .expanded-artist {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.72);
+    line-height: 16px;
+  }
+  .expanded-album {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.46);
+    line-height: 15px;
+  }
+
+  .expanded-header-rail {
+    height: 54px;
+    width: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .expanded-rail-top {
+    position: relative;
+    width: 24px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  .demo-spectrum-btn {
+    position: absolute;
+    top: 0;
+    right: 28px;
+    width: 24px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.56);
+    transition: color 160ms ease;
+  }
+  .cymic-expanded-native:hover .demo-spectrum-btn {
+    color: rgba(255, 255, 255, 0.92);
+  }
+  .expanded-rail-pin {
+    width: 24px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.52);
+  }
+  .expanded-rail-add {
+    width: 24px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.72);
+  }
+
+  .expanded-spectrum-wrap {
+    width: 100%;
+    height: 46px;
+    margin-top: 2px;
+    position: relative;
+    z-index: 1;
+  }
+  .expanded-spectrum-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .progress-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .time-label {
+    font-family: "Consolas", "Segoe UI", monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.56);
+    min-width: 32px;
+  }
+  .time-label.is-right { text-align: right; }
+  .progress-track {
+    position: relative;
+    flex: 1;
+    height: 4.5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.35);
+    overflow: hidden;
+  }
+  .progress-fill {
+    width: 22%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(255, 255, 255, 0.64) 0%, rgba(255, 255, 255, 0.92) 76%, #ffffff 100%);
+  }
+
+  .controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .left-utility-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 98px;
+  }
+  .flat-cell {
+    width: 22px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.62);
+  }
+  .transport-group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .t-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.82);
+  }
+  .t-sub {
+    width: 26px;
+    height: 26px;
+    color: rgba(255, 255, 255, 0.46);
+  }
+  .t-play {
+    width: 34px;
+    height: 34px;
+    margin: 0 2px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.96);
+    color: #09090b;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  }
+  .volume-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 98px;
+    justify-content: flex-end;
+  }
+  .vol-icon {
+    width: 22px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.62);
+  }
+  .vol-track {
+    width: 46px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    overflow: hidden;
+  }
+  .vol-fill {
+    width: 78%;
+    height: 100%;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.78);
+  }
+
+  .stage-caption {
+    position: absolute;
+    bottom: 20px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: rgba(255, 255, 255, 0.24);
+    pointer-events: none;
+  }
+
+  /* =========================================================
+     RIGHT HALF: SEAMLESS INSTALL FLOW (ZERO DIVIDER)
+     ========================================================= */
+  .stage-right {
+    position: relative;
+    z-index: 3;
+    flex: 1;
+    height: 100%;
+    padding: 38px 36px 32px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .brand-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    color: #ffffff;
+    flex-shrink: 0;
+  }
+  .brand-title-wrap {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .brand-name {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    color: #ffffff;
+  }
+  .brand-ver {
+    font-family: "Consolas", monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+    color: rgba(255, 255, 255, 0.38);
+  }
+
+  .step-stage {
+    position: relative;
+    flex: 1;
+    margin: 20px 0 16px;
+  }
+  .step-panel {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 16px;
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition:
+      opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .step-panel.is-active {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .step-heading {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+    line-height: 1.25;
+  }
+  .step-sub {
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: rgba(255, 255, 255, 0.58);
+    margin-top: -8px;
+  }
+  .error-banner {
+    display: none;
+    padding: 8px 11px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .error-banner.is-visible { display: block; }
+
+  .field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .field-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.44);
+    letter-spacing: 0.02em;
+  }
+  .path-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 38px;
+    padding: 0 5px 0 12px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.055);
+    transition: background 160ms ease;
+  }
+  .path-row:hover {
+    background: rgba(255, 255, 255, 0.085);
+  }
+  .path-text {
+    flex: 1;
+    min-width: 0;
+    font-family: "Consolas", monospace;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.84);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Flat Pure White Buttons — Bold Black Text, ZERO Border/Glass/Gloss/Lift */
+  .browse-btn {
+    height: 28px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.90);
+    color: #08080c;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: background 150ms ease;
+  }
+  .browse-btn:hover { background: #ffffff; }
+  .browse-btn:active { background: rgba(255, 255, 255, 0.78); }
+
+  /* Custom Cymic monochrome checkboxes */
+  .check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .check-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.76);
+    width: fit-content;
+    transition: color 150ms ease;
+  }
+  .check-item:hover { color: #ffffff; }
+  .check-dot {
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(255, 255, 255, 0.34);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 180ms ease, border-color 180ms ease;
+    flex-shrink: 0;
+  }
+  .check-item.is-checked .check-dot {
+    background: #ffffff;
+    border-color: #ffffff;
+  }
+  .check-dot svg {
+    opacity: 0;
+    transform: scale(0.7);
+    transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .check-item.is-checked .check-dot svg {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  /* Installing progress bar */
+  .install-progress-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+  }
+  .install-progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+  .install-status-text { color: rgba(255, 255, 255, 0.64); }
+  .install-pct {
+    font-family: "Consolas", monospace;
+    font-size: 11.5px;
+    color: #ffffff;
+  }
+  .bullet-track {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.13);
+    overflow: hidden;
+  }
+  .bullet-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(164, 160, 255, 0.78), #ffffff);
+    transition: width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .done-emblem {
+    width: 40px;
+    height: 40px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 2px;
+  }
+
+  .footer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .footer-meta {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.34);
+    font-family: "Consolas", monospace;
+  }
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Primary Flat White Button — Bold Black Text, ZERO Border/Glass/Gloss/Lift */
+  .btn-primary {
+    height: 36px;
+    padding: 0 22px;
+    border: none;
+    border-radius: 999px;
+    background: #ffffff;
+    color: #08080c;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: background 150ms ease, opacity 150ms ease;
+  }
+  .btn-primary:hover { background: rgba(255, 255, 255, 0.86); }
+  .btn-primary:active { background: rgba(255, 255, 255, 0.76); }
+  .btn-primary:disabled { opacity: 0.42; cursor: default; }
+
+  /* Secondary Button (Done / Cancel) — Translucent Border, Bold White Text, ZERO Glass/Gloss/Lift */
+  .btn-ghost {
+    height: 36px;
+    padding: 0 18px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    background: transparent;
+    color: #ffffff;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: background 150ms ease, border-color 150ms ease;
+  }
+  .btn-ghost:hover {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.56);
+  }
+  .btn-ghost:active {
+    background: rgba(255, 255, 255, 0.06);
+  }
+</style>
+</head>
+<body>
+  <div class="installer-window" id="installerWindow">
+    <div class="installer-atmosphere"></div>
+    <div class="installer-grain"></div>
+
+    <!-- Minimal borderless window chrome -->
+    <div class="win-controls">
+      <button type="button" class="lang-chip" id="btnLangToggle" title="Switch Language">EN</button>
+      <button type="button" class="win-btn" id="btnMinimize" aria-label="Minimize">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+      <button type="button" class="win-btn" id="btnClose" aria-label="Close">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+      </button>
+    </div>
+
+    <!-- LEFT: Seamless Virtual Studio Showcase -->
+    <div class="stage-left">
+      <svg class="stage-rings" viewBox="0 0 356 356" fill="none" aria-hidden="true">
+        <circle cx="178" cy="178" r="114" stroke="#a6a2ff" stroke-opacity="0.065" stroke-width="1"/>
+        <circle cx="178" cy="178" r="162" stroke="#a6a2ff" stroke-opacity="0.036" stroke-width="1"/>
+      </svg>
+      <div class="stage-floor-glow"></div>
+
+      <div class="showcase-rig">
+        <!-- 1:1 Native Cymic Compact Pill -->
+        <div class="pill-scale-slot">
+          <div class="cymic-compact-native">
+            <div class="compact-cover-wrap">
+              <svg viewBox="0 0 64 64" width="30" height="30" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <linearGradient id="artIndigo1" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#17163a"/>
+                    <stop offset="52%" stop-color="#4340a8"/>
+                    <stop offset="100%" stop-color="#1c2748"/>
+                  </linearGradient>
+                  <radialGradient id="artFlare1" cx="28%" cy="62%" r="54%">
+                    <stop offset="0%" stop-color="#8b88ff" stop-opacity="0.95"/>
+                    <stop offset="46%" stop-color="#5350c8" stop-opacity="0.45"/>
+                    <stop offset="100%" stop-color="#101024" stop-opacity="0"/>
+                  </radialGradient>
+                  <radialGradient id="artMist1" cx="76%" cy="24%" r="48%">
+                    <stop offset="0%" stop-color="#cbd6f6" stop-opacity="0.72"/>
+                    <stop offset="50%" stop-color="#6979b8" stop-opacity="0.22"/>
+                    <stop offset="100%" stop-color="#101024" stop-opacity="0"/>
+                  </radialGradient>
+                </defs>
+                <rect width="64" height="64" fill="url(#artIndigo1)"/>
+                <circle cx="18" cy="40" r="30" fill="url(#artFlare1)"/>
+                <circle cx="48" cy="16" r="24" fill="url(#artMist1)"/>
+                <path d="M0 44 C18 32 34 50 64 34 L64 64 L0 64 Z" fill="#0b0b18" fill-opacity="0.72"/>
+                <circle cx="32" cy="32" r="15" fill="none" stroke="#d8dcff" stroke-opacity="0.34" stroke-width="1.3"/>
+              </svg>
+            </div>
+            <div class="compact-meta">
+              <div class="compact-title">Still Water</div>
+              <div class="compact-sub">Sora Veil</div>
+            </div>
+            <div class="mini-spectrum" id="demoMiniSpec">
+              <span class="mini-spectrum-bar" style="background:#7f7ce8;box-shadow:0 0 7px rgba(127,124,232,0.52)"></span>
+              <span class="mini-spectrum-bar" style="background:#7471df;box-shadow:0 0 7px rgba(116,113,223,0.50)"></span>
+              <span class="mini-spectrum-bar" style="background:#6966d4;box-shadow:0 0 7px rgba(105,102,212,0.48)"></span>
+              <span class="mini-spectrum-bar" style="background:#5e5bc6;box-shadow:0 0 7px rgba(94,91,198,0.46)"></span>
+              <span class="mini-spectrum-bar" style="background:#5350b6;box-shadow:0 0 7px rgba(83,80,182,0.44)"></span>
+              <span class="mini-spectrum-bar" style="background:#4845a4;box-shadow:0 0 7px rgba(72,69,164,0.42)"></span>
+              <span class="mini-spectrum-bar" style="background:#3e3b90;box-shadow:0 0 7px rgba(62,59,144,0.40)"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 1:1 Native Cymic Small Card -->
+        <div class="card-scale-slot">
+          <div class="cymic-expanded-native" id="demoCard">
+            <div class="expanded-main">
+              <div class="expanded-header">
+                <div class="expanded-cover-wrap">
+                  <svg viewBox="0 0 128 128" width="56" height="56" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                      <linearGradient id="artIndigo2" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stop-color="#141334"/>
+                        <stop offset="48%" stop-color="#3e3ba4"/>
+                        <stop offset="100%" stop-color="#1c2748"/>
+                      </linearGradient>
+                      <radialGradient id="artFlare2" cx="26%" cy="62%" r="54%">
+                        <stop offset="0%" stop-color="#928fff" stop-opacity="0.96"/>
+                        <stop offset="44%" stop-color="#5552ca" stop-opacity="0.48"/>
+                        <stop offset="100%" stop-color="#0e0e22" stop-opacity="0"/>
+                      </radialGradient>
+                      <radialGradient id="artMist2" cx="76%" cy="22%" r="48%">
+                        <stop offset="0%" stop-color="#d4defa" stop-opacity="0.78"/>
+                        <stop offset="48%" stop-color="#6e7ec0" stop-opacity="0.24"/>
+                        <stop offset="100%" stop-color="#0e0e22" stop-opacity="0"/>
+                      </radialGradient>
+                    </defs>
+                    <rect width="128" height="128" fill="url(#artIndigo2)"/>
+                    <circle cx="34" cy="80" r="60" fill="url(#artFlare2)"/>
+                    <circle cx="96" cy="28" r="48" fill="url(#artMist2)"/>
+                    <path d="M0 88 C36 64 68 100 128 68 L128 128 L0 128 Z" fill="#090916" fill-opacity="0.74"/>
+                    <circle cx="64" cy="64" r="32" fill="none" stroke="#dce0ff" stroke-opacity="0.34" stroke-width="1.8"/>
+                    <circle cx="64" cy="64" r="15" fill="none" stroke="#dce0ff" stroke-opacity="0.20" stroke-width="1.2"/>
+                    <line x1="16" y1="106" x2="112" y2="22" stroke="#b8beff" stroke-opacity="0.16" stroke-width="1.2"/>
+                  </svg>
+                  <span class="cover-mono-corner" aria-hidden="true">
+                    <svg viewBox="0 0 64 64" width="11" height="11" fill="none">
+                      <path d="M47 18C43 13 37.5 11 31 11C19.5 11 11.5 20 11.5 32C11.5 44 19.5 53 31 53C37.5 53 43 51 47 46" stroke="currentColor" stroke-width="6.8" stroke-linecap="round"/>
+                      <path d="M40 25.5A10 10 0 1 0 40 38.5" stroke="currentColor" stroke-opacity="0.62" stroke-width="5.8" stroke-linecap="round"/>
+                      <circle cx="33" cy="32" r="4.8" fill="currentColor"/>
+                    </svg>
+                  </span>
+                </div>
+
+                <div class="expanded-meta-grid">
+                  <div class="expanded-title">Still Water</div>
+                  <div class="expanded-artist">Sora Veil</div>
+                  <div class="expanded-album">Nocturne Studies</div>
+                </div>
+
+                <div class="expanded-header-rail">
+                  <div class="expanded-rail-top">
+                    <span class="demo-spectrum-btn" id="demoSpectrumIcon" aria-hidden="true"></span>
+                    <span class="expanded-rail-pin" aria-hidden="true">
+                      <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 17v5"/>
+                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+                      </svg>
+                    </span>
+                  </div>
+                  <span class="expanded-rail-add" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="10"/>
+                      <path d="M8 12h8"/>
+                      <path d="M12 8v8"/>
+                    </svg>
+                  </span>
+                </div>
+              </div>
+
+              <div class="expanded-spectrum-wrap">
+                <canvas id="demoSpectrum" class="expanded-spectrum-canvas"></canvas>
+              </div>
+
+              <div class="progress-row">
+                <span class="time-label" id="demoTimeCur">0:48</span>
+                <div class="progress-track">
+                  <div class="progress-fill" id="demoProgFill"></div>
+                </div>
+                <span class="time-label is-right">3:54</span>
+              </div>
+
+              <div class="controls-row">
+                <div class="left-utility-group">
+                  <span class="flat-cell">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v8.2a2.5 2.5 0 0 1-2.5 2.5h-7.8l-3.9 2.9a.55.55 0 0 1-.88-.44V17.7H5.5A2.5 2.5 0 0 1 3 15.2V7a2.5 2.5 0 0 1 2.5-2.5Z"/>
+                      <path d="M9.6 9.4v2.1c0 .7-.4 1.3-1.1 1.6"/>
+                      <circle cx="9.2" cy="9.2" r="1.05" fill="currentColor" stroke="none"/>
+                      <path d="M14.8 9.4v2.1c0 .7-.4 1.3-1.1 1.6"/>
+                      <circle cx="14.4" cy="9.2" r="1.05" fill="currentColor" stroke="none"/>
+                    </svg>
+                  </span>
+                  <span class="flat-cell">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15V6"/>
+                      <path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/>
+                      <path d="M12 12H3"/>
+                      <path d="M16 6H3"/>
+                      <path d="M12 18H3"/>
+                    </svg>
+                  </span>
+                  <span class="flat-cell">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m16 6 4 14"/>
+                      <path d="M12 6v14"/>
+                      <path d="M8 8v12"/>
+                      <path d="M4 4v16"/>
+                    </svg>
+                  </span>
+                </div>
+
+                <div class="transport-group">
+                  <span class="t-btn t-sub">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m18 14 4 4-4 4"/>
+                      <path d="m18 2 4 4-4 4"/>
+                      <path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/>
+                      <path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/>
+                      <path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>
+                    </svg>
+                  </span>
+                  <span class="t-btn">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="19 20 9 12 19 4 19 20"/>
+                      <line x1="5" x2="5" y1="19" y2="5"/>
+                    </svg>
+                  </span>
+                  <span class="t-play">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="14" y="4" width="4" height="16" rx="1"/>
+                      <rect x="6" y="4" width="4" height="16" rx="1"/>
+                    </svg>
+                  </span>
+                  <span class="t-btn">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="5 4 15 12 5 20 5 4"/>
+                      <line x1="19" x2="19" y1="5" y2="19"/>
+                    </svg>
+                  </span>
+                  <span class="t-btn t-sub">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m17 2 4 4-4 4"/>
+                      <path d="M3 11v-1a4 4 0 0 1 4-4h14"/>
+                      <path d="m7 22-4-4 4-4"/>
+                      <path d="M21 13v1a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                  </span>
+                </div>
+
+                <div class="volume-group">
+                  <span class="flat-cell">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M5.5 20H8"/>
+                      <path d="M17 9h.01"/>
+                      <rect width="10" height="16" x="12" y="4" rx="2"/>
+                      <path d="M8 6H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h4"/>
+                      <circle cx="17" cy="15" r="1"/>
+                    </svg>
+                  </span>
+                  <span class="vol-icon">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/>
+                      <path d="M16 9a5 5 0 0 1 0 6"/>
+                      <path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>
+                    </svg>
+                  </span>
+                  <div class="vol-track"><div class="vol-fill"></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stage-caption" id="stageCaption">点击左侧卡片可预览 3 套实时频谱</div>
+    </div>
+
+    <!-- RIGHT: Seamless Installer Flow -->
+    <div class="stage-right">
+      <div class="brand-header">
+        <div class="brand-left">
+          <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <path d="M47 18C43 13 37.5 11 31 11C19.5 11 11.5 20 11.5 32C11.5 44 19.5 53 31 53C37.5 53 43 51 47 46" stroke="currentColor" stroke-width="6.4" stroke-linecap="round"/>
+            <path d="M40 25.5A10 10 0 1 0 40 38.5" stroke="currentColor" stroke-opacity="0.46" stroke-width="5.4" stroke-linecap="round"/>
+            <circle cx="33" cy="32" r="4.5" fill="currentColor"/>
+          </svg>
+          <div class="brand-title-wrap">
+            <span class="brand-name">CYMIC</span>
+            <span class="brand-ver" id="brandVer">v0.1.0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="step-stage">
+        <!-- STEP 1: Welcome + Path + Options -->
+        <div class="step-panel is-active" data-panel="welcome">
+          <div class="step-heading" data-i18n="welcomeTitle">安装 Cymic</div>
+          <div class="step-sub" data-i18n="welcomeSub">黑曜石桌面浮岛声学播放器 · 实时频谱、同步歌词与 Spotify 直连</div>
+
+          <div class="field-group">
+            <span class="field-label" data-i18n="dirLabel">安装位置</span>
+            <div class="path-row">
+              <span class="path-text" id="installPathText">C:\Users\Local\Cymic</span>
+              <button type="button" class="browse-btn" id="btnBrowse" data-i18n="browse">更改</button>
+            </div>
+          </div>
+
+          <div class="check-list">
+            <div class="check-item is-checked" id="optShortcut">
+              <span class="check-dot">
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="#08080c" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </span>
+              <span data-i18n="optShortcut">创建桌面与开始菜单快捷方式</span>
+            </div>
+            <div class="check-item is-checked" id="optLaunch">
+              <span class="check-dot">
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="#08080c" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </span>
+              <span data-i18n="optLaunch">安装完成后自动启动 Cymic</span>
+            </div>
+          </div>
+
+          <div class="error-banner" id="errorBanner"></div>
+        </div>
+
+        <!-- STEP 2: Installing -->
+        <div class="step-panel" data-panel="installing">
+          <div class="step-heading" data-i18n="installingTitle">正在部署 Cymic</div>
+          <div class="step-sub" data-i18n="installingSub">正在释放高精度声学引擎并配置桌面环境，片刻即好。</div>
+
+          <div class="install-progress-block">
+            <div class="install-progress-meta">
+              <span class="install-status-text" id="installStatusText">正在校验安装目录...</span>
+              <span class="install-pct" id="installPct">0%</span>
+            </div>
+            <div class="bullet-track">
+              <div class="bullet-fill" id="installFill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- STEP 3: Completed -->
+        <div class="step-panel" data-panel="done">
+          <div class="done-emblem">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </div>
+          <div class="step-heading" data-i18n="doneTitle">准备就绪</div>
+          <div class="step-sub" data-i18n="doneSub">Cymic 已安装至本机，随时在桌面唤醒你的声学浮岛。</div>
+        </div>
+
+        <!-- UNINSTALL CONFIRM -->
+        <div class="step-panel" data-panel="uninstall">
+          <div class="step-heading" data-i18n="unTitle">卸载 Cymic</div>
+          <div class="step-sub" data-i18n="unSub">将移除 Cymic 主程序与桌面快捷方式。</div>
+          <div class="check-list">
+            <div class="check-item" id="optRemoveData">
+              <span class="check-dot">
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="#08080c" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </span>
+              <span data-i18n="unKeepData">同时清理本地 Spotify 凭据与歌单缓存</span>
+            </div>
+          </div>
+          <div class="error-banner" id="unErrorBanner"></div>
+        </div>
+
+        <!-- UNINSTALL COMPLETED -->
+        <div class="step-panel" data-panel="uninstalled">
+          <div class="done-emblem">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </div>
+          <div class="step-heading" data-i18n="unDoneTitle">已卸载</div>
+          <div class="step-sub" data-i18n="unDoneSub">Cymic 已从本机清理完成，期待下次再见。</div>
+        </div>
+      </div>
+
+      <div class="footer-bar">
+        <span class="footer-meta" id="footerMeta">23.0 MB</span>
+        <div class="footer-actions" id="footerActions">
+          <button type="button" class="btn-primary" id="mainCtaBtn">立即安装</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const COPY = {
+    zh: {
+      welcomeTitle: "安装 Cymic",
+      welcomeSub: "黑曜石桌面浮岛声学播放器 · 实时频谱、同步歌词与 Spotify 直连",
+      dirLabel: "安装位置",
+      browse: "更改",
+      optShortcut: "创建桌面与开始菜单快捷方式",
+      optLaunch: "安装完成后自动启动 Cymic",
+      installingTitle: "正在部署 Cymic",
+      installingSub: "正在释放高精度声学引擎并配置桌面环境，片刻即好。",
+      doneTitle: "准备就绪",
+      doneSub: "Cymic 已安装至本机，随时在桌面唤醒你的声学浮岛。",
+      unTitle: "卸载 Cymic",
+      unSub: "将移除 Cymic 主程序与桌面快捷方式。",
+      unKeepData: "同时清理本地 Spotify 凭据与歌单缓存",
+      unDoneTitle: "已卸载",
+      unDoneSub: "Cymic 已从本机清理完成，期待下次再见。",
+      ctaInstall: "立即安装",
+      ctaCancel: "取消",
+      ctaInstalling: "安装中...",
+      ctaLaunch: "立即启动",
+      ctaClose: "完成",
+      ctaUninstall: "确认卸载",
+      ctaUninstalling: "卸载中...",
+      stages: {
+        prepare: "正在校验安装目录...",
+        extract: "正在解压核心程序...",
+        shortcuts: "正在注册快捷方式与系统入口...",
+        finalize: "正在完成收尾配置...",
+      },
+      caption: "点击左侧卡片可预览 3 套实时频谱",
+    },
+    en: {
+      welcomeTitle: "Install Cymic",
+      welcomeSub: "Obsidian floating acoustic player · Live spectrum, synced lyrics & Spotify Connect",
+      dirLabel: "Install Location",
+      browse: "Change",
+      optShortcut: "Create Desktop & Start Menu shortcuts",
+      optLaunch: "Launch Cymic when finished",
+      installingTitle: "Installing Cymic",
+      installingSub: "Extracting the acoustic engine and registering desktop shortcuts.",
+      doneTitle: "All Set",
+      doneSub: "Cymic is ready on your desktop. Hover the floating island anytime to take control.",
+      unTitle: "Uninstall Cymic",
+      unSub: "Removes the Cymic executable and desktop shortcuts from this PC.",
+      unKeepData: "Also remove local Spotify credentials & playlist cache",
+      unDoneTitle: "Uninstalled",
+      unDoneSub: "Cymic has been cleanly removed from this PC.",
+      ctaInstall: "Install",
+      ctaCancel: "Cancel",
+      ctaInstalling: "Installing...",
+      ctaLaunch: "Launch Cymic",
+      ctaClose: "Done",
+      ctaUninstall: "Uninstall",
+      ctaUninstalling: "Removing...",
+      stages: {
+        prepare: "Preparing destination...",
+        extract: "Extracting Cymic runtime...",
+        shortcuts: "Creating shortcuts & registry entry...",
+        finalize: "Finalizing setup...",
+      },
+      caption: "CLICK CARD TO PREVIEW 3 LIVE SPECTRUM MODES",
+    }
+  };
+
+  const SPECTRUM_ICONS = {
+    caps: `<svg viewBox="0 0 24 24" width="15.5" height="15.5" fill="none">
+      <rect x="2.8" y="7.4" width="4" height="2.3" rx="1" fill="currentColor"/>
+      <rect x="10" y="2.6" width="4" height="2.3" rx="1" fill="currentColor"/>
+      <rect x="17.2" y="10.4" width="4" height="2.3" rx="1" fill="currentColor"/>
+      <rect x="2.8" y="12.2" width="4" height="9.2" rx="1.1" fill="currentColor" fill-opacity="0.54"/>
+      <rect x="10" y="7.4" width="4" height="14" rx="1.1" fill="currentColor" fill-opacity="0.54"/>
+      <rect x="17.2" y="15.2" width="4" height="6.2" rx="1.1" fill="currentColor" fill-opacity="0.54"/>
+    </svg>`,
+    matrix: `<svg viewBox="0 0 24 24" width="15.5" height="15.5" fill="none">
+      <rect x="2.6" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.52"/>
+      <rect x="2.6" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.7"/>
+      <rect x="2.6" y="10.9" width="4.4" height="2.3" rx="0.75" fill="currentColor"/>
+      <rect x="9.8" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.46"/>
+      <rect x="9.8" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.6"/>
+      <rect x="9.8" y="10.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.74"/>
+      <rect x="9.8" y="6.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.86"/>
+      <rect x="9.8" y="2.9" width="4.4" height="2.3" rx="0.75" fill="currentColor"/>
+      <rect x="17" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fill-opacity="0.56"/>
+      <rect x="17" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor"/>
+    </svg>`,
+    needles: `<svg viewBox="0 0 24 24" width="15.5" height="15.5" fill="none">
+      <rect x="2.4" y="9.2" width="2.3" height="5.6" rx="1.15" fill="currentColor" fill-opacity="0.56"/>
+      <rect x="6.6" y="6.2" width="2.3" height="11.6" rx="1.15" fill="currentColor" fill-opacity="0.82"/>
+      <rect x="10.85" y="2.8" width="2.3" height="18.4" rx="1.15" fill="currentColor"/>
+      <rect x="15.1" y="6.8" width="2.3" height="10.4" rx="1.15" fill="currentColor" fill-opacity="0.82"/>
+      <rect x="19.3" y="9.2" width="2.3" height="5.6" rx="1.15" fill="currentColor" fill-opacity="0.56"/>
+    </svg>`,
+  };
+
+  function postIpc(payload) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(payload));
+      }
+    } catch (_) {}
+  }
+
+  let curStep = "welcome";
+  let curLang = "zh";
+  let appVersion = "0.1.0";
+  let payloadMb = "23.0 MB";
+  let installPath = "";
+  let busy = false;
+  let launchedOnDone = false;
+
+  // Toggle checkboxes
+  ["optShortcut", "optLaunch", "optRemoveData"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.onclick = () => el.classList.toggle("is-checked");
+  });
+
+  // Drag window from any non-interactive surface
+  document.getElementById("installerWindow").addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, .check-item, .cymic-expanded-native")) return;
+    postIpc({ cmd: "drag" });
+  });
+
+  document.getElementById("btnMinimize").onclick = () => postIpc({ cmd: "minimize" });
+  document.getElementById("btnClose").onclick = () => {
+    if (!busy) postIpc({ cmd: "close" });
+  };
+  document.getElementById("btnBrowse").onclick = () => {
+    if (!busy) postIpc({ cmd: "browse", path: installPath });
+  };
+  document.getElementById("btnLangToggle").onclick = () => {
+    applyLang(curLang === "zh" ? "en" : "zh");
+  };
+
+  function applyLang(lang) {
+    curLang = lang === "en" ? "en" : "zh";
+    const dict = COPY[curLang];
+    document.querySelectorAll("[data-i18n]").forEach(el => {
+      const k = el.getAttribute("data-i18n");
+      if (dict[k]) el.textContent = dict[k];
+    });
+    document.getElementById("stageCaption").textContent = dict.caption;
+    document.getElementById("btnLangToggle").textContent = curLang === "zh" ? "EN" : "中";
+    renderFooter();
+  }
+
+  function renderFooter() {
+    const d = COPY[curLang];
+    const meta = document.getElementById("footerMeta");
+    const actions = document.getElementById("footerActions");
+    if (curStep === "welcome") {
+      meta.textContent = payloadMb;
+      actions.innerHTML = `<button type="button" class="btn-primary" id="btnStartInstall">${d.ctaInstall}</button>`;
+      document.getElementById("btnStartInstall").onclick = startInstall;
+    } else if (curStep === "installing") {
+      meta.textContent = "Windows x64";
+      actions.innerHTML = `<button type="button" class="btn-primary" disabled>${d.ctaInstalling}</button>`;
+    } else if (curStep === "done") {
+      meta.textContent = `v${appVersion}`;
+      if (launchedOnDone) {
+        actions.innerHTML = `<button type="button" class="btn-primary" id="btnDoneClose">${d.ctaClose}</button>`;
+        document.getElementById("btnDoneClose").onclick = () => postIpc({ cmd: "close" });
+      } else {
+        actions.innerHTML = `
+          <button type="button" class="btn-ghost" id="btnDoneClose">${d.ctaClose}</button>
+          <button type="button" class="btn-primary" id="btnLaunchNow">${d.ctaLaunch}</button>
+        `;
+        document.getElementById("btnDoneClose").onclick = () => postIpc({ cmd: "close" });
+        document.getElementById("btnLaunchNow").onclick = () => postIpc({ cmd: "launch", path: installPath });
+      }
+    } else if (curStep === "uninstall") {
+      meta.textContent = `Cymic v${appVersion}`;
+      actions.innerHTML = `
+        <button type="button" class="btn-ghost" id="btnUnCancel">${d.ctaCancel}</button>
+        <button type="button" class="btn-primary" id="btnUnConfirm" ${busy ? "disabled" : ""}>${busy ? d.ctaUninstalling : d.ctaUninstall}</button>
+      `;
+      document.getElementById("btnUnCancel").onclick = () => { if (!busy) postIpc({ cmd: "close" }); };
+      document.getElementById("btnUnConfirm").onclick = startUninstall;
+    } else if (curStep === "uninstalled") {
+      meta.textContent = `Cymic v${appVersion}`;
+      actions.innerHTML = `<button type="button" class="btn-primary" id="btnUnDoneClose">${d.ctaClose}</button>`;
+      document.getElementById("btnUnDoneClose").onclick = () => postIpc({ cmd: "close" });
+    }
+  }
+
+  function setStep(step) {
+    curStep = step;
+    document.querySelectorAll(".step-panel").forEach(p => {
+      p.classList.toggle("is-active", p.getAttribute("data-panel") === step);
+    });
+    renderFooter();
+  }
+
+  function clearErrors() {
+    document.getElementById("errorBanner").classList.remove("is-visible");
+    document.getElementById("unErrorBanner").classList.remove("is-visible");
+  }
+
+  function startInstall() {
+    if (busy) return;
+    clearErrors();
+    busy = true;
+    const shortcuts = document.getElementById("optShortcut").classList.contains("is-checked");
+    const autoLaunch = document.getElementById("optLaunch").classList.contains("is-checked");
+    document.getElementById("installFill").style.width = "0%";
+    document.getElementById("installPct").textContent = "0%";
+    document.getElementById("installStatusText").textContent = COPY[curLang].stages.prepare;
+    setStep("installing");
+    postIpc({
+      cmd: "install",
+      path: installPath,
+      shortcuts,
+      auto_launch: autoLaunch,
+    });
+  }
+
+  function startUninstall() {
+    if (busy) return;
+    clearErrors();
+    busy = true;
+    renderFooter();
+    const removeData = document.getElementById("optRemoveData").classList.contains("is-checked");
+    postIpc({
+      cmd: "uninstall",
+      remove_data: removeData,
+    });
+  }
+
+  // Native Rust -> WebView bridge
+  window.__CYMIC_SETUP__ = {
+    init(cfg) {
+      appVersion = cfg.version || "0.1.0";
+      payloadMb = cfg.payloadMb || "23.0 MB";
+      installPath = cfg.defaultDir || "";
+      document.getElementById("brandVer").textContent = `v${appVersion}`;
+      document.getElementById("installPathText").textContent = installPath;
+      document.getElementById("installPathText").title = installPath;
+      applyLang(cfg.lang || "zh");
+      setStep(cfg.mode === "uninstall" ? "uninstall" : "welcome");
+    },
+    setPath(newPath) {
+      installPath = newPath;
+      document.getElementById("installPathText").textContent = newPath;
+      document.getElementById("installPathText").title = newPath;
+    },
+    setProgress(pct, stageKey) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      document.getElementById("installFill").style.width = clamped + "%";
+      document.getElementById("installPct").textContent = clamped + "%";
+      const label = COPY[curLang].stages[stageKey] || COPY[curLang].stages.extract;
+      document.getElementById("installStatusText").textContent = label;
+    },
+    setDone(launched) {
+      busy = false;
+      launchedOnDone = !!launched;
+      setStep("done");
+    },
+    setUninstalled() {
+      busy = false;
+      setStep("uninstalled");
+    },
+    setError(msg) {
+      busy = false;
+      if (curStep === "uninstall") {
+        const el = document.getElementById("unErrorBanner");
+        el.textContent = msg;
+        el.classList.add("is-visible");
+        renderFooter();
+      } else {
+        setStep("welcome");
+        const el = document.getElementById("errorBanner");
+        el.textContent = msg;
+        el.classList.add("is-visible");
+      }
+    }
+  };
+
+  // =========================================================
+  // FINALIZED v8 LIVE SPECTRUM ENGINE (Default Style 3: Constant-Velocity Needles!)
+  // =========================================================
+  const modes = ["caps", "matrix", "needles"];
+  let modeIdx = 2; // Style 3: Mirrored Center Needles
+  const specIconEl = document.getElementById("demoSpectrumIcon");
+  function syncSpecIcon() { specIconEl.innerHTML = SPECTRUM_ICONS[modes[modeIdx]]; }
+  syncSpecIcon();
+
+  document.getElementById("demoCard").onclick = () => {
+    modeIdx = (modeIdx + 1) % modes.length;
+    syncSpecIcon();
+  };
+
+  const canvas = document.getElementById("demoSpectrum");
+  const ctx = canvas.getContext("2d");
+  const miniBars = Array.from(document.querySelectorAll(".mini-spectrum-bar"));
+  const miniSmooth = new Float32Array(7);
+  const timeCurEl = document.getElementById("demoTimeCur");
+  const progFillEl = document.getElementById("demoProgFill");
+
+  const MAX_COLS = 44;
+  const phys = {
+    bars: new Float32Array(MAX_COLS),
+    prevBars: new Float32Array(MAX_COLS),
+    caps: new Float32Array(MAX_COLS),
+    capVel: new Float32Array(MAX_COLS),
+    capAlpha: new Float32Array(MAX_COLS).fill(0.24),
+    needleH: new Float32Array(MAX_COLS),
+  };
+  const bins = new Float32Array(32);
+
+  const C1 = [126, 122, 232];
+  const C2 = [94, 90, 192];
+  function rgba(rgb, a) { return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a.toFixed(3)})`; }
+
+  function synthesizeBins(t) {
+    const bpm = 94;
+    const beatPos = (t * bpm) / 60;
+    const rawStep = beatPos * 4;
+    const stepIdx = Math.floor(rawStep);
+    let frac = rawStep - stepIdx;
+    const isOdd = (stepIdx & 1) === 1;
+    const swing = 0.14;
+    let step16 = stepIdx % 16;
+    if (!isOdd && frac > 1 - swing) {
+      step16 = (step16 + 1) % 16;
+      frac = (frac - (1 - swing)) / (1 + swing);
+    } else if (isOdd) {
+      frac = Math.min(1, frac * 1.12);
+    }
+    const barNum = Math.floor(beatPos / 4) % 4;
+
+    const kickBarA = [1.0, 0, 0, 0,   0, 0, 0.42, 0.88,   0, 0, 0.96, 0,   0, 0, 0, 0.34];
+    const kickBarB = [1.0, 0, 0, 0.46, 0, 0, 0, 0.86,     0, 0, 0.94, 0,   0, 0.52, 0, 0];
+    const kickEnv  = (barNum % 2 === 0 ? kickBarA : kickBarB)[step16] * Math.exp(-frac * 3.6);
+
+    const snarePat = [0, 0, 0, 0,  1.0, 0, 0, 0,  0, 0, 0, 0,  0.96, 0, 0, barNum === 3 ? 0.58 : 0];
+    const snareEnv = snarePat[step16] * Math.exp(-frac * 4.4);
+
+    const bassHitPat  = [0.82, 0, 0.58, 0,  0, 0.74, 0, 0,  0.86, 0, 0, 0.68,  0, 0, 0.78, 0];
+    const bassFreqPat = [0.16, 0.16, 0.22, 0.19,  0.19, 0.27, 0.24, 0.24,  0.14, 0.18, 0.25, 0.30,  0.22, 0.22, 0.28, 0.20];
+    const bassNoteEnv = bassHitPat[step16] * Math.exp(-frac * 3.0);
+    const bassCenter  = bassFreqPat[(step16 + barNum * 2) % 16];
+
+    const rhodesHit  = [0, 0, 0.88, 0,  0, 0, 0, 0.78,  0, 0.82, 0, 0,  0, 0, 0.92, 0];
+    const rhodesEnv  = rhodesHit[step16] * Math.exp(-frac * 2.6);
+    const rhodesRoot = [0.30, 0.35, 0.27, 0.39][barNum];
+
+    const moogActive = (barNum === 1 || barNum === 3) ? 1.0 : 0.48;
+    const moogGlide = 0.56 + 0.14 * Math.sin(beatPos * 0.72) + 0.06 * Math.sin(beatPos * 1.95);
+    const moogGate = Math.pow(Math.max(0, Math.sin(beatPos * 1.57 - 0.5)), 1.4) * moogActive;
+
+    const hatPat = [0.25, 0, 0.78, 0.30,  0.22, 0, 0.84, 0.35,  0.28, 0, 0.74, 0.42,  0.22, 0.48, 0.92, 0.26];
+    const hatEnv = hatPat[step16] * Math.exp(-frac * 5.4);
+    const hatPos = 0.76 + 0.14 * ((step16 * 5) % 4) / 3;
+
+    const boost = curStep === "installing" ? 1.08 : 1.0;
+
+    for (let i = 0; i < 32; i++) {
+      const f = i / 31;
+      const kick  = kickEnv * 0.96 * Math.exp(-Math.pow((f - 0.055) / 0.095, 2));
+      const bass  = bassNoteEnv * 0.76 * Math.exp(-Math.pow((f - bassCenter) / 0.068, 2));
+      const snare = snareEnv * (
+        0.82 * Math.exp(-Math.pow((f - 0.34) / 0.085, 2)) +
+        0.64 * Math.exp(-Math.pow((f - 0.62) / 0.075, 2))
+      );
+      const rhodes = rhodesEnv * (
+        0.74 * Math.exp(-Math.pow((f - rhodesRoot) / 0.055, 2)) +
+        0.66 * Math.exp(-Math.pow((f - (rhodesRoot + 0.13)) / 0.050, 2)) +
+        0.52 * Math.exp(-Math.pow((f - (rhodesRoot + 0.24)) / 0.045, 2))
+      );
+      const moog = moogGate * 0.72 * Math.exp(-Math.pow((f - moogGlide) / 0.048, 2));
+      const hat  = hatEnv * 0.68 * Math.exp(-Math.pow((f - hatPos) / 0.072, 2));
+      const shimmer = 0.032 * Math.abs(Math.sin(t * 7.8 + i * 1.91)) * Math.exp(-f * 0.9);
+      bins[i] = Math.max(0.025, Math.min(0.98, (kick + bass + snare + rhodes + moog + hat + shimmer) * boost));
+    }
+  }
+
+  function stepPhysics(dt, count) {
+    const attack = 1 - Math.exp(-dt * 28);
+    const fallSpeed = 0.78;
+    const gravity = 4.6;
+
+    for (let i = 0; i < count; i++) {
+      const pos = (i / Math.max(1, count - 1)) * 31;
+      const idx0 = Math.floor(pos);
+      const idx1 = Math.min(31, idx0 + 1);
+      const frac = pos - idx0;
+      const target = bins[idx0] * (1 - frac) + bins[idx1] * frac;
+
+      const prevBar = phys.bars[i];
+      phys.prevBars[i] = prevBar;
+      const nextBar = target > prevBar
+        ? prevBar + (target - prevBar) * attack
+        : Math.max(target, prevBar - fallSpeed * dt);
+      const bar = nextBar < 0.002 ? 0 : nextBar;
+      phys.bars[i] = bar;
+
+      const barVel = (bar - prevBar) / Math.max(0.004, dt);
+      let y = phys.caps[i];
+      let v = phys.capVel[i];
+      y = y + v * dt - 0.5 * gravity * dt * dt;
+      v = v - gravity * dt;
+
+      if (y <= bar) {
+        y = bar;
+        if (barVel > 0.14) v = Math.max(v, Math.min(1.26, barVel * 0.19));
+        else if (v < -0.45) v = -v * 0.22;
+        else v = 0;
+      }
+      if (y >= 1.0) { y = 1.0; if (v > 0) v = 0; }
+      if (y <= 0.0) { y = 0.0; v = v < -0.45 ? -v * 0.18 : 0; }
+
+      phys.caps[i] = y;
+      phys.capVel[i] = v;
+
+      const targetAlpha = 0.16 + 0.84 * Math.pow(Math.min(1, y * 1.45), 0.72);
+      const alphaRate = targetAlpha > phys.capAlpha[i] ? 1 - Math.exp(-dt * 6.4) : 1 - Math.exp(-dt * 2.0);
+      phys.capAlpha[i] += (targetAlpha - phys.capAlpha[i]) * alphaRate;
+    }
+  }
+
+  function drawGravityCaps(w, h, count) {
+    const gap = 4, colW = (w - gap * (count - 1)) / count, bottomY = h - 1, capH = 2.2, tightSeam = 1.0;
+    const usableH = h - capH - tightSeam - 2.5;
+    for (let i = 0; i < count; i++) {
+      const t = i / Math.max(1, count - 1);
+      const colRgb = [
+        Math.round(C1[0] + (C2[0] - C1[0]) * t),
+        Math.round(C1[1] + (C2[1] - C1[1]) * t),
+        Math.round(C1[2] + (C2[2] - C1[2]) * t),
+      ];
+      const x = i * (colW + gap), barNorm = phys.bars[i], capNorm = phys.caps[i];
+      const barH = Math.max(1.8, barNorm * usableH), barY = bottomY - barH;
+      const barGrad = ctx.createLinearGradient(0, barY, 0, bottomY);
+      barGrad.addColorStop(0, rgba(colRgb, 0.92));
+      barGrad.addColorStop(1, rgba(colRgb, 0.22));
+      ctx.fillStyle = barGrad;
+      ctx.beginPath();
+      ctx.roundRect(x, barY, colW, barH, [1.5, 1.5, 0.8, 0.8]);
+      ctx.fill();
+
+      const capLevelPx = Math.max(barH, capNorm * usableH);
+      const capY = Math.max(1.5, bottomY - capLevelPx - tightSeam - capH);
+      const capAlpha = Math.max(0.14, Math.min(0.98, phys.capAlpha[i]));
+      ctx.fillStyle = `rgba(255, 255, 255, ${capAlpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.roundRect(x, capY, colW, capH, 1);
+      ctx.fill();
+    }
+  }
+
+  function drawVfdMatrix(w, h, count) {
+    const rows = 9, colGap = 4.5, rowGap = 1.9;
+    const colW = (w - colGap * (count - 1)) / count;
+    const cellH = (h - rowGap * (rows - 1) - 1) / rows;
+    for (let i = 0; i < count; i++) {
+      const t = i / Math.max(1, count - 1);
+      const colRgb = [
+        Math.round(C1[0] + (C2[0] - C1[0]) * t),
+        Math.round(C1[1] + (C2[1] - C1[1]) * t),
+        Math.round(C1[2] + (C2[2] - C1[2]) * t),
+      ];
+      const x = i * (colW + colGap);
+      const litRows = Math.round(phys.bars[i] * rows);
+      const capRow = phys.caps[i] > 0.03 ? Math.min(rows - 1, Math.floor(phys.caps[i] * rows)) : -1;
+      const capAlpha = Math.max(0.18, Math.min(0.96, phys.capAlpha[i]));
+      for (let r = 0; r < rows; r++) {
+        const y = h - 0.5 - (r + 1) * cellH - r * rowGap;
+        if (r === capRow && capRow >= litRows) ctx.fillStyle = `rgba(255, 255, 255, ${capAlpha.toFixed(3)})`;
+        else if (r < litRows) ctx.fillStyle = rgba(colRgb, 0.36 + ((r + 1) / rows) * 0.56);
+        else ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+        ctx.beginPath();
+        ctx.roundRect(x, y, colW, cellH, 1);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawMirroredNeedles(w, h, count, dt) {
+    const gap = 5.2;
+    const needleW = Math.max(2, (w - gap * (count - 1)) / count);
+    const actualGap = (w - needleW * count) / Math.max(1, count - 1);
+    const midY = h * 0.5;
+    const maxHalf = h * 0.48;
+    const riseA = 1 - Math.exp(-dt * 28);
+    const constFallPx = maxHalf * 0.82 * dt;
+
+    for (let i = 0; i < count; i++) {
+      const distNorm = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2);
+      const srcPos = distNorm * 31 * 0.86;
+      const idx0 = Math.floor(srcPos);
+      const idx1 = Math.min(31, idx0 + 1);
+      const frac = srcPos - idx0;
+      const rawVal = Math.min(1, (bins[idx0] * (1 - frac) + bins[idx1] * frac) * 1.42);
+      const envelope = 0.42 + 0.58 * Math.pow(Math.sin(((i + 0.5) / count) * Math.PI), 0.26);
+      const targetH = rawVal * envelope * maxHalf;
+
+      phys.needleH[i] = targetH > phys.needleH[i]
+        ? phys.needleH[i] + (targetH - phys.needleH[i]) * riseA
+        : Math.max(targetH, phys.needleH[i] - constFallPx);
+      const halfH = Math.max(1.6, phys.needleH[i]);
+      const val = Math.min(1, halfH / maxHalf);
+
+      const x = i * (needleW + actualGap);
+      const t = i / Math.max(1, count - 1);
+      const mixRgb = [
+        Math.round(C1[0] + (C2[0] - C1[0]) * t),
+        Math.round(C1[1] + (C2[1] - C1[1]) * t),
+        Math.round(C1[2] + (C2[2] - C1[2]) * t),
+      ];
+      const whiteMix = [
+        Math.round(mixRgb[0] * 0.45 + 255 * 0.55),
+        Math.round(mixRgb[1] * 0.45 + 255 * 0.55),
+        Math.round(mixRgb[2] * 0.45 + 255 * 0.55),
+      ];
+      ctx.fillStyle = rgba(whiteMix, 0.46 + val * 0.52);
+      ctx.beginPath();
+      ctx.roundRect(x, midY - halfH, needleW, halfH * 2, needleW / 2);
+      ctx.fill();
+    }
+  }
+
+  const MINI_BANDS_7 = [
+    { start: 0, end: 3, gain: 0.96 },
+    { start: 4, end: 7, gain: 1.04 },
+    { start: 8, end: 11, gain: 1.12 },
+    { start: 12, end: 16, gain: 1.20 },
+    { start: 17, end: 21, gain: 1.28 },
+    { start: 22, end: 26, gain: 1.38 },
+    { start: 27, end: 31, gain: 1.48 },
+  ];
+
+  let lastT = performance.now();
+  let trackSec = 48;
+
+  function tick(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
+    lastT = now;
+    const t = now / 1000;
+
+    trackSec = (trackSec + dt) % 234;
+    const m = Math.floor(trackSec / 60);
+    const s = Math.floor(trackSec % 60);
+    timeCurEl.textContent = `${m}:${s < 10 ? "0" : ""}${s}`;
+    progFillEl.style.width = `${((trackSec / 234) * 100).toFixed(2)}%`;
+
+    synthesizeBins(t);
+
+    const riseA = 1 - Math.exp(-dt * 24);
+    const miniFallSpeed = 0.85;
+    for (let idx = 0; idx < 7; idx++) {
+      const bnd = MINI_BANDS_7[idx];
+      let sum = 0, peak = 0, cnt = 0;
+      for (let b = bnd.start; b <= bnd.end; b++) {
+        sum += bins[b];
+        if (bins[b] > peak) peak = bins[b];
+        cnt++;
+      }
+      const energy = Math.min(1, ((sum / cnt) * 0.48 + peak * 0.52) * bnd.gain);
+      miniSmooth[idx] = energy > miniSmooth[idx]
+        ? miniSmooth[idx] + (energy - miniSmooth[idx]) * riseA
+        : Math.max(energy, miniSmooth[idx] - miniFallSpeed * dt);
+      const sy = Math.max(0.18, Math.min(1, 0.18 + miniSmooth[idx] * 0.86));
+      miniBars[idx].style.transform = `scaleY(${sy.toFixed(4)})`;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = 378, h = 46;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const mode = modes[modeIdx];
+    if (mode === "caps") { stepPhysics(dt, 32); drawGravityCaps(w, h, 32); }
+    else if (mode === "matrix") { stepPhysics(dt, 28); drawVfdMatrix(w, h, 28); }
+    else { drawMirroredNeedles(w, h, 40, dt); }
+    ctx.restore();
+
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  // Reveal native window cleanly after first painted frame (zero white flash)
+  window.addEventListener("DOMContentLoaded", () => {
+    requestAnimationFrame(() => postIpc({ cmd: "ready" }));
+  });
+</script>
+</body>
+</html>

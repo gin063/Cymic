@@ -1,5 +1,28 @@
 # CHANGELOG — Cymic
 
+## 2026-12-18 — V0.7.19 自研无边框黑曜石 WebView2 安装/卸载器 + 一键发布脚本（替代 NSIS）
+
+### 做了什么
+- **新增独立自研安装/卸载器 crate（[installer/](installer)）**：
+  - 彻底替代 NSIS MUI2，复用仓库已有的 `tao 0.38` + `wry 0.58` + `flate2 1.1` + `windows 0.58` + `winreg 0.56` + `tauri-winres 0.3`（零新增第三方依赖）。
+  - **一体化无边框黑曜石视觉（`756×444`，零分割线、全无损矢量 SVG、原生高 DPI）**：午夜靛紫黑曜石氛围底色 + 100% 原创零版权虚拟封面（`Still Water — Sora Veil`）+ 1:1 像素复刻真实 Cymic 胶囊与小卡片（默认样式 3 极简对称细针，恒定像素/秒线性匀速回流）；主按钮纯平白底黑粗字、次按钮半透明边框白粗字、零悬浮上移、无红色卸载警告、全文去重名统一称呼「浮岛」。
+  - **完整安装/卸载能力**：`build.rs` 自动读取 `tauri.conf.json` 版本号、gzip-9 压入 `cymic.exe` 并内嵌官方 `icon.ico` 与 Windows 版本元数据；支持原生 Win32 `IFileOpenDialog` 选目录、升级前自动关闭旧进程、64KB 流式解压真实进度条、COM `IShellLinkW` 创建桌面与开始菜单快捷方式、注册 `HKCU\...\Uninstall\Cymic` 系统标准卸载项、复用自身作为 `uninstall.exe --uninstall`（支持可选清理 `%APPDATA%/dev.levi.cymic` 与延迟自清理残留目录）；WebView2 数据目录固定在 `%TEMP%\cymic-setup-wv2`，不污染下载目录与安装目录。
+- **固化以后封装标准（[build-installer.ps1](scripts/build-installer.ps1) + [package.json](package.json)）**：
+  - 新增 `npm run build:release` / `npm run build:installer` 一键产出 `release/Cymic_<ver>_x64-setup.exe` 与 `release/Cymic_<ver>_x64_portable.exe`。
+  - 清理废弃的 NSIS 位图（`nsis-sidebar.bmp` / `nsis-header.bmp`）及 `tauri.conf.json` 旧 NSIS 配置，同步更新 [README.md](README.md)。
+
+### 当前状态
+- 发布版编译通过：`Cymic_0.1.0_x64-setup.exe`（19.1 MB，图标与 VersionInfo 验证通过），安装模式与 `--uninstall` 卸载模式实机启动、WebView2 渲染就绪与干净退出均已验证通过；已推送 GitHub `main` 并覆盖更新 `v0.1.0` Release 安装包。
+
+### 待办
+- 升级封面取色算法：修复黑底少量高饱和点缀封面（黑绿 `2001`、黑金 `Down`）在小卡片与横/竖胶囊频谱中被压成灰阶的问题。
+- 优化左右吸附竖版迷你胶囊（`island-compact-side`）纯黑封面右侧与黑曜石背景融在一起的边界辨识度。
+- 升级 Cymic 主程序频谱样式 3（`SpectrumVisualizer.tsx`）：改用恒定速率线性回流，让短柱先归位、长柱慢归位。
+- 制作 Cymic 产品发布渲染宣传视频（Remotion + 真实组件 + FFmpeg / Blender）。
+- 后续规划：macOS 版 + Apple Music 接入 + 托盘可选打赏入口。
+
+---
+
 ## 2026-12-18 — V0.7.18 修复审计查出的 2 处隐性副作用（抽屉关闭跳动 + 队列行内过渡残留）
 
 ### 做了什么
