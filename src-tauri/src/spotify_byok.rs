@@ -190,6 +190,7 @@ struct PlaylistSnapshotMeta {
 pub struct SpotifyByokClient {
     config_path: PathBuf,
     index_path: PathBuf,
+    error_log_path: PathBuf,
     http_inner: Arc<std::sync::RwLock<Option<reqwest::Client>>>,
     accept_lang: Arc<std::sync::RwLock<String>>,
     auth: Arc<Mutex<StoredAuth>>,
@@ -219,11 +220,45 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Zero-dependency UTC timestamp formatter (`YYYY-MM-DD HH:MM:SS UTC`) for `cymic_error.log`.
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let h = secs_of_day / 3600;
+    let m = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", yr, mo, d, h, m, s)
+}
+
+fn extract_spotify_error_msg(body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    let raw = val
+        .get("error")
+        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+        .or_else(|| val.get("error_description").and_then(|d| d.as_str()))
+        .unwrap_or("")
+        .trim();
+    raw.chars().take(160).collect()
+}
+
 impl SpotifyByokClient {
     pub fn new(config_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&config_dir);
         let config_path = config_dir.join("spotify_byok.json");
         let index_path = config_dir.join("playlist_index.json");
+        let error_log_path = config_dir.join("cymic_error.log");
         let loaded = std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<StoredAuth>(&s).ok())
@@ -238,6 +273,7 @@ impl SpotifyByokClient {
         Self {
             config_path,
             index_path,
+            error_log_path,
             http_inner: Arc::new(std::sync::RwLock::new(None)),
             accept_lang: Arc::new(std::sync::RwLock::new(
                 "zh-CN,zh-HK;q=0.9,zh;q=0.8".to_string(),
@@ -407,7 +443,36 @@ impl SpotifyByokClient {
         })
     }
 
+    /// Appends a single timestamped error line to `%APPDATA%\dev.levi.cymic\cymic_error.log`.
+    /// Never writes tokens/credentials; auto-rotates at 256 KB so disk usage is strictly bounded.
+    fn log_error(&self, scope: &str, detail: &str) {
+        use std::io::Write;
+        if let Ok(meta) = std::fs::metadata(&self.error_log_path) {
+            if meta.len() > 256 * 1024 {
+                let backup = self.error_log_path.with_extension("log.old");
+                let _ = std::fs::remove_file(&backup);
+                let _ = std::fs::rename(&self.error_log_path, &backup);
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.error_log_path)
+        {
+            let clean = detail.replace(['\r', '\n'], " ");
+            let _ = writeln!(file, "[{}] [{}] {}", format_utc_timestamp(now_unix()), scope, clean);
+        }
+    }
+
     async fn valid_access_token(&self) -> Result<String, String> {
+        self.obtain_access_token(false).await
+    }
+
+    async fn force_refresh_access_token(&self) -> Result<String, String> {
+        self.obtain_access_token(true).await
+    }
+
+    async fn obtain_access_token(&self, force_refresh: bool) -> Result<String, String> {
         let mut guard = self.auth.lock().await;
         if guard.client_id.is_empty()
             || (guard.access_token.is_empty() && guard.refresh_token.is_empty())
@@ -415,7 +480,7 @@ impl SpotifyByokClient {
             return Err("未连接 Spotify API".to_string());
         }
 
-        if !guard.access_token.is_empty() && now_unix() < guard.expires_at_unix {
+        if !force_refresh && !guard.access_token.is_empty() && now_unix() < guard.expires_at_unix {
             return Ok(guard.access_token.clone());
         }
 
@@ -433,16 +498,23 @@ impl SpotifyByokClient {
             ])
             .send()
             .await
-            .map_err(|e| format!("刷新 Token 失败: {}", e))?;
+            .map_err(|e| {
+                self.log_error("token_refresh", &format!("network error: {}", e));
+                format!("刷新 Token 失败: {}", e)
+            })?;
 
         if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let msg = extract_spotify_error_msg(&body);
+            self.log_error("token_refresh", &format!("status={} msg={}", status, msg));
             return Err("Spotify Token 刷新失败，请重新连接".to_string());
         }
 
-        let token: TokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析刷新 Token 失败: {}", e))?;
+        let token: TokenResponse = resp.json().await.map_err(|e| {
+            self.log_error("token_refresh", &format!("parse error: {}", e));
+            format!("解析刷新 Token 失败: {}", e)
+        })?;
 
         guard.access_token = token.access_token.clone();
         if let Some(rt) = token.refresh_token {
@@ -453,6 +525,82 @@ impl SpotifyByokClient {
         guard.expires_at_unix = now_unix() + token.expires_in.saturating_sub(60);
         self.save(&guard).await;
         Ok(guard.access_token.clone())
+    }
+
+    /// Resilient GET helper for library/catalog reads:
+    /// - 0ms extra overhead on normal 2xx responses
+    /// - Auto-refreshes token once on unexpected `401` (e.g. post-sleep token invalidation)
+    /// - Auto-retries once with backoff on `429` (`Retry-After`, max 3s) or transient `5xx`
+    /// - Logs any final failure (with Spotify's `error.message`) to `cymic_error.log`
+    async fn get_with_retry(&self, scope: &str, url: &str) -> Result<reqwest::Response, String> {
+        let mut token = self.valid_access_token().await?;
+        let mut refreshed_on_401 = false;
+
+        for attempt in 0..2 {
+            let resp = match self.client().get(url).bearer_auth(&token).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    self.log_error(scope, &format!("url={} network_err={}", url, e));
+                    return Err(e.to_string());
+                }
+            };
+
+            let code = resp.status().as_u16();
+            if code == 401 && !refreshed_on_401 {
+                refreshed_on_401 = true;
+                self.log_error(scope, &format!("url={} status=401 -> force token refresh", url));
+                token = self.force_refresh_access_token().await?;
+                continue;
+            }
+            if code == 429 && attempt == 0 {
+                let wait_sec = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 3);
+                self.log_error(
+                    scope,
+                    &format!("url={} status=429 retry_after={}s", url, wait_sec),
+                );
+                tokio::time::sleep(Duration::from_secs(wait_sec)).await;
+                continue;
+            }
+            if (500..=599).contains(&code) && attempt == 0 {
+                self.log_error(scope, &format!("url={} status={} -> retry", url, code));
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+
+        Err("请求重试后仍失败".to_string())
+    }
+
+    async fn format_and_log_http_err(
+        &self,
+        scope: &str,
+        url: &str,
+        prefix: &str,
+        resp: reqwest::Response,
+    ) -> String {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = extract_spotify_error_msg(&body);
+        self.log_error(
+            scope,
+            &format!("url={} status={} msg={}", url, status, detail),
+        );
+        if detail.is_empty() {
+            format!("{} ({})", prefix, status)
+        } else {
+            format!("{} ({}: {})", prefix, status, detail)
+        }
     }
 
     pub async fn is_connected(&self) -> bool {
@@ -1472,7 +1620,14 @@ impl SpotifyByokClient {
         let search_opt = search_handle.await.ok().flatten();
 
         if !artist_resp.status().is_success() {
-            return Err(format!("读取歌手信息失败 ({})", artist_resp.status()));
+            return Err(self
+                .format_and_log_http_err(
+                    "get_artist_detail",
+                    &artist_url,
+                    "读取歌手信息失败",
+                    artist_resp,
+                )
+                .await);
         }
         let a_val: serde_json::Value = artist_resp.json().await.map_err(|e| e.to_string())?;
         let name = a_val
@@ -1612,16 +1767,12 @@ impl SpotifyByokClient {
     }
 
     pub async fn get_album_detail(&self, album_id: String) -> Result<AlbumDetail, String> {
-        let token = self.valid_access_token().await?;
-        let resp = self
-            .client()
-            .get(format!("https://api.spotify.com/v1/albums/{}", album_id))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let album_url = format!("https://api.spotify.com/v1/albums/{}", album_id);
+        let resp = self.get_with_retry("get_album_detail", &album_url).await?;
         if !resp.status().is_success() {
-            return Err(format!("读取专辑信息失败 ({})", resp.status()));
+            return Err(self
+                .format_and_log_http_err("get_album_detail", &album_url, "读取专辑信息失败", resp)
+                .await);
         }
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         let name = val
@@ -1766,19 +1917,19 @@ impl SpotifyByokClient {
             }
             pages += 1;
 
-            let resp = self
-                .client()
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let resp = self.get_with_retry("get_user_playlists", &url).await?;
             if resp.status().as_u16() == 403 {
+                let _ = self
+                    .format_and_log_http_err("get_user_playlists", &url, "读取个人歌单受限", resp)
+                    .await;
                 return Err("缺少歌单读取权限，请断开后重新授权一次 Spotify API".to_string());
             }
             if !resp.status().is_success() {
+                let err_msg = self
+                    .format_and_log_http_err("get_user_playlists", &url, "读取个人歌单失败", resp)
+                    .await;
                 if out.is_empty() {
-                    return Err(format!("读取个人歌单失败 ({})", resp.status()));
+                    return Err(err_msg);
                 }
                 break;
             }
@@ -1942,18 +2093,18 @@ impl SpotifyByokClient {
         }
 
         // 1. Fetch playlist metadata + first embedded page
-        let meta_resp = self
-            .client()
-            .get(format!("https://api.spotify.com/v1/playlists/{}", playlist_id))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let meta_url = format!("https://api.spotify.com/v1/playlists/{}", playlist_id);
+        let meta_resp = self.get_with_retry("get_playlist_detail", &meta_url).await?;
         if meta_resp.status().as_u16() == 403 {
+            let _ = self
+                .format_and_log_http_err("get_playlist_detail", &meta_url, "读取歌单受限", meta_resp)
+                .await;
             return Err("缺少歌单读取权限或该歌单受限，请断开重连一次授权".to_string());
         }
         if !meta_resp.status().is_success() {
-            return Err(format!("读取歌单失败 ({})", meta_resp.status()));
+            return Err(self
+                .format_and_log_http_err("get_playlist_detail", &meta_url, "读取歌单失败", meta_resp)
+                .await);
         }
         let val: serde_json::Value = meta_resp.json().await.map_err(|e| e.to_string())?;
         let name = val
@@ -2041,7 +2192,8 @@ impl SpotifyByokClient {
             }
         }
 
-        // 3. Concurrently paginate ALL remaining pages (8-way parallel batches, up to 2000 tracks)
+        // 3. Concurrently paginate ALL remaining pages (4-way parallel batches to respect
+        //    Spotify Dev Mode 30s burst rate limits, up to 2000 tracks)
         let cap_total = total_expected.min(2000);
         if fetched_raw_offset < cap_total {
             let page_size = 100usize;
@@ -2052,7 +2204,7 @@ impl SpotifyByokClient {
                 off += page_size;
             }
 
-            for chunk in offsets.chunks(8) {
+            for chunk in offsets.chunks(4) {
                 let mut set = tokio::task::JoinSet::new();
                 for &page_offset in chunk {
                     let http = self.client();
@@ -2710,19 +2862,18 @@ impl SpotifyByokClient {
     }
 
     pub async fn get_recently_played(&self) -> Result<Vec<QueueTrackItem>, String> {
-        let token = self.valid_access_token().await?;
-        let resp = self
-            .client()
-            .get("https://api.spotify.com/v1/me/player/recently-played?limit=30")
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let recent_url = "https://api.spotify.com/v1/me/player/recently-played?limit=30";
+        let resp = self.get_with_retry("get_recently_played", recent_url).await?;
         if resp.status().as_u16() == 403 {
+            let _ = self
+                .format_and_log_http_err("get_recently_played", recent_url, "读取最近播放受限", resp)
+                .await;
             return Err("NEED_REAUTH_RECENT".to_string());
         }
         if !resp.status().is_success() {
-            return Err(format!("读取最近播放失败 ({})", resp.status()));
+            return Err(self
+                .format_and_log_http_err("get_recently_played", recent_url, "读取最近播放失败", resp)
+                .await);
         }
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -2756,36 +2907,16 @@ impl SpotifyByokClient {
                 albums: Vec::new(),
             });
         }
-        let token = self.valid_access_token().await?;
         // Spotify Feb 2026 Web API caps `/v1/search` `limit` at 10 (values > 10 return 400 Bad Request)
         let url = format!(
             "https://api.spotify.com/v1/search?q={}&type=track,artist,album&limit=10",
             urlencoding::encode(q)
         );
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = self.get_with_retry("search_catalog", &url).await?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let detail = resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .map(str::to_string)
-                })
-                .filter(|s| !s.is_empty());
-            return Err(match detail {
-                Some(msg) => format!("搜索失败 ({status}: {msg})"),
-                None => format!("搜索失败 ({status})"),
-            });
+            return Err(self
+                .format_and_log_http_err("search_catalog", &url, "搜索失败", resp)
+                .await);
         }
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
 
@@ -2891,18 +3022,18 @@ impl SpotifyByokClient {
     }
 
     async fn get_liked_songs_detail(&self, token: &str) -> Result<PlaylistDetail, String> {
-        let first_resp = self
-            .client()
-            .get("https://api.spotify.com/v1/me/tracks?limit=50&offset=0")
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let first_url = "https://api.spotify.com/v1/me/tracks?limit=50&offset=0";
+        let first_resp = self.get_with_retry("get_liked_songs", first_url).await?;
         if first_resp.status().as_u16() == 403 {
+            let _ = self
+                .format_and_log_http_err("get_liked_songs", first_url, "读取已点赞受限", first_resp)
+                .await;
             return Err("缺少喜欢曲库读取权限，请重连 Spotify".to_string());
         }
         if !first_resp.status().is_success() {
-            return Err(format!("读取已点赞失败 ({})", first_resp.status()));
+            return Err(self
+                .format_and_log_http_err("get_liked_songs", first_url, "读取已点赞失败", first_resp)
+                .await);
         }
         let first_val: serde_json::Value = first_resp.json().await.map_err(|e| e.to_string())?;
         let total = first_val

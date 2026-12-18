@@ -1,5 +1,30 @@
 # CHANGELOG — Cymic
 
+## 2026-12-19 — V0.7.25 曲库 API 容错重试加固 + 自轮转本地错误日志
+
+### 做了什么
+- **曲库与目录读取接口安全加固（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)，前端零改动、正常请求 0ms 额外开销）**：
+  - 新增统一 `get_with_retry` 容错层，覆盖 `get_user_playlists`、`get_playlist_detail`、`get_liked_songs_detail`、`get_album_detail`、`get_recently_played`、`search_catalog`：
+    - 遭遇意外 `401`（如电脑休眠唤醒后 Token 提前失效）自动强制刷新 Token 并重试 1 次；
+    - 遭遇 `429` 按 `Retry-After`（上限 3s）退避重试 1 次，遭遇瞬时 `5xx` 或网络闪断等待 `350–450ms` 重试 1 次；
+  - 大歌单并发分页由 8 路降为 4 路，避免触发 Spotify 开发模式 30s 突发滑窗流控；
+  - 所有非 2xx 报错统一透出 Spotify 响应体中的 `error.message`，便于快速判断原因；`loadPlaylists` 失败时继续保留已加载歌单。
+- **新增轻量自轮转本地错误日志（`%APPDATA%\dev.levi.cymic\cymic_error.log`）**：
+  - 零新增依赖、正常播放 0 磁盘 I/O，仅在实际报错时追加一行 `[UTC 时间] [模块] url=... status=... msg=...`；
+  - 严禁记录 Token / Client ID 等任何凭据；单文件超过 256 KB 自动轮转为 `cymic_error.log.old`，卸载勾选清除用户数据时一并清理。
+- **Toast 提示卡片改版为柔白底黑字无描边平面卡片 + 频谱同款非对称淡入淡出（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 彻底移除反光高光、3D 立体/内描边、微颗粒、半透明毛玻璃及前置勾号/图标；
+  - 改为无描边柔白实色平面卡片（`#f2f2f5` 底 + `12px / 500 Medium` `#09090b` 锐利黑字，报错态 `#b91c1c`；关闭 `font-synthesis` 与常驻 `will-change` 并用 `transform: none` 消除浅底亚像素模糊，搭配沉稳双层外投影）；
+  - 大卡片展开侧栏抽屉时将 Toast 锚定在抽屉侧卡片底部居中（同时适配右侧贴边时的镜像方向），不再跨骑左右两卡拼缝；
+  - 动效改写为常驻节点纯 CSS GPU 合成过渡（参考频谱切换按钮的非对称节奏：入场 `260ms cubic-bezier(0.22, 1, 0.36, 1)`、出场 `420ms cubic-bezier(0.4, 0, 0.2, 1)`，伴随 `4px` 轻微上浮/落回），消除卸载闪现与掉帧感；点击卡片可立即关闭且不触发水波纹。
+- **沉淀全项目权威设计体系与项目级开发规则（[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) + [GEMINI.md](GEMINI.md)）**：
+  - 将全局默认视觉铁律（纯实色无描边平面、禁用反光/3D/毛玻璃/硬分割线/彩色 Emoji）、品牌 `[Logo]YMIC` 像素级对齐参数、字体分工、四态尺寸、已定稿频谱/歌词/取色保护清单、全局 UX 交互标准、自定义安装向导定稿规范、性能护栏全部明文归档，供后续迭代直接遵循。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build`（`tsc` + Vite）全部 0 报错 0 警告通过；待用户确认后 `git push`（及按需刷新 `v0.1.0` Release）。
+
+---
+
 ## 2026-12-19 — V0.7.24 根治间歇性全员卡顿（SMTC 封面广播风暴 + 笔记本双显卡/EcoQoS 限频）+ 修复当前曲目歌单归属未刷新
 
 ### 做了什么

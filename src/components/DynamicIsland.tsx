@@ -758,6 +758,12 @@ function handleListGlideLeave(e: React.MouseEvent<HTMLDivElement>) {
   inner.style.transform = "translate3d(0px, 0, 0)";
 }
 
+function isErrorToastMessage(msg: string): boolean {
+  return /(失败|缺少|错误|请先|无法|过期|受限|未获取|不支持|仅在|failed|error|connect|reconnect|unavailable|missing|invalid|400|401|403|404|429|500|502|503)/i.test(
+    msg
+  );
+}
+
 function ListGlideText({
   className,
   children,
@@ -1235,6 +1241,10 @@ export function DynamicIsland({
   const [checkedPlaylists, setCheckedPlaylists] = useState<Record<string, boolean>>({});
   const [membershipRefreshTick, setMembershipRefreshTick] = useState(0);
   const [spectrumBtnVisible, setSpectrumBtnVisible] = useState(false);
+  const lastToastRef = useRef<string>("");
+  if (toast) {
+    lastToastRef.current = toast;
+  }
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [newPlName, setNewPlName] = useState("");
   const [newPlDesc, setNewPlDesc] = useState("");
@@ -4115,6 +4125,28 @@ export function DynamicIsland({
         ? `queue-${queueTab}`
         : drawer;
 
+  const renderToastOverlay = (anchorSidePanel = false) => {
+    const isVisible = Boolean(toast);
+    const displayText = toast ?? lastToastRef.current;
+    const isErr = Boolean(displayText && isErrorToastMessage(displayText));
+    return (
+      <div
+        className={`island-toast-anchor ${anchorSidePanel ? "is-side-anchored" : ""}`}
+        aria-live="polite"
+      >
+        <div
+          className={`island-toast ${isVisible ? "is-visible" : ""} ${isErr ? "is-error" : ""}`}
+          role={isErr ? "alert" : "status"}
+          aria-hidden={!isVisible}
+          data-no-ripple="true"
+          onClick={isVisible ? onClearToast : undefined}
+        >
+          <span className="island-toast-text">{displayText}</span>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <motion.div
       ref={shellRef}
@@ -4537,19 +4569,7 @@ export function DynamicIsland({
                 )}
               </AnimatePresence>
 
-              <AnimatePresence>
-                {toast && (
-                  <motion.div
-                    className="island-toast"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    onClick={onClearToast}
-                  >
-                    <span>{toast}</span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+              {renderToastOverlay(posterSideOpen)}
             </motion.div>
           )}
 
@@ -4796,19 +4816,7 @@ export function DynamicIsland({
                 </div>
               </div>
 
-              <AnimatePresence>
-                {toast && (
-                  <motion.div
-                    className="island-toast"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    onClick={onClearToast}
-                  >
-                    <span>{toast}</span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+              {renderToastOverlay()}
 
               <AnimatePresence>
                 {drawer !== "none" && (
