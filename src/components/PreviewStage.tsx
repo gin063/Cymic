@@ -54,7 +54,7 @@ export function PreviewStage({
       {backdrop === "code-ide" && (
         <div className="mock-ide-chrome" aria-hidden="true">
           <div className="mock-ide-topbar">
-            <span>pulse-island — DynamicIsland.tsx</span>
+            <span>cymic — DynamicIsland.tsx</span>
             <span>Windows 11 · Tauri v2 Preview</span>
           </div>
           <div className="mock-ide-code">

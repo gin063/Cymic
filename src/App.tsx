@@ -1,19 +1,158 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useMediaBridge } from "./bridge/mediaBridge";
 import { DynamicIsland } from "./components/DynamicIsland";
 import { PreviewStage } from "./components/PreviewStage";
+import { TrayMenuCard, type TrayMenuState } from "./components/TrayMenuCard";
+import type { LocalePref } from "./i18n";
 import type { IslandMode, SpectrumStyle, StageBackdrop } from "./types/media";
 
 const SPECTRUM_ORDER: SpectrumStyle[] = ["caps", "matrix", "needles"];
+const LIQUID_STORAGE_KEY = "cymic_liquid_effect_v2";
+
+function loadLiquidEnabled(): boolean {
+  try {
+    const v = window.localStorage.getItem(LIQUID_STORAGE_KEY);
+    if (v === "1" || v === "true") return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+const CLOSED_TRAY_MENU: TrayMenuState = {
+  open: false,
+  x: 0,
+  y: 0,
+  islandVisible: true,
+  spotifyOnly: true,
+};
 
 export function App() {
   const bridge = useMediaBridge();
   const [backdrop, setBackdrop] = useState<StageBackdrop>("dark-desktop");
   const [forcedMode, setForcedMode] = useState<IslandMode | null>(null);
   const [spectrumStyle, setSpectrumStyle] = useState<SpectrumStyle>("caps");
+  const [islandVisible, setIslandVisible] = useState<boolean>(true);
+  const [liquidEnabled, setLiquidEnabled] = useState<boolean>(loadLiquidEnabled);
+  const [trayMenu, setTrayMenu] = useState<TrayMenuState>(CLOSED_TRAY_MENU);
 
   useEffect(() => {
     document.documentElement.classList.toggle("tauri-runtime", bridge.isTauri);
+  }, [bridge.isTauri]);
+
+  // Listen for custom obsidian system-tray events from Rust
+  useEffect(() => {
+    if (!bridge.isTauri) return;
+    let disposed = false;
+    let unlistenMenu: (() => void) | null = null;
+    let unlistenVis: (() => void) | null = null;
+
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      if (disposed) return;
+      unlistenMenu = await listen<{
+        open: boolean;
+        x: number;
+        y: number;
+        island_visible: boolean;
+        spotify_only: boolean;
+      }>("app://tray-menu", (ev) => {
+        setIslandVisible(ev.payload.island_visible);
+        setTrayMenu({
+          open: ev.payload.open,
+          x: ev.payload.x,
+          y: ev.payload.y,
+          islandVisible: ev.payload.island_visible,
+          spotifyOnly: ev.payload.spotify_only,
+        });
+      });
+      unlistenVis = await listen<boolean>("app://set-island-vis", (ev) => {
+        setIslandVisible(Boolean(ev.payload));
+        setTrayMenu((cur) => ({ ...cur, islandVisible: Boolean(ev.payload) }));
+      });
+    });
+
+    return () => {
+      disposed = true;
+      unlistenMenu?.();
+      unlistenVis?.();
+    };
+  }, [bridge.isTauri]);
+
+  // Permanently block native Chromium HTML5 image/link drag-out across the entire app
+  useEffect(() => {
+    const preventNativeDrag = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("dragstart", preventNativeDrag, true);
+    return () => window.removeEventListener("dragstart", preventNativeDrag, true);
+  }, []);
+
+  const closeTrayMenu = useCallback(() => {
+    setTrayMenu((cur) => (cur.open ? { ...cur, open: false } : cur));
+    if (bridge.isTauri) {
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("tray_menu_set_open", { open: false }).catch(() => {})
+      );
+    }
+  }, [bridge.isTauri]);
+
+  const handleTrayToggleIsland = useCallback(() => {
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<boolean>("tray_action_toggle_island")
+        .then((vis) => {
+          setIslandVisible(vis);
+          setTrayMenu((cur) => ({ ...cur, islandVisible: vis }));
+        })
+        .catch(() => {})
+    );
+  }, [bridge.isTauri]);
+
+  const handleTrayResetPos = useCallback(() => {
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke("tray_action_reset_position").catch(() => {})
+    );
+  }, [bridge.isTauri]);
+
+  const handleTrayToggleSpotifyOnly = useCallback(() => {
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<boolean>("tray_action_toggle_spotify_only")
+        .then((next) => {
+          setTrayMenu((cur) => ({ ...cur, spotifyOnly: next }));
+        })
+        .catch(() => {})
+    );
+  }, [bridge.isTauri]);
+
+  const handleTrayToggleLiquid = useCallback(() => {
+    setLiquidEnabled((cur) => {
+      const next = !cur;
+      try {
+        window.localStorage.setItem(LIQUID_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleTraySelectLocale = useCallback(
+    (pref: LocalePref) => {
+      if (!bridge.isTauri) return;
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("tray_action_set_locale", { pref }).catch(() => {})
+      );
+    },
+    [bridge.isTauri]
+  );
+
+  const handleTrayQuit = useCallback(() => {
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke("tray_action_quit").catch(() => {})
+    );
   }, [bridge.isTauri]);
 
   const cycleSpectrumStyle = () => {
@@ -25,8 +164,10 @@ export function App() {
 
   const islandNode = (
     <DynamicIsland
+      isTauri={bridge.isTauri}
+      visible={bridge.isTauri ? islandVisible : true}
       media={bridge.media}
-      spectrum={bridge.spectrum}
+      spectrumRef={bridge.spectrumRef}
       lyrics={bridge.lyrics}
       queue={bridge.queue}
       queueLoading={bridge.queueLoading}
@@ -41,11 +182,17 @@ export function App() {
       playlistDetailLoading={bridge.playlistDetailLoading}
       devices={bridge.devices}
       devicesLoading={bridge.devicesLoading}
+      recentTracks={bridge.recentTracks}
+      recentLoading={bridge.recentLoading}
+      recentNeedsReauth={bridge.recentNeedsReauth}
+      searchResults={bridge.searchResults}
+      searchLoading={bridge.searchLoading}
       byokStatus={bridge.byokStatus}
       byokConnecting={bridge.byokConnecting}
       toast={bridge.toast}
       forcedMode={forcedMode}
       spectrumStyle={spectrumStyle}
+      liquidEnabled={liquidEnabled}
       onCycleSpectrumStyle={cycleSpectrumStyle}
       onTogglePlay={bridge.togglePlay}
       onNext={bridge.nextTrack}
@@ -56,8 +203,14 @@ export function App() {
       onToggleShuffle={bridge.toggleShuffle}
       onCycleRepeat={bridge.cycleRepeat}
       onToggleLike={bridge.toggleLike}
+      onCheckTrackLiked={bridge.checkTrackLiked}
+      onToggleTrackLike={bridge.toggleTrackLike}
+      onFindTrackPlaylists={bridge.findTrackPlaylists}
       onRefreshLyrics={bridge.refreshLyrics}
       onRefreshQueue={bridge.refreshQueue}
+      onLoadRecentlyPlayed={bridge.loadRecentlyPlayed}
+      onSearchCatalog={bridge.searchCatalog}
+      onClearSearch={bridge.clearSearch}
       onPlayQueueTrack={bridge.playQueueTrack}
       onLoadArtistDetail={bridge.loadArtistDetail}
       onLoadAlbumDetail={bridge.loadAlbumDetail}
@@ -67,6 +220,7 @@ export function App() {
       onLoadDevices={bridge.loadDevices}
       onTransferDevice={bridge.transferDevice}
       onAddCurrentToPlaylist={bridge.addCurrentToPlaylist}
+      onRemoveFromPlaylist={bridge.removeFromPlaylist}
       onCreatePlaylist={bridge.createPlaylist}
       onPlayUri={bridge.playUri}
       onPlayAlbumTrack={bridge.playAlbumTrack}
@@ -79,7 +233,24 @@ export function App() {
   );
 
   if (bridge.isTauri) {
-    return <div className="tauri-overlay-root">{islandNode}</div>;
+    return (
+      <div className="tauri-overlay-root">
+        {islandNode}
+        <TrayMenuCard
+          menu={trayMenu}
+          palette={bridge.media.palette}
+          isPlaying={bridge.media.isPlaying}
+          liquidEnabled={liquidEnabled}
+          onClose={closeTrayMenu}
+          onToggleIsland={handleTrayToggleIsland}
+          onResetPosition={handleTrayResetPos}
+          onToggleSpotifyOnly={handleTrayToggleSpotifyOnly}
+          onToggleLiquid={handleTrayToggleLiquid}
+          onSelectLocale={handleTraySelectLocale}
+          onQuit={handleTrayQuit}
+        />
+      </div>
+    );
   }
 
   return (

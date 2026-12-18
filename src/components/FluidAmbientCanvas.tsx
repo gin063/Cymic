@@ -1,10 +1,18 @@
 import { useEffect, useRef } from "react";
+import type { MutableRefObject } from "react";
+import type { SpectrumFrame } from "../types/media";
+import { ShallowWaterEngine, type WaterDropImpulse } from "./FluidPhysicsEngine";
+
+export type { WaterDropImpulse };
 
 interface FluidAmbientCanvasProps {
   palette: [string, string, string];
-  energy: number;
+  spectrumRef: MutableRefObject<SpectrumFrame>;
   intensity: number; // 0..1
   isPlaying: boolean;
+  waterEnabled?: boolean;
+  dropQueueRef?: MutableRefObject<WaterDropImpulse[]>;
+  dropSignal?: number;
 }
 
 function hexToVec3(hex: string): [number, number, number] {
@@ -36,10 +44,10 @@ void main() {
 `;
 
 /**
- * Restrained studio-grade obsidian shader:
- * - Calms overly loud album colors into refined, low-saturation atmospheric hues
- * - Keeps upper/center region deeply legible for crisp Apple-style typography
- * - Adds a subtle silk atmospheric glow anchored near cover art + faint bottom edge reflection
+ * Pure anodized obsidian shader with Direction B real-time 2D Shallow-Water physics:
+ * - Zero ambient cement-grey wash: calm water adds 0.0000 diffuse grey (strict wave-slope mask)
+ * - Pure transparent water body: bends underlying obsidian silk via Snell's-law refraction
+ *   with crisp, delicate transparent Fresnel specular glints ONLY along active wave crests!
  */
 const FRAG_SRC = `#version 300 es
 precision highp float;
@@ -53,36 +61,38 @@ uniform float u_intensity;
 uniform vec3 u_c1;
 uniform vec3 u_c2;
 uniform vec3 u_c3;
+uniform int u_waterActive;
+uniform float u_aspect;
+uniform sampler2D u_waterTex;
 
 vec3 calmColor(vec3 c) {
   float luma = dot(c, vec3(0.299, 0.587, 0.114));
-  // Desaturate slightly & cap brightness so obsidian material always stays refined
-  vec3 soft = mix(vec3(luma), c, 0.64);
-  return clamp(soft * 0.82, 0.0, 0.72);
+  vec3 soft = mix(vec3(luma), c, 0.78);
+  return clamp(soft * 0.88, 0.0, 0.78);
 }
 
-void main() {
-  vec2 uv = v_uv;
+// Interleaved Gradient Noise (IGN) triangular dithering eliminates 8-bit dark color banding completely
+float ign(vec2 px) {
+  return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+
+float triDither(vec2 px) {
+  return (ign(px) + ign(px + vec2(5.588238, 1.371249))) - 1.0;
+}
+
+vec3 evalObsidianBase(vec2 uv, vec3 c1, vec3 c2, vec3 c3, float t) {
   vec2 p = uv * 2.0 - 1.0;
-  float t = u_time * 0.24;
 
-  vec3 c1 = calmColor(u_c1);
-  vec3 c2 = calmColor(u_c2);
-  vec3 c3 = calmColor(u_c3);
-
-  // Subtle silk wave contour along the lower half (very restrained, architectural)
   float waveA = sin(p.x * 1.65 + t) * 0.14 + cos(p.x * 0.85 - t * 0.7) * 0.08;
   float waveB = cos(p.x * 1.35 - t * 0.9) * 0.12;
 
   float silkBandA = exp(-pow((p.y + 0.58 + waveA) * 2.35, 2.0));
   float silkBandB = exp(-pow((p.y + 0.72 + waveB) * 3.1, 2.0));
 
-  // Soft ambient spill originating from the album cover region (top-left)
   vec2 coverAnchor = vec2(-0.56 + 0.06 * sin(t * 0.7), 0.36 + 0.05 * cos(t * 0.6));
   float coverSpill = exp(-dot(p - coverAnchor, p - coverAnchor) * 1.65);
 
-  // Deep anodized obsidian base
-  vec3 obsidian = vec3(0.032, 0.033, 0.042);
+  vec3 obsidian = vec3(0.028, 0.029, 0.038);
 
   float breath = 0.82 + 0.26 * u_energy;
   vec3 ambient =
@@ -90,42 +100,123 @@ void main() {
     mix(c1, c2, uv.x) * silkBandA * 0.26 +
     mix(c2, c3, 1.0 - uv.x) * silkBandB * 0.18;
 
-  // Faint bottom internal edge refraction (keeps edges feeling like dark machined glass)
   float bottomRim = exp(-pow(uv.y * 10.5, 2.0)) * 0.12;
   vec3 rimTint = mix(c1, c2, uv.x) * bottomRim;
-
-  // Subtle top studio specular sheen
   float topSheen = exp(-pow((1.0 - uv.y) * 9.0, 2.0)) * 0.055;
 
-  vec3 col = obsidian + (ambient + rimTint) * u_intensity * breath + vec3(topSheen);
+  return obsidian + (ambient + rimTint) * u_intensity * breath + vec3(topSheen);
+}
+
+void main() {
+  vec2 uv = v_uv;
+  float t = u_time * 0.24;
+
+  vec3 c1 = calmColor(u_c1);
+  vec3 c2 = calmColor(u_c2);
+  vec3 c3 = calmColor(u_c3);
+
+  vec3 col;
+
+  if (u_waterActive == 1) {
+    vec4 w = texture(u_waterTex, uv);
+    float h = w.r;
+    vec2 slope = vec2(w.b, w.a);
+    float slopeMag = length(slope);
+
+    // Strict wave activity mask -> 0.0000 grey added anywhere the water is calm!
+    float waveMask = smoothstep(0.0016, 0.020, slopeMag);
+
+    // Aspect-balanced Snell's-law refraction of the underlying album obsidian silk
+    vec2 refractShift = vec2(slope.x / max(0.35, u_aspect), slope.y) * 0.88;
+    vec2 refUv = clamp(uv + refractShift, 0.002, 0.998);
+    // Subtle crystalline chromatic dispersion along strong refraction crests
+    float rCh = evalObsidianBase(clamp(uv + refractShift * 1.12, 0.002, 0.998), c1, c2, c3, t).r;
+    vec3 baseCol = evalObsidianBase(refUv, c1, c2, c3, t);
+    float bCh = evalObsidianBase(clamp(uv + refractShift * 0.88, 0.002, 0.998), c1, c2, c3, t).b;
+    col = mix(baseCol, vec3(rCh, baseCol.g, bCh), waveMask * 0.85);
+
+    // Magnified clear-water normal (15-35 deg liquid tilt on real wave crests, zero tint on flat water)
+    vec3 N = normalize(vec3(-slope.x * 25.0, -slope.y * 25.0, 1.0));
+    vec3 V = vec3(0.0, 0.0, 1.0);
+
+    // Dual grazing studio reflections so every circular ring catches crystalline light on dark obsidian
+    vec3 L1 = normalize(vec3(-0.56, 0.62, 0.55));
+    vec3 H1 = normalize(L1 + V);
+    float baseSpec1 = pow(max(dot(vec3(0.0, 0.0, 1.0), H1), 0.0), 36.0);
+    float spec1 = max(0.0, pow(max(dot(N, H1), 0.0), 36.0) - baseSpec1) * waveMask;
+
+    vec3 L2 = normalize(vec3(0.62, -0.52, 0.58));
+    vec3 H2 = normalize(L2 + V);
+    float baseSpec2 = pow(max(dot(vec3(0.0, 0.0, 1.0), H2), 0.0), 28.0);
+    float spec2 = max(0.0, pow(max(dot(N, H2), 0.0), 28.0) - baseSpec2) * waveMask;
+
+    // Luminous transparent glass Fresnel rim around the full ring perimeter
+    float fresnelRim = pow(1.0 - max(dot(N, V), 0.0), 1.45) * waveMask;
+
+    // Refractive caustic lift on crests & liquid optical depth in troughs
+    col *= 1.0 + clamp(h * 0.62, -0.26, 0.52) * waveMask;
+    vec3 tintRim = mix(vec3(0.88, 0.94, 1.0), clamp(c1 * 1.35 + vec3(0.28), 0.0, 1.0), 0.42);
+    col += vec3(0.95, 0.98, 1.0) * (spec1 * 0.86 + fresnelRim * 0.46) + tintRim * (spec2 * 0.52);
+  } else {
+    col = evalObsidianBase(uv, c1, c2, c3, t);
+  }
+
+  // Sub-LSB per-channel triangular dithering: turns 8-bit sRGB dark bands into cinema-smooth silk
+  vec3 dither = vec3(
+    triDither(gl_FragCoord.xy),
+    triDither(gl_FragCoord.xy + vec2(17.0, 3.0)),
+    triDither(gl_FragCoord.xy + vec2(31.0, 11.0))
+  ) * (0.92 / 255.0);
+  col = clamp(col + dither, 0.0, 1.0);
+
   outColor = vec4(col, 1.0);
 }
 `;
 
 export function FluidAmbientCanvas({
   palette,
-  energy,
+  spectrumRef,
   intensity,
   isPlaying,
+  waterEnabled = false,
+  dropQueueRef,
+  dropSignal = 0,
 }: FluidAmbientCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wakeRef = useRef<(() => void) | null>(null);
+  const clearWaterRef = useRef<(() => void) | null>(null);
   const targetRef = useRef({
     c1: hexToVec3(palette[0]),
     c2: hexToVec3(palette[1]),
     c3: hexToVec3(palette[2]),
-    energy,
+    spectrumRef,
     intensity,
     isPlaying,
+    waterEnabled,
+    dropQueueRef,
   });
 
   targetRef.current = {
     c1: hexToVec3(palette[0]),
     c2: hexToVec3(palette[1]),
     c3: hexToVec3(palette[2]),
-    energy,
+    spectrumRef,
     intensity,
     isPlaying,
+    waterEnabled,
+    dropQueueRef,
   };
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [palette[0], palette[1], palette[2], intensity, isPlaying, waterEnabled, dropSignal]);
+
+  useEffect(() => {
+    if (!waterEnabled) {
+      clearWaterRef.current?.();
+      wakeRef.current?.();
+    }
+  }, [waterEnabled]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -133,8 +224,9 @@ export function FluidAmbientCanvas({
     const gl = canvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
-      powerPreference: "low-power",
+      powerPreference: "high-performance",
       premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
     });
     if (!gl) return;
 
@@ -171,14 +263,41 @@ export function FluidAmbientCanvas({
     const uC1 = gl.getUniformLocation(program, "u_c1");
     const uC2 = gl.getUniformLocation(program, "u_c2");
     const uC3 = gl.getUniformLocation(program, "u_c3");
+    const uWaterActive = gl.getUniformLocation(program, "u_waterActive");
+    const uAspect = gl.getUniformLocation(program, "u_aspect");
+    const uWaterTex = gl.getUniformLocation(program, "u_waterTex");
 
     const buf = gl.createBuffer();
+    if (!buf) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
       gl.STATIC_DRAW
     );
+
+    // Lazy-init GPU ShallowWaterEngine only on first Small Card expand -> 0ms water FBO compile on cold-start Pill!
+    let water: ShallowWaterEngine | null = null;
+    let waterInitTried = false;
+    clearWaterRef.current = () => water?.clear();
+
+    canvas.width = 640;
+    canvas.height = 512;
+
+    // Cache CSS dimensions via ResizeObserver so the 60fps render loop NEVER forces synchronous layout reads
+    let cachedViewW = canvas.clientWidth || 412;
+    let cachedViewH = canvas.clientHeight || 214;
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect;
+            if (rect && rect.width > 0 && rect.height > 0) {
+              cachedViewW = rect.width;
+              cachedViewH = rect.height;
+            }
+          })
+        : null;
+    ro?.observe(canvas);
 
     const curC1 = [...targetRef.current.c1];
     const curC2 = [...targetRef.current.c2];
@@ -188,40 +307,75 @@ export function FluidAmbientCanvas({
     let curIntensity = targetRef.current.intensity * (0.44 + 0.56 * playMix);
     let simTime = 0;
     let lastTs = performance.now();
+    let lastDrawMs = 0;
     let rafId = 0;
+    let running = false;
 
     const render = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      if (now - lastDrawMs < 15) {
+        rafId = requestAnimationFrame(render);
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
+      lastDrawMs = now;
 
       const t = targetRef.current;
+      const viewW = cachedViewW;
+      const viewH = cachedViewH;
+      const aspect = viewW / Math.max(1, viewH);
+
+      let waterBusy = false;
+      if (t.waterEnabled) {
+        if (!waterInitTried) {
+          waterInitTried = true;
+          water = ShallowWaterEngine.create(gl, buf);
+        }
+        if (water) {
+          const queue = t.dropQueueRef?.current;
+          if (queue && queue.length > 0) {
+            while (queue.length > 0) {
+              const drop = queue.shift();
+              if (drop) water.addDrop(drop, viewW, viewH, now);
+            }
+          }
+          if (water.isActive(now)) {
+            water.step(dt, viewW, viewH, now);
+            waterBusy = true;
+          }
+        }
+      } else if (t.dropQueueRef?.current && t.dropQueueRef.current.length > 0) {
+        t.dropQueueRef.current.length = 0;
+      }
+
       const colorLerp = 1 - Math.exp(-dt * 2.2);
+      let colorDiff = 0;
       for (let i = 0; i < 3; i++) {
         curC1[i] += (t.c1[i] - curC1[i]) * colorLerp;
         curC2[i] += (t.c2[i] - curC2[i]) * colorLerp;
         curC3[i] += (t.c3[i] - curC3[i]) * colorLerp;
+        colorDiff +=
+          Math.abs(t.c1[i] - curC1[i]) +
+          Math.abs(t.c2[i] - curC2[i]) +
+          Math.abs(t.c3[i] - curC3[i]);
       }
 
-      // Ultra-smooth S-curve wake & dim (~1.6s wake, ~2.0s dim) so Play/Pause never snaps
       const targetMix = t.isPlaying ? 1 : 0;
       const mixRate = targetMix > playMix ? 1.15 : 0.92;
       playMix += (targetMix - playMix) * (1 - Math.exp(-dt * mixRate));
       const smoothPlay = playMix * playMix * (3 - 2 * playMix);
 
-      const targetEnergy = t.isPlaying ? t.energy : 0.0;
+      const targetEnergy = t.isPlaying ? t.spectrumRef.current.bassEnergy : 0.0;
       const energyRate = t.isPlaying ? 4.0 : 1.3;
       curEnergy += (targetEnergy - curEnergy) * (1 - Math.exp(-dt * energyRate));
 
       const targetInt = t.intensity * (0.44 + 0.56 * smoothPlay);
       curIntensity += (targetInt - curIntensity) * (1 - Math.exp(-dt * 2.4));
 
-      simTime += dt * (0.18 + smoothPlay * (0.72 + curEnergy * 0.45));
+      simTime +=
+        dt * (t.isPlaying ? 0.18 + smoothPlay * (0.72 + curEnergy * 0.45) : 0.12 * smoothPlay);
 
-      if (canvas.width !== 220 || canvas.height !== 140) {
-        canvas.width = 220;
-        canvas.height = 140;
-      }
-
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(program);
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -234,14 +388,51 @@ export function FluidAmbientCanvas({
       gl.uniform3f(uC1, curC1[0], curC1[1], curC1[2]);
       gl.uniform3f(uC2, curC2[0], curC2[1], curC2[2]);
       gl.uniform3f(uC3, curC3[0], curC3[1], curC3[2]);
+      gl.uniform1f(uAspect, aspect);
+      gl.uniform1i(uWaterActive, water && t.waterEnabled && waterBusy ? 1 : 0);
+
+      if (water) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, water.getTexture());
+        gl.uniform1i(uWaterTex, 0);
+      }
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      if (
+        !t.isPlaying &&
+        !waterBusy &&
+        playMix < 0.004 &&
+        curEnergy < 0.003 &&
+        colorDiff < 0.006 &&
+        Math.abs(curIntensity - targetInt) < 0.003
+      ) {
+        running = false;
+        rafId = 0;
+        return;
+      }
+
       rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
+    const startLoop = () => {
+      if (running) return;
+      running = true;
+      lastTs = performance.now();
+      lastDrawMs = 0;
+      rafId = requestAnimationFrame(render);
+    };
+
+    wakeRef.current = startLoop;
+    startLoop();
+
     return () => {
+      wakeRef.current = null;
+      clearWaterRef.current = null;
+      running = false;
       cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      water?.dispose();
       gl.deleteBuffer(buf);
       gl.deleteProgram(program);
       gl.deleteShader(vs);
@@ -249,14 +440,5 @@ export function FluidAmbientCanvas({
     };
   }, []);
 
-  return (
-    <canvas
-      ref={canvasRef}
-      aria-hidden="true"
-      className="fluid-ambient-canvas"
-      style={{
-        background: `radial-gradient(circle at 22% 28%, ${palette[0]}26, transparent 58%), #08080b`,
-      }}
-    />
-  );
+  return <canvas ref={canvasRef} aria-hidden="true" className="fluid-ambient-canvas" />;
 }

@@ -165,12 +165,25 @@ pub fn spawn_audio_spectrum_worker(app: AppHandle) {
         let mut spatial = vec![0.0f32; BAND_COUNT];
         let mut complex_buf = vec![Complex { re: 0.0f32, im: 0.0f32 }; FFT_SIZE];
         let mut agc_peak: f32 = 0.08;
+        let mut silent_frames = 0u32;
+        let mut emitted_zero = false;
 
         loop {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(if emitted_zero { 72 } else { 16 }));
 
+            let mut input_peak = 0.0f32;
             {
                 let Ok(samples) = ring.lock() else { continue };
+                for &s in samples.iter() {
+                    let a = s.abs();
+                    if a > input_peak {
+                        input_peak = a;
+                    }
+                }
+                if input_peak < 0.00035 && emitted_zero {
+                    // Pure silence while paused: skip 2048-FFT & IPC completely (0% CPU/GPU)
+                    continue;
+                }
                 for i in 0..FFT_SIZE {
                     complex_buf[i] = Complex {
                         re: samples[i] * hann[i],
@@ -251,10 +264,32 @@ pub fn spawn_audio_spectrum_worker(app: AppHandle) {
                 }
             }
 
+            let overall = (sum / BAND_COUNT as f32).clamp(0.0, 1.0);
+            if overall < 0.0008 && input_peak < 0.00035 {
+                silent_frames = silent_frames.saturating_add(1);
+                if silent_frames > 28 {
+                    if !emitted_zero {
+                        emitted_zero = true;
+                        let _ = app.emit(
+                            "media://spectrum",
+                            SpectrumPayload {
+                                bins: vec![0.0; BAND_COUNT],
+                                bass_energy: 0.0,
+                                overall_energy: 0.0,
+                            },
+                        );
+                    }
+                    continue;
+                }
+            } else {
+                silent_frames = 0;
+                emitted_zero = false;
+            }
+
             let payload = SpectrumPayload {
                 bins: smoothed.clone(),
                 bass_energy: (bass_sum / 6.0).clamp(0.0, 1.0),
-                overall_energy: (sum / BAND_COUNT as f32).clamp(0.0, 1.0),
+                overall_energy: overall,
             };
             let _ = app.emit("media://spectrum", payload);
         }

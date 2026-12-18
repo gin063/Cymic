@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MutableRefObject } from "react";
+import { animate, AnimatePresence, motion, useMotionValue, type MotionStyle } from "motion/react";
 import {
   ArrowLeft,
-  AudioLines,
   Cast,
   Check,
+  ChevronLeft,
   CirclePlus,
   Copy,
-  Disc3,
   Globe,
   Heart,
   Library,
@@ -18,20 +18,21 @@ import {
   Minimize2,
   Monitor,
   MonitorSpeaker,
-  Music2,
+  MoreHorizontal,
   Pause,
   Pin,
-  PinOff,
   Play,
   Plus,
   RefreshCw,
   Repeat,
   Repeat1,
+  Search,
   Shuffle,
   SkipBack,
   SkipForward,
   Smartphone,
   Speaker,
+  Trash2,
   Unlink,
   Volume2,
   VolumeX,
@@ -43,22 +44,29 @@ import type {
   ArtistDetail,
   ByokStatus,
   DeviceItem,
+  DockEdge,
   IslandMode,
   LyricsState,
   MediaState,
   PlaylistDetail,
   PlaylistItem,
   QueueTrackItem,
+  SearchResultPayload,
   SidePanelMode,
   SpectrumFrame,
   SpectrumStyle,
 } from "../types/media";
-import { FluidAmbientCanvas } from "./FluidAmbientCanvas";
+import { FluidAmbientCanvas, type WaterDropImpulse } from "./FluidAmbientCanvas";
+import { WaterRefractFilter, type RefractWaveImpulse } from "./WaterRefractFilter";
+import { SmoothScrollArea } from "./SmoothScrollArea";
 import { ExpandedSpectrum, MiniSpectrum } from "./SpectrumVisualizer";
+import { formatTrackCount, t, useLocale } from "../i18n";
 
 interface DynamicIslandProps {
+  isTauri?: boolean;
+  visible?: boolean;
   media: MediaState;
-  spectrum: SpectrumFrame;
+  spectrumRef: MutableRefObject<SpectrumFrame>;
   lyrics: LyricsState;
   queue: QueueTrackItem[];
   queueLoading: boolean;
@@ -73,11 +81,17 @@ interface DynamicIslandProps {
   playlistDetailLoading: boolean;
   devices: DeviceItem[];
   devicesLoading: boolean;
+  recentTracks: QueueTrackItem[];
+  recentLoading: boolean;
+  recentNeedsReauth: boolean;
+  searchResults: SearchResultPayload | null;
+  searchLoading: boolean;
   byokStatus: ByokStatus;
   byokConnecting: boolean;
   toast: string | null;
   forcedMode: IslandMode | null;
   spectrumStyle: SpectrumStyle;
+  liquidEnabled?: boolean;
   onCycleSpectrumStyle: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -88,22 +102,34 @@ interface DynamicIslandProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleLike: () => void;
+  onCheckTrackLiked: (trackId: string) => Promise<boolean>;
+  onToggleTrackLike: (trackId: string, nextLike: boolean) => Promise<boolean>;
+  onFindTrackPlaylists: (trackUri?: string) => Promise<string[]>;
   onRefreshLyrics: () => void;
   onRefreshQueue: (silent?: boolean) => void;
+  onLoadRecentlyPlayed: (silent?: boolean) => void;
+  onSearchCatalog: (query: string) => Promise<void>;
+  onClearSearch: () => void;
   onPlayQueueTrack: (index: number) => void;
-  onLoadArtistDetail: () => void;
+  onLoadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
   onLoadAlbumDetail: (albumIdOverride?: string) => void;
   onLoadPlaylists: (silent?: boolean) => void;
   onLoadPlaylistDetail: (playlistId: string) => void;
   onClearPlaylistDetail: () => void;
   onLoadDevices: () => void;
   onTransferDevice: (deviceId: string, deviceName: string) => void;
-  onAddCurrentToPlaylist: (playlistId: string, playlistName: string) => Promise<boolean>;
+  onAddCurrentToPlaylist: (
+    playlistId: string,
+    playlistName: string,
+    trackUriOverride?: string
+  ) => Promise<boolean>;
+  onRemoveFromPlaylist: (playlistId: string, trackUri: string) => Promise<boolean>;
   onCreatePlaylist: (
     name: string,
     description: string,
     isPublic: boolean,
-    addCurrentTrack: boolean
+    addCurrentTrack: boolean,
+    trackUriOverride?: string
   ) => Promise<boolean>;
   onPlayUri: (uri: string) => void;
   onPlayAlbumTrack: (albumUri: string, offsetPosition: number) => void;
@@ -111,14 +137,297 @@ interface DynamicIslandProps {
   onConnectByok: (clientId: string) => Promise<boolean>;
   onDisconnectByok: () => Promise<void>;
   onClearToast: () => void;
-  onBoundsChange?: (width: number, height: number, offsetX: number) => void;
+  onBoundsChange?: (left: number, top: number, width: number, height: number) => void;
 }
 
 const SPRING_TRANSITION = {
   type: "spring" as const,
-  stiffness: 380,
-  damping: 33,
-  mass: 0.88,
+  stiffness: 295,
+  damping: 32,
+  mass: 0.92,
+};
+
+// Agile, feather-light 120-240fps magnetic rebound spring (nimble release, silky ~340ms landing)
+const REBOUND_SPRING = {
+  type: "spring" as const,
+  stiffness: 255,
+  damping: 24,
+  mass: 0.68,
+};
+
+const EDGE_MARGIN = 10;
+const POS_STORAGE_KEY = "pulse_island_pos_v2";
+
+interface DockPositionState {
+  dockEdge: DockEdge;
+  cxRatio: number;
+  cyRatio: number;
+}
+
+const VALID_EDGES: readonly DockEdge[] = [
+  "top",
+  "top-left",
+  "top-right",
+  "bottom",
+  "bottom-left",
+  "bottom-right",
+  "left",
+  "right",
+  "free",
+];
+
+function loadSavedDockPos(): DockPositionState {
+  try {
+    const raw = window.localStorage.getItem(POS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DockPositionState>;
+      const edge =
+        parsed.dockEdge && (VALID_EDGES as readonly string[]).includes(parsed.dockEdge)
+          ? (parsed.dockEdge as DockEdge)
+          : "top";
+      const cxRatio =
+        typeof parsed.cxRatio === "number" && Number.isFinite(parsed.cxRatio)
+          ? Math.max(0, Math.min(1, parsed.cxRatio))
+          : 0.5;
+      const cyRatio =
+        typeof parsed.cyRatio === "number" && Number.isFinite(parsed.cyRatio)
+          ? Math.max(0, Math.min(1, parsed.cyRatio))
+          : 0.05;
+      return { dockEdge: edge, cxRatio, cyRatio };
+    }
+  } catch {
+    // ignore
+  }
+  return { dockEdge: "top", cxRatio: 0.5, cyRatio: 0.05 };
+}
+
+function saveDockPos(state: DockPositionState): void {
+  try {
+    window.localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
+function applyRubberBand(val: number, min: number, max: number, maxOvershoot = 34): number {
+  if (val < min) {
+    return min + Math.max(-maxOvershoot, (val - min) * 0.28);
+  }
+  if (val > max) {
+    return max + Math.min(maxOvershoot, (val - max) * 0.28);
+  }
+  return val;
+}
+
+function computeRestRect(
+  dock: DockPositionState,
+  viewW: number,
+  viewH: number,
+  width: number,
+  height: number,
+  isPoster: boolean,
+  posterSideOpen: boolean
+): { left: number; top: number } {
+  const maxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - width);
+  const maxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - height);
+  const cx = Math.max(EDGE_MARGIN, Math.min(viewW - EDGE_MARGIN, dock.cxRatio * viewW));
+  const cy = Math.max(EDGE_MARGIN, Math.min(viewH - EDGE_MARGIN, dock.cyRatio * viewH));
+
+  let left: number;
+  if (
+    dock.dockEdge === "left" ||
+    dock.dockEdge === "top-left" ||
+    dock.dockEdge === "bottom-left"
+  ) {
+    left = EDGE_MARGIN;
+  } else if (
+    dock.dockEdge === "right" ||
+    dock.dockEdge === "top-right" ||
+    dock.dockEdge === "bottom-right"
+  ) {
+    left = maxLeft;
+  } else if (isPoster && posterSideOpen) {
+    // Keep the 300px Poster Card anchored at its exact left edge while the 328px side panel unfolds right
+    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, cx - 150));
+  } else {
+    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, cx - width / 2));
+  }
+
+  let top: number;
+  if (
+    dock.dockEdge === "top" ||
+    dock.dockEdge === "top-left" ||
+    dock.dockEdge === "top-right"
+  ) {
+    top = EDGE_MARGIN;
+  } else if (
+    dock.dockEdge === "bottom" ||
+    dock.dockEdge === "bottom-left" ||
+    dock.dockEdge === "bottom-right"
+  ) {
+    top = maxTop;
+  } else {
+    top = Math.max(EDGE_MARGIN, Math.min(maxTop, cy - height / 2));
+  }
+
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+function computeMagneticSnap(
+  curLeft: number,
+  curTop: number,
+  width: number,
+  height: number,
+  viewW: number,
+  viewH: number,
+  snapRadius: number,
+  isPosterSideOpen = false
+): DockPositionState {
+  const minLeft = EDGE_MARGIN;
+  const maxLeft = Math.max(minLeft, viewW - EDGE_MARGIN - width);
+  const minTop = EDGE_MARGIN;
+  const maxTop = Math.max(minTop, viewH - EDGE_MARGIN - height);
+
+  const clampedLeft = Math.max(minLeft, Math.min(maxLeft, curLeft));
+  const clampedTop = Math.max(minTop, Math.min(maxTop, curTop));
+
+  const dTop = Math.abs(clampedTop - minTop);
+  const dBottom = Math.abs(maxTop - clampedTop);
+  const dLeft = Math.abs(clampedLeft - minLeft);
+  const dRight = Math.abs(maxLeft - clampedLeft);
+  const cornerBias = 14;
+
+  const minD = Math.min(dTop, dBottom, dLeft, dRight);
+  let dockEdge: DockEdge = "free";
+  let finalLeft = clampedLeft;
+  let finalTop = clampedTop;
+
+  if (minD <= snapRadius) {
+    if (dTop <= snapRadius && dTop <= dBottom && dTop <= dLeft + cornerBias && dTop <= dRight + cornerBias) {
+      finalTop = minTop;
+      if (dLeft <= snapRadius && dLeft <= dRight) {
+        finalLeft = minLeft;
+        dockEdge = "top-left";
+      } else if (dRight <= snapRadius) {
+        finalLeft = maxLeft;
+        dockEdge = "top-right";
+      } else {
+        dockEdge = "top";
+      }
+    } else if (
+      dBottom <= snapRadius &&
+      dBottom <= dTop &&
+      dBottom <= dLeft + cornerBias &&
+      dBottom <= dRight + cornerBias
+    ) {
+      finalTop = maxTop;
+      if (dLeft <= snapRadius && dLeft <= dRight) {
+        finalLeft = minLeft;
+        dockEdge = "bottom-left";
+      } else if (dRight <= snapRadius) {
+        finalLeft = maxLeft;
+        dockEdge = "bottom-right";
+      } else {
+        dockEdge = "bottom";
+      }
+    } else if (dLeft <= dRight) {
+      finalLeft = minLeft;
+      dockEdge = "left";
+    } else {
+      finalLeft = maxLeft;
+      dockEdge = "right";
+    }
+  }
+
+  // When Big Poster + Side Panel (628px) is open on top/bottom/free, anchor cx to the
+  // 300px Poster Card's center (`finalLeft + 150`) so top/bottom snap NEVER shifts +164px right!
+  const isRightAligned =
+    dockEdge === "right" || dockEdge === "top-right" || dockEdge === "bottom-right";
+  const anchorCenterX =
+    isPosterSideOpen && !isRightAligned ? finalLeft + 150 : finalLeft + width / 2;
+
+  return {
+    dockEdge,
+    cxRatio: Math.max(0, Math.min(1, anchorCenterX / Math.max(1, viewW))),
+    cyRatio: Math.max(0, Math.min(1, (finalTop + height / 2) / Math.max(1, viewH))),
+  };
+}
+
+const PANEL_DISSOLVE_TRANSITION = {
+  duration: 0.38,
+  ease: [0.32, 0.08, 0.24, 1] as const,
+};
+
+const INLINE_COLLAPSE_TRANSITION = {
+  duration: 0.24,
+  ease: [0.22, 1, 0.36, 1] as const,
+};
+
+function getDirectionalMorphVariants(dockEdge: DockEdge) {
+  let enterX = 0;
+  let enterY = 0;
+  if (dockEdge === "top" || dockEdge === "top-left" || dockEdge === "top-right") {
+    enterY = -3;
+  } else if (dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right") {
+    enterY = 4;
+  } else if (dockEdge === "left") {
+    enterX = -5;
+  } else if (dockEdge === "right") {
+    enterX = 5;
+  }
+  const exitX = Math.round(enterX * 0.6);
+  const exitY = Math.round(enterY * 0.6);
+  return {
+    initial: { opacity: 0, scale: 0.965, x: enterX, y: enterY },
+    animate: {
+      opacity: 1,
+      scale: 1,
+      x: 0,
+      y: 0,
+      transition: {
+        opacity: { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] as const },
+        scale: { duration: 0.34, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+        x: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+        y: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+      },
+    },
+    exit: {
+      opacity: 0,
+      scale: 0.97,
+      x: exitX,
+      y: exitY,
+      transition: {
+        opacity: { duration: 0.13, ease: [0.4, 0, 1, 1] as const },
+        scale: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+        x: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+        y: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+      },
+    },
+  };
+}
+
+const MORPH_CONTENT_VARIANTS = {
+  initial: { opacity: 0, scale: 0.965, y: -3 },
+  animate: {
+    opacity: 1,
+    scale: 1,
+    y: 0,
+    transition: {
+      opacity: { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] as const },
+      scale: { duration: 0.34, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+      y: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+    },
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.97,
+    y: -2,
+    transition: {
+      opacity: { duration: 0.13, ease: [0.4, 0, 1, 1] as const },
+      scale: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+      y: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+    },
+  },
 };
 
 function formatTime(seconds: number): string {
@@ -154,34 +463,29 @@ function LyricsIcon({ size = 14 }: { size?: number }) {
 }
 
 /**
- * Option A: Pure monochrome translucent white platform emblem (no grey wrapper, no neon green fill).
+ * Scheme A (Finalized) — Cymic official "4 · 双纹声核 C" open-stroke vector mark:
+ * - Clean covers: pure bare open mark with exact-footprint multi-color contrast adaptive ink
+ * - Cluttered/PA-sticker corners: automatically backed by a frosted obsidian micro-disc shield
  */
-function MonochromePlatformLogo({ sourceApp, size = 18 }: { sourceApp: string; size?: number }) {
-  const lower = sourceApp.toLowerCase();
-  if (lower.includes("spotify")) {
-    return (
-      <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
-        <circle cx="12" cy="12" r="9.6" stroke="currentColor" strokeWidth="1.6" strokeOpacity="0.9" />
-        <path
-          d="M7.3 9.7c3.4-1 7.4-.7 10.2.9M8.1 12.7c2.8-.7 6.1-.5 8.5.8M8.9 15.5c2.2-.5 4.8-.3 6.8.6"
-          stroke="currentColor"
-          strokeWidth="1.7"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (lower.includes("apple")) {
-    return (
-      <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
-        <path
-          d="M16 6.5v8.2a2.1 2.1 0 1 1-1.5-2V9.1l-5 1.1v5.8a2.1 2.1 0 1 1-1.5-2V8.2L16 6.5Z"
-          fill="currentColor"
-        />
-      </svg>
-    );
-  }
-  return <Music2 size={size - 2} />;
+function MonochromePlatformLogo({ size = 18 }: { sourceApp?: string; size?: number }) {
+  return (
+    <svg viewBox="0 0 64 64" width={size} height={size} fill="none" aria-hidden="true">
+      <path
+        d="M47 18C43 13 37.5 11 31 11C19.5 11 11.5 20 11.5 32C11.5 44 19.5 53 31 53C37.5 53 43 51 47 46"
+        stroke="currentColor"
+        strokeWidth="6.8"
+        strokeLinecap="round"
+      />
+      <path
+        d="M40 25.5A10 10 0 1 0 40 38.5"
+        stroke="currentColor"
+        strokeOpacity="0.62"
+        strokeWidth="5.8"
+        strokeLinecap="round"
+      />
+      <circle cx="33" cy="32" r="4.8" fill="currentColor" />
+    </svg>
+  );
 }
 
 function DeviceTypeIcon({ type }: { type: string }) {
@@ -192,6 +496,161 @@ function DeviceTypeIcon({ type }: { type: string }) {
     return <Monitor size={14} />;
   }
   return <Cast size={14} />;
+}
+
+/**
+ * Cymic-signature solid monochrome checked circle (optical twin of 14px CirclePlus):
+ * pure white solid disc with razor-sharp obsidian cutout checkmark, zero Spotify green.
+ */
+function CymicCheckCircleIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" fill="currentColor" />
+      <path
+        d="M8.1 12.25l2.65 2.75 5.35-5.65"
+        stroke="#0a0a0e"
+        strokeWidth="2.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+type LyricMotionStyle = "beam" | "wave" | "calm";
+
+const LYRIC_MOTION_ORDER: LyricMotionStyle[] = ["beam", "wave", "calm"];
+const LYRIC_MOTION_LABELS: Record<LyricMotionStyle, string> = {
+  beam: "流光",
+  wave: "涟漪",
+  calm: "静谧",
+};
+const LYRIC_MOTION_STORAGE_KEY = "pulse_island_lyric_motion_v1";
+
+function loadSavedLyricMotion(): LyricMotionStyle {
+  try {
+    const v = window.localStorage.getItem(LYRIC_MOTION_STORAGE_KEY);
+    if (v === "beam" || v === "wave" || v === "calm") return v;
+  } catch {
+    // ignore
+  }
+  return "beam";
+}
+
+/**
+ * Bespoke minimalist Cymic SVG glyphs mirroring each of the 3 live spectrum styles:
+ * - caps:    3 rising bars with detached bright floating gravity peak caps
+ * - matrix:  3 segmented Hi-Fi VFD LED block columns
+ * - needles: 5 center-mirrored vertical micro-needles
+ */
+function SpectrumStyleIcon({
+  mode,
+  size = 15.5,
+}: {
+  mode: SpectrumStyle;
+  size?: number;
+}) {
+  if (mode === "caps") {
+    return (
+      <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
+        {/* Detached bright gravity peak caps */}
+        <rect x="2.8" y="7.4" width="4" height="2.3" rx="1" fill="currentColor" />
+        <rect x="10" y="2.6" width="4" height="2.3" rx="1" fill="currentColor" />
+        <rect x="17.2" y="10.4" width="4" height="2.3" rx="1" fill="currentColor" />
+        {/* Lower weighted bar bodies */}
+        <rect x="2.8" y="12.2" width="4" height="9.2" rx="1.1" fill="currentColor" fillOpacity="0.54" />
+        <rect x="10" y="7.4" width="4" height="14" rx="1.1" fill="currentColor" fillOpacity="0.54" />
+        <rect x="17.2" y="15.2" width="4" height="6.2" rx="1.1" fill="currentColor" fillOpacity="0.54" />
+      </svg>
+    );
+  }
+  if (mode === "matrix") {
+    return (
+      <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
+        {/* Column 1 (3 LED blocks) */}
+        <rect x="2.6" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.52" />
+        <rect x="2.6" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.7" />
+        <rect x="2.6" y="10.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" />
+        {/* Column 2 (5 LED blocks) */}
+        <rect x="9.8" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.46" />
+        <rect x="9.8" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.6" />
+        <rect x="9.8" y="10.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.74" />
+        <rect x="9.8" y="6.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.86" />
+        <rect x="9.8" y="2.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" />
+        {/* Column 3 (2 LED blocks) */}
+        <rect x="17" y="18.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" fillOpacity="0.56" />
+        <rect x="17" y="14.9" width="4.4" height="2.3" rx="0.75" fill="currentColor" />
+      </svg>
+    );
+  }
+  // Mirrored center needles
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
+      <rect x="2.4" y="9.2" width="2.3" height="5.6" rx="1.15" fill="currentColor" fillOpacity="0.56" />
+      <rect x="6.6" y="6.2" width="2.3" height="11.6" rx="1.15" fill="currentColor" fillOpacity="0.82" />
+      <rect x="10.85" y="2.8" width="2.3" height="18.4" rx="1.15" fill="currentColor" />
+      <rect x="15.1" y="6.8" width="2.3" height="10.4" rx="1.15" fill="currentColor" fillOpacity="0.82" />
+      <rect x="19.3" y="9.2" width="2.3" height="5.6" rx="1.15" fill="currentColor" fillOpacity="0.56" />
+    </svg>
+  );
+}
+
+/**
+ * Finalized Lyric Motion Switcher — "5 · 同心三环声核" (Concentric Acoustic Core):
+ * - Constant outer silhouette (22.15 units) and strictly invariant radial padding (2.6875 units = ~1.8px at 16px)
+ *   between Core ↔ Mid and Mid ↔ Outer across ALL 3 modes, even as the active layer thickens.
+ */
+function LyricConcentricIcon({
+  mode,
+  size = 16,
+}: {
+  mode: LyricMotionStyle;
+  size?: number;
+}) {
+  const isBeam = mode === "beam";
+  const isWave = mode === "wave";
+  const isCalm = mode === "calm";
+
+  const rCore = isBeam ? 2.4 : 1.9;
+  const rMid = isBeam ? 5.9125 : isWave ? 5.6625 : 5.4125;
+  const rOut = isCalm ? 10.0 : 10.25;
+  const swMid = isWave ? 2.15 : 1.65;
+  const swOut = isCalm ? 2.15 : 1.65;
+
+  return (
+    <svg
+      className="lyric-concentric-svg"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle
+        cx="12"
+        cy="12"
+        r={rOut}
+        stroke="currentColor"
+        strokeOpacity={isCalm ? 1 : 0.28}
+        strokeWidth={swOut}
+      />
+      <circle
+        cx="12"
+        cy="12"
+        r={rMid}
+        stroke="currentColor"
+        strokeOpacity={isWave ? 1 : 0.28}
+        strokeWidth={swMid}
+      />
+      <circle
+        cx="12"
+        cy="12"
+        r={rCore}
+        fill="currentColor"
+        fillOpacity={isBeam ? 1 : 0.32}
+      />
+    </svg>
+  );
 }
 
 /**
@@ -221,7 +680,15 @@ function HoverGlideText({
     };
     measure();
     const id = window.setTimeout(measure, 120);
-    return () => window.clearTimeout(id);
+    const ro =
+      typeof ResizeObserver !== "undefined" && wrapRef.current
+        ? new ResizeObserver(measure)
+        : null;
+    if (ro && wrapRef.current) ro.observe(wrapRef.current);
+    return () => {
+      window.clearTimeout(id);
+      ro?.disconnect();
+    };
   }, [text]);
 
   const durationSec = Math.max(1.2, Math.min(4.8, overflowPx / 42));
@@ -254,25 +721,93 @@ function HoverGlideText({
 }
 
 /**
- * Self-contained pointer-captured Progress Bar using e.currentTarget bounds directly.
- * Eliminates shared-ref unmount bugs across AnimatePresence transitions (works in both Small & Big cards).
+ * 120fps GPU-composited Progress Bar:
+ * - Drives fill (`scaleX`) and luminous leading tip (`translate3d`) inside a lightweight rAF loop
+ *   for silky sub-pixel continuous extension at native monitor refresh rate (60/120/144Hz)
+ * - Self-contained pointer capture with instant scrubbing and zero shared-ref unmount bugs
  */
 function SmoothProgressBar({
   positionSec,
   durationSec,
+  isPlaying,
   showRemaining,
   onToggleRemaining,
   onSeek,
 }: {
   positionSec: number;
   durationSec: number;
+  isPlaying: boolean;
   showRemaining: boolean;
   onToggleRemaining: () => void;
   onSeek: (sec: number) => void;
 }) {
   const [draggingPct, setDraggingPct] = useState<number | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
 
   const safeDur = Math.max(1, durationSec);
+  const anchorRef = useRef({
+    posSec: positionSec,
+    durSec: safeDur,
+    capturedAt: performance.now(),
+    isPlaying,
+    draggingPct: null as number | null,
+  });
+
+  // Sync smooth rAF anchor whenever authoritative position/play state changes
+  const prevSyncRef = useRef({ positionSec, safeDur, isPlaying });
+  if (
+    prevSyncRef.current.positionSec !== positionSec ||
+    prevSyncRef.current.safeDur !== safeDur ||
+    prevSyncRef.current.isPlaying !== isPlaying
+  ) {
+    prevSyncRef.current = { positionSec, safeDur, isPlaying };
+    anchorRef.current.posSec = positionSec;
+    anchorRef.current.durSec = safeDur;
+    anchorRef.current.capturedAt = performance.now();
+    anchorRef.current.isPlaying = isPlaying;
+  }
+  anchorRef.current.draggingPct = draggingPct;
+
+  useEffect(() => {
+    const paintOnce = (now: number) => {
+      const a = anchorRef.current;
+      let pct: number;
+      if (a.draggingPct !== null) {
+        pct = a.draggingPct;
+      } else {
+        const elapsed = a.isPlaying ? Math.max(0, (now - a.capturedAt) / 1000) : 0;
+        const liveSec = Math.min(a.durSec, Math.max(0, a.posSec + elapsed));
+        pct = liveSec / a.durSec;
+      }
+
+      // Use translate3d instead of scaleX so both left & right pill bullet caps stay 100% undistorted!
+      const trackW = trackRef.current?.clientWidth || 0;
+      const offsetPx = ((pct - 1) * trackW).toFixed(2);
+      if (fillRef.current) {
+        fillRef.current.style.transform = `translate3d(${offsetPx}px, 0, 0)`;
+      }
+      const px = (pct * trackW).toFixed(2);
+      if (thumbRef.current) {
+        thumbRef.current.style.transform = `translate3d(${px}px, -50%, 0)`;
+      }
+    };
+
+    paintOnce(performance.now());
+    if (!isPlaying && draggingPct === null) {
+      return; // 0% GPU idle sleep when paused!
+    }
+
+    let rafId = 0;
+    const loop = (now: number) => {
+      paintOnce(now);
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, draggingPct, positionSec, safeDur]);
+
   const progressPct =
     draggingPct !== null ? draggingPct : Math.min(1, Math.max(0, positionSec / safeDur));
 
@@ -289,17 +824,24 @@ function SmoothProgressBar({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDraggingPct(calcPct(e));
+    const pct = calcPct(e);
+    anchorRef.current.draggingPct = pct;
+    setDraggingPct(pct);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (draggingPct === null) return;
-    setDraggingPct(calcPct(e));
+    const pct = calcPct(e);
+    anchorRef.current.draggingPct = pct;
+    setDraggingPct(pct);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (draggingPct === null) return;
     const pct = calcPct(e);
+    anchorRef.current.draggingPct = null;
+    anchorRef.current.posSec = pct * safeDur;
+    anchorRef.current.capturedAt = performance.now();
     setDraggingPct(null);
     onSeek(pct * safeDur);
   };
@@ -312,16 +854,23 @@ function SmoothProgressBar({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={() => setDraggingPct(null)}
+        onPointerCancel={() => {
+          anchorRef.current.draggingPct = null;
+          setDraggingPct(null);
+        }}
         role="slider"
         aria-label="播放进度"
         aria-valuemin={0}
         aria-valuemax={Math.round(safeDur)}
         aria-valuenow={Math.round(currentDisplaySec)}
       >
-        <div className="progress-track">
-          <div className="progress-fill" style={{ width: `${progressPct * 100}%` }} />
-          <div className="progress-thumb" style={{ left: `${progressPct * 100}%` }} />
+        <div ref={trackRef} className="progress-track">
+          <div className="progress-fill-clip">
+            <div ref={fillRef} className="progress-fill" />
+          </div>
+          <div ref={thumbRef} className="progress-thumb">
+            <span className="progress-thumb-dot" />
+          </div>
         </div>
       </div>
       <button
@@ -416,9 +965,117 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
   });
 }
 
+/**
+ * Isolated memoized Queue list:
+ * - Zero React re-renders during 250ms playhead ticks (prevents 4x/sec Framer Motion layout="position"
+ *   forced-reflow storms that starved ExpandedSpectrum rAF frames!)
+ * - Virtualized offscreen rows (`content-visibility: auto`) + pure GPU FLIP slide-up ONLY on track pop.
+ */
+const QueueTrackList = memo(function QueueTrackList({
+  items,
+  addLabel,
+  onPlayTrack,
+  onDirectAdd,
+}: {
+  items: Array<{ key: string; item: QueueTrackItem }>;
+  addLabel: string;
+  onPlayTrack: (idx: number) => void;
+  onDirectAdd: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const prevKeysRef = useRef<string[]>([]);
+
+  useLayoutEffect(() => {
+    const nextKeys = items.slice(0, 12).map((x) => x.key);
+    const prevKeys = prevKeysRef.current;
+    prevKeysRef.current = nextKeys;
+
+    const listEl = listRef.current;
+    if (!listEl || prevKeys.length === 0 || nextKeys.length === 0) return;
+    if (prevKeys[0] === nextKeys[0]) return;
+
+    const shift = prevKeys.indexOf(nextKeys[0]);
+    if (shift <= 0 || shift > 3) return;
+
+    const children = Array.from(listEl.children).slice(0, 12) as HTMLElement[];
+    const rowH = children[0]?.offsetHeight || 46;
+    const offsetY = Math.min(144, shift * (rowH + 2));
+
+    for (const el of children) {
+      el.style.transition = "none";
+      el.style.transform = `translate3d(0, ${offsetY}px, 0)`;
+    }
+    void listEl.offsetHeight;
+    for (const el of children) {
+      el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform = "translate3d(0, 0px, 0)";
+    }
+
+    // Clear inline transition/transform once glide finishes so CSS hover fade & compositor layers restore cleanly
+    const cleanupTimer = window.setTimeout(() => {
+      for (const el of children) {
+        el.style.transition = "";
+        el.style.transform = "";
+      }
+    }, 240);
+
+    return () => {
+      window.clearTimeout(cleanupTimer);
+      for (const el of children) {
+        el.style.transition = "";
+        el.style.transform = "";
+      }
+    };
+  }, [items]);
+
+  return (
+    <div ref={listRef} className="queue-list-inner">
+      {items.map(({ key, item }, idx) => (
+        <div key={key} className="queue-item is-cover-play-only is-virtualized">
+          <div className="queue-cover-wrap">
+            {item.cover_url ? (
+              <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+            ) : (
+              <div className="queue-cover queue-cover-empty" />
+            )}
+            <button
+              type="button"
+              className="queue-cover-play"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPlayTrack(idx);
+              }}
+              aria-label={`播放 ${item.title}`}
+            >
+              <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+            </button>
+          </div>
+          <div className="queue-meta">
+            <div className="queue-title">{item.title}</div>
+            <div className="queue-artist">{item.artist}</div>
+          </div>
+          {!item.is_local && (item.uri || item.id) && (
+            <button
+              type="button"
+              className="row-more-btn"
+              onClick={(e) => onDirectAdd(e, item)}
+              aria-label={addLabel}
+            >
+              <CirclePlus size={14} strokeWidth={2.05} />
+            </button>
+          )}
+          <span className="queue-dur">{formatTime(item.duration_sec)}</span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
 export function DynamicIsland({
+  isTauri = false,
+  visible = true,
   media,
-  spectrum,
+  spectrumRef,
   lyrics,
   queue,
   queueLoading,
@@ -433,11 +1090,17 @@ export function DynamicIsland({
   playlistDetailLoading,
   devices,
   devicesLoading,
+  recentTracks,
+  recentLoading,
+  recentNeedsReauth,
+  searchResults,
+  searchLoading,
   byokStatus,
   byokConnecting,
   toast,
   forcedMode,
   spectrumStyle,
+  liquidEnabled = false,
   onCycleSpectrumStyle,
   onTogglePlay,
   onNext,
@@ -448,8 +1111,14 @@ export function DynamicIsland({
   onToggleShuffle,
   onCycleRepeat,
   onToggleLike,
+  onCheckTrackLiked,
+  onToggleTrackLike,
+  onFindTrackPlaylists,
   onRefreshLyrics,
   onRefreshQueue,
+  onLoadRecentlyPlayed,
+  onSearchCatalog,
+  onClearSearch,
   onPlayQueueTrack,
   onLoadArtistDetail,
   onLoadAlbumDetail,
@@ -459,6 +1128,7 @@ export function DynamicIsland({
   onLoadDevices,
   onTransferDevice,
   onAddCurrentToPlaylist,
+  onRemoveFromPlaylist,
   onCreatePlaylist,
   onPlayUri,
   onPlayAlbumTrack,
@@ -468,6 +1138,7 @@ export function DynamicIsland({
   onClearToast,
   onBoundsChange,
 }: DynamicIslandProps) {
+  const locale = useLocale();
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [posterMode, setPosterMode] = useState(false);
@@ -475,32 +1146,128 @@ export function DynamicIsland({
   const [sidePanel, setSidePanel] = useState<SidePanelMode>("none");
   const [showRemaining, setShowRemaining] = useState(false);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
-  const [addedPlaylistId, setAddedPlaylistId] = useState<string | null>(null);
+  const [lyricMotionMode, setLyricMotionMode] = useState<LyricMotionStyle>(loadSavedLyricMotion);
+  const [lyricReturnTick, setLyricReturnTick] = useState(0);
+  const [checkedPlaylists, setCheckedPlaylists] = useState<Record<string, boolean>>({});
+  const [membershipRefreshTick, setMembershipRefreshTick] = useState(0);
+  const [spectrumBtnVisible, setSpectrumBtnVisible] = useState(false);
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [newPlName, setNewPlName] = useState("");
   const [newPlDesc, setNewPlDesc] = useState("");
   const [newPlPublic, setNewPlPublic] = useState(false);
   const [newPlSubmitting, setNewPlSubmitting] = useState(false);
+  const [playlistSearchOpen, setPlaylistSearchOpen] = useState(false);
+  const [playlistSearchQuery, setPlaylistSearchQuery] = useState("");
+  const [catalogSearchOpen, setCatalogSearchOpen] = useState(false);
+  const [catalogSearchQuery, setCatalogSearchQuery] = useState("");
+  const [searchTab, setSearchTab] = useState<"tracks" | "artists" | "albums">("tracks");
+  const [queueTab, setQueueTab] = useState<"queue" | "recent">("queue");
+  const [pendingAddTrack, setPendingAddTrack] = useState<{ uri: string; title: string } | null>(
+    null
+  );
+  const [addTargetLiked, setAddTargetLiked] = useState(false);
+  const [trackMenu, setTrackMenu] = useState<{
+    trackId: string;
+    trackUri: string;
+    title: string;
+    playlistId?: string;
+    left: number;
+    top: number;
+    openUpward: boolean;
+  } | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const [clientIdInput, setClientIdInput] = useState(byokStatus.client_id);
+  const lastSyncedClientIdRef = useRef(byokStatus.client_id);
   const [copiedUri, setCopiedUri] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
+  const [dropSignal, setDropSignal] = useState(0);
+  const dropQueueRef = useRef<WaterDropImpulse[]>([]);
+  const refractQueueRef = useRef<RefractWaveImpulse[]>([]);
+  const refractStageRef = useRef<HTMLDivElement | null>(null);
+  const rippleTapRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+  } | null>(null);
+  const [dockPos, setDockPos] = useState<DockPositionState>(loadSavedDockPos);
+  const [viewSize, setViewSize] = useState(() => ({
+    w: typeof window !== "undefined" ? window.innerWidth : 1920,
+    h: typeof window !== "undefined" ? window.innerHeight : 1080,
+  }));
+  const [snapTick, setSnapTick] = useState(0);
+  const reboundPendingRef = useRef(false);
+  const skipAnimNextRef = useRef(false);
+  const hasMountedPosRef = useRef(false);
+  const isDraggingRef = useRef(false);
+  const shellDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    fromExpandZone: boolean;
+    fromPosterHero: boolean;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startIslandX: number;
+    startIslandY: number;
+    localX: number;
+    localY: number;
+  } | null>(null);
+  const prevEffectiveModeRef = useRef<IslandMode>("compact");
 
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
+  const spectrumBtnTimerRef = useRef<number | null>(null);
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
   const wasLyricsVisibleRef = useRef<boolean>(false);
+  const lyricUserScrollUntilRef = useRef<number>(0);
+  const isUserDraggingLyricsRef = useRef<boolean>(false);
+  const lyricReturnTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (byokStatus.client_id && !clientIdInput) {
-      setClientIdInput(byokStatus.client_id);
+    if (byokStatus.client_id && byokStatus.client_id !== lastSyncedClientIdRef.current) {
+      lastSyncedClientIdRef.current = byokStatus.client_id;
+      setClientIdInput((cur) => (cur ? cur : byokStatus.client_id));
     }
-  }, [byokStatus.client_id, clientIdInput]);
+  }, [byokStatus.client_id]);
 
   useEffect(() => {
     setLyricOffsetSec(0);
-    setAddedPlaylistId(null);
+    setCheckedPlaylists({});
   }, [lyrics.trackKey]);
+
+  useEffect(() => {
+    setPlaylistSearchOpen(false);
+    setPlaylistSearchQuery("");
+  }, [playlistDetail?.id]);
+
+  // Debounced full-catalog Spotify search (tracks / artists / albums)
+  useEffect(() => {
+    if (!catalogSearchOpen) return;
+    const q = catalogSearchQuery.trim();
+    if (!q) {
+      onClearSearch();
+      return;
+    }
+    const id = window.setTimeout(() => {
+      void onSearchCatalog(q);
+    }, 280);
+    return () => window.clearTimeout(id);
+  }, [catalogSearchOpen, catalogSearchQuery, onSearchCatalog, onClearSearch]);
+
+  // Close floating track menu on panel/mode switches or Escape key
+  useEffect(() => {
+    setTrackMenu(null);
+  }, [posterMode, drawer, sidePanel, playlistDetail?.id, queueTab]);
+
+  useEffect(() => {
+    if (!trackMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTrackMenu(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [trackMenu]);
 
   const effectiveMode: IslandMode = forcedMode
     ? forcedMode
@@ -512,6 +1279,157 @@ export function DynamicIsland({
   const posterSideOpen = isPoster && sidePanel !== "none";
   const drawerOpen = effectiveMode === "expanded" && !isPoster && drawer !== "none";
 
+  // Keep `.has-drawer` top-anchored while a drawer closes (468px -> 214px) on left/right/free
+  // so `.island-expanded` never jumps +127px downward for 1 frame before shrinking!
+  const [drawerClosing, setDrawerClosing] = useState(false);
+  const prevDrawerOpenRef = useRef(drawerOpen);
+  const drawerCloseTimerRef = useRef<number | null>(null);
+  const justClosedDrawer = prevDrawerOpenRef.current && !drawerOpen && effectiveMode === "expanded";
+  const keepDrawerLayout = drawerOpen || drawerClosing || justClosedDrawer;
+
+  useEffect(() => {
+    const wasOpen = prevDrawerOpenRef.current;
+    prevDrawerOpenRef.current = drawerOpen;
+    if (drawerCloseTimerRef.current !== null) {
+      window.clearTimeout(drawerCloseTimerRef.current);
+      drawerCloseTimerRef.current = null;
+    }
+    if (wasOpen && !drawerOpen && effectiveMode === "expanded") {
+      setDrawerClosing(true);
+      drawerCloseTimerRef.current = window.setTimeout(() => {
+        drawerCloseTimerRef.current = null;
+        setDrawerClosing(false);
+      }, 420);
+    } else if (drawerOpen || effectiveMode !== "expanded") {
+      setDrawerClosing(false);
+    }
+    return () => {
+      if (drawerCloseTimerRef.current !== null) {
+        window.clearTimeout(drawerCloseTimerRef.current);
+        drawerCloseTimerRef.current = null;
+      }
+    };
+  }, [drawerOpen, effectiveMode]);
+  const liquidActive = liquidEnabled && effectiveMode === "expanded";
+  const addPanelOpen =
+    (isPoster && sidePanel === "add_playlist") || (!isPoster && drawer === "add_playlist");
+
+  // Full multi-playlist membership sync: live Liked status + ALL user playlists containing target track
+  useEffect(() => {
+    if (!addPanelOpen) return;
+    const targetUri =
+      pendingAddTrack?.uri ||
+      media.trackUri ||
+      (media.trackId ? `spotify:track:${media.trackId}` : "");
+    const targetId = targetUri.startsWith("spotify:track:")
+      ? targetUri.slice("spotify:track:".length)
+      : pendingAddTrack?.uri || media.trackId || "";
+
+    const ctxPlId = media.contextUri?.startsWith("spotify:playlist:")
+      ? media.contextUri.slice("spotify:playlist:".length)
+      : null;
+    const seedFromContext = Boolean(
+      ctxPlId && (!pendingAddTrack || pendingAddTrack.uri === media.trackUri)
+    );
+
+    setCheckedPlaylists(seedFromContext && ctxPlId ? { [ctxPlId]: true } : {});
+
+    let cancelled = false;
+
+    if (!targetId) {
+      setAddTargetLiked(Boolean(media.isLiked));
+    } else {
+      if (!pendingAddTrack && media.trackId === targetId) {
+        setAddTargetLiked(Boolean(media.isLiked));
+      }
+      void onCheckTrackLiked(targetId).then((liked) => {
+        if (!cancelled) setAddTargetLiked(liked);
+      });
+    }
+
+    if (byokStatus.connected) {
+      void onFindTrackPlaylists(targetUri || undefined).then((matchedIds) => {
+        if (cancelled) return;
+        const next: Record<string, boolean> = {};
+        for (const id of matchedIds) {
+          next[id] = true;
+        }
+        setCheckedPlaylists(next);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    addPanelOpen,
+    pendingAddTrack,
+    media.trackId,
+    media.trackUri,
+    media.isLiked,
+    media.contextUri,
+    byokStatus.connected,
+    membershipRefreshTick,
+    onCheckTrackLiked,
+    onFindTrackPlaylists,
+  ]);
+  const dockEdge = dockPos.dockEdge;
+  const isSideDocked = isTauri && (dockEdge === "left" || dockEdge === "right");
+  const isLeftDocked =
+    isTauri && (dockEdge === "left" || dockEdge === "top-left" || dockEdge === "bottom-left");
+  const isRightDocked =
+    isTauri &&
+    (dockEdge === "right" || dockEdge === "top-right" || dockEdge === "bottom-right");
+  const isTopDocked =
+    isTauri && (dockEdge === "top" || dockEdge === "top-left" || dockEdge === "top-right");
+  const isBottomDocked =
+    isTauri &&
+    (dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right");
+
+  const shellAnchorClasses = useMemo(() => {
+    if (!isTauri) return "is-anchor-hcenter is-anchor-top";
+    const hCls = isLeftDocked
+      ? "is-anchor-left"
+      : isRightDocked
+        ? "is-anchor-right"
+        : "is-anchor-hcenter";
+    const vCls = isTopDocked
+      ? "is-anchor-top"
+      : isBottomDocked
+        ? "is-anchor-bottom"
+        : "is-anchor-vcenter";
+    return `${hCls} ${vCls}`;
+  }, [isTauri, isLeftDocked, isRightDocked, isTopDocked, isBottomDocked]);
+
+  const directionalMorphVariants = useMemo(
+    () => getDirectionalMorphVariants(isTauri ? dockEdge : "top"),
+    [isTauri, dockEdge]
+  );
+
+  const visTransformOrigin = useMemo(() => {
+    if (!isTauri) return "center center";
+    switch (dockEdge) {
+      case "top":
+        return "top center";
+      case "top-left":
+        return "top left";
+      case "top-right":
+        return "top right";
+      case "bottom":
+        return "bottom center";
+      case "bottom-left":
+        return "bottom left";
+      case "bottom-right":
+        return "bottom right";
+      case "left":
+        return "left center";
+      case "right":
+        return "right center";
+      default:
+        return "center center";
+    }
+  }, [isTauri, dockEdge]);
+
   const displayCover = media.hdCoverUrl || media.coverUrl;
   const keyedQueue = useMemo(() => withStableQueueKeys(queue), [queue]);
 
@@ -520,22 +1438,415 @@ export function DynamicIsland({
       return { width: 124, height: 14, borderRadius: 999, offsetX: 0 };
     }
     if (effectiveMode === "compact") {
-      return { width: 300, height: 48, borderRadius: 24, offsetX: 0 };
+      return isSideDocked
+        ? { width: 54, height: 78, borderRadius: 20, offsetX: 0 }
+        : { width: 300, height: 48, borderRadius: 24, offsetX: 0 };
     }
     if (isPoster) {
       return posterSideOpen
-        ? { width: 628, height: 494, borderRadius: 26, offsetX: 164 }
+        ? { width: 628, height: 494, borderRadius: 26, offsetX: isTauri ? 0 : 164 }
         : { width: 300, height: 494, borderRadius: 26, offsetX: 0 };
     }
     if (drawerOpen) {
       return { width: 412, height: 468, borderRadius: 30, offsetX: 0 };
     }
     return { width: 412, height: 214, borderRadius: 32, offsetX: 0 };
-  }, [effectiveMode, isPoster, posterSideOpen, drawerOpen]);
+  }, [effectiveMode, isSideDocked, isTauri, isPoster, posterSideOpen, drawerOpen]);
 
+  const restRect = useMemo(
+    () =>
+      computeRestRect(
+        dockPos,
+        viewSize.w,
+        viewSize.h,
+        dims.width,
+        dims.height,
+        isPoster,
+        posterSideOpen
+      ),
+    [dockPos, viewSize.w, viewSize.h, dims.width, dims.height, isPoster, posterSideOpen]
+  );
+
+  const xMV = useMotionValue(isTauri ? restRect.left : dims.offsetX);
+  const yMV = useMotionValue(isTauri ? restRect.top : 0);
+  const wMV = useMotionValue(dims.width);
+  const hMV = useMotionValue(dims.height);
+  const rMV = useMotionValue(dims.borderRadius);
+
+  const visScaleMV = useMotionValue(visible ? 1 : 0.72);
+  const visOpacityMV = useMotionValue(visible ? 1 : 0);
+  const hasMountedVisRef = useRef(false);
+
+  // Symmetrical, interruptible 120fps Show/Hide bloom & shrink (0ms instant mid-flight velocity reversal)
+  useLayoutEffect(() => {
+    if (!hasMountedVisRef.current) {
+      hasMountedVisRef.current = true;
+      visScaleMV.set(visible ? 1 : 0.72);
+      visOpacityMV.set(visible ? 1 : 0);
+      return;
+    }
+    const animScale = animate(visScaleMV, visible ? 1 : 0.72, {
+      type: "spring",
+      stiffness: 195,
+      damping: 25,
+      mass: 1.0,
+    });
+    const animOpacity = animate(visOpacityMV, visible ? 1 : 0, {
+      duration: visible ? 0.38 : 0.3,
+      ease: visible ? [0.22, 1, 0.36, 1] : [0.4, 0, 0.2, 1],
+    });
+    return () => {
+      animScale.stop();
+      animOpacity.stop();
+    };
+  }, [visible, visScaleMV, visOpacityMV]);
+
+  // Track overlay work-area viewport size (DPI / monitor changes) without flying across screen on resize
   useEffect(() => {
-    onBoundsChange?.(dims.width, dims.height, dims.offsetX);
-  }, [dims.width, dims.height, dims.offsetX, onBoundsChange]);
+    if (!isTauri) return;
+    const onResize = () => {
+      skipAnimNextRef.current = true;
+      setViewSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [isTauri]);
+
+  // Single-engine synchronous 120-240fps geometry + right/bottom edge lock-step morphing:
+  // Eliminates dual-spring phase lag (`x` vs `width`) that caused right-edge jitter & ghosting!
+  useLayoutEffect(() => {
+    if (isDraggingRef.current) return;
+
+    if (!hasMountedPosRef.current || skipAnimNextRef.current) {
+      hasMountedPosRef.current = true;
+      skipAnimNextRef.current = false;
+      xMV.set(isTauri ? restRect.left : dims.offsetX);
+      yMV.set(isTauri ? restRect.top : 0);
+      wMV.set(dims.width);
+      hMV.set(dims.height);
+      rMV.set(dims.borderRadius);
+      return;
+    }
+
+    const useRebound = reboundPendingRef.current;
+    reboundPendingRef.current = false;
+    // Use the exact same spring across all 5 axes during magnetic snap rebound so edge-dock morphs stay in harmonic lockstep
+    const activeSpring = useRebound ? REBOUND_SPRING : SPRING_TRANSITION;
+    const anims: Array<{ stop: () => void }> = [];
+
+    const rightAnchorX = viewSize.w - EDGE_MARGIN;
+    const bottomAnchorY = viewSize.h - EDGE_MARGIN;
+
+    // Exact sub-pixel right-edge lock: couple `x(t) = rightAnchorX - w(t)` on every animation frame
+    const lockRightEdge =
+      isTauri &&
+      isRightDocked &&
+      !useRebound &&
+      Math.abs(xMV.get() + wMV.get() - rightAnchorX) <= 3;
+
+    // Exact sub-pixel bottom-edge lock: couple `y(t) = bottomAnchorY - h(t)` on every animation frame
+    const lockBottomEdge =
+      isTauri &&
+      isBottomDocked &&
+      !useRebound &&
+      Math.abs(yMV.get() + hMV.get() - bottomAnchorY) <= 3;
+
+    anims.push(
+      animate(wMV, dims.width, {
+        ...activeSpring,
+        onUpdate: lockRightEdge
+          ? (latestW) => {
+              if (!isDraggingRef.current) xMV.set(rightAnchorX - latestW);
+            }
+          : undefined,
+      })
+    );
+
+    anims.push(
+      animate(hMV, dims.height, {
+        ...activeSpring,
+        onUpdate: lockBottomEdge
+          ? (latestH) => {
+              if (!isDraggingRef.current) yMV.set(bottomAnchorY - latestH);
+            }
+          : undefined,
+      })
+    );
+
+    anims.push(animate(rMV, dims.borderRadius, activeSpring));
+
+    if (!lockRightEdge) {
+      anims.push(animate(xMV, isTauri ? restRect.left : dims.offsetX, activeSpring));
+    }
+    if (isTauri && !lockBottomEdge) {
+      anims.push(animate(yMV, restRect.top, activeSpring));
+    }
+
+    return () => {
+      for (const a of anims) a.stop();
+    };
+  }, [
+    isTauri,
+    isRightDocked,
+    isBottomDocked,
+    viewSize.w,
+    viewSize.h,
+    restRect.left,
+    restRect.top,
+    dims.width,
+    dims.height,
+    dims.borderRadius,
+    dims.offsetX,
+    snapTick,
+    xMV,
+    yMV,
+    wMV,
+    hMV,
+    rMV,
+  ]);
+
+  // Sync exact logical hitbox rect to Rust click-through poller
+  useEffect(() => {
+    if (!isTauri) return;
+    onBoundsChange?.(restRect.left, restRect.top, dims.width, dims.height);
+  }, [isTauri, restRect.left, restRect.top, dims.width, dims.height, onBoundsChange]);
+
+  // Listen for tray "Reset Position to Top-Center"
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlistenReset: (() => void) | undefined;
+    (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      unlistenReset = await listen("app://reset-position", () => {
+        const next: DockPositionState = { dockEdge: "top", cxRatio: 0.5, cyRatio: 0.05 };
+        reboundPendingRef.current = true;
+        setDockPos(next);
+        setSnapTick((n) => n + 1);
+        try {
+          window.localStorage.removeItem(POS_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      });
+    })();
+    return () => unlistenReset?.();
+  }, [isTauri]);
+
+  // Auto-snap when a free-floating card retracts back to Compact Pill near any edge
+  useEffect(() => {
+    const prev = prevEffectiveModeRef.current;
+    prevEffectiveModeRef.current = effectiveMode;
+    if (isTauri && prev !== "compact" && effectiveMode === "compact" && dockPos.dockEdge === "free") {
+      const pillRect = computeRestRect(dockPos, viewSize.w, viewSize.h, 300, 48, false, false);
+      const snapped = computeMagneticSnap(
+        pillRect.left,
+        pillRect.top,
+        300,
+        48,
+        viewSize.w,
+        viewSize.h,
+        68
+      );
+      if (snapped.dockEdge !== "free") {
+        reboundPendingRef.current = true;
+        setDockPos(snapped);
+        setSnapTick((n) => n + 1);
+        saveDockPos(snapped);
+      }
+    }
+  }, [isTauri, effectiveMode, dockPos, viewSize.w, viewSize.h]);
+
+  const spawnCardRipple = (x: number, y: number, containerW: number, containerH: number) => {
+    const w = Math.max(1, containerW);
+    const h = Math.max(1, containerH);
+    const u = Math.max(0.02, Math.min(0.98, x / w));
+    // WebGL UV origin is bottom-left, DOM origin is top-left
+    const v = Math.max(0.02, Math.min(0.98, 1 - y / h));
+    dropQueueRef.current.push({ u, v, strength: -0.82 });
+    if (dropQueueRef.current.length > 16) {
+      dropQueueRef.current.splice(0, dropQueueRef.current.length - 16);
+    }
+    refractQueueRef.current.push({ x, y });
+    if (refractQueueRef.current.length > 12) {
+      refractQueueRef.current.splice(0, refractQueueRef.current.length - 12);
+    }
+    setDropSignal((n) => n + 1);
+  };
+
+  const isNoRippleTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false;
+    if (target.closest('[data-no-ripple="true"]')) return true;
+    // Exclude Small Card album cover
+    if (target.closest(".expanded-cover-wrap")) return true;
+    // Exclude Big Card album cover surface (keep non-collapse buttons like Pin interactive)
+    if (target.closest(".poster-hero") && !target.closest(".poster-top-controls button")) {
+      return true;
+    }
+    return false;
+  };
+
+  const handleShellPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if (!liquidActive || isNoRippleTarget(e.target)) {
+      rippleTapRef.current = null;
+      return;
+    }
+    rippleTapRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+    };
+  };
+
+  const handleShellPointerUpCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const tap = rippleTapRef.current;
+    rippleTapRef.current = null;
+    if (!tap || tap.pointerId !== e.pointerId) return;
+    if (!liquidActive || isDraggingRef.current) return;
+    if (Math.hypot(e.clientX - tap.startClientX, e.clientY - tap.startClientY) >= 6) {
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    spawnCardRipple(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+  };
+
+  const isPillExpandZone = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false;
+    return Boolean(target.closest('[data-pill-expand-zone="true"]'));
+  };
+
+  const isInteractiveTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest(
+        'button, input, textarea, select, a, [role="slider"], .smooth-scroll-rail, .cover-clickable, .poster-artist-link, .poster-album-link, .expanded-artist-link, .expanded-album-link, .queue-cover-play, .album-track-row, .release-card, .playlist-grid-play-btn, .queue-item.is-playable, .island-toast'
+      )
+    );
+  };
+
+  const handleShellPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if (isInteractiveTarget(e.target)) return;
+
+    const fromExpandZone = effectiveMode === "compact" && isPillExpandZone(e.target);
+    const fromPosterHero =
+      isPoster &&
+      e.target instanceof Element &&
+      Boolean(e.target.closest(".poster-hero")) &&
+      !e.target.closest(".poster-top-controls");
+    if (enterTimerRef.current !== null) {
+      window.clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    shellDragRef.current = {
+      active: true,
+      moved: false,
+      fromExpandZone,
+      fromPosterHero,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startIslandX: xMV.get(),
+      startIslandY: yMV.get(),
+      localX: e.clientX - rect.left,
+      localY: e.clientY - rect.top,
+    };
+  };
+
+  const handleShellPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = shellDragRef.current;
+    // Scheme 1: when pinned, lock the UI firmly to its current screen position (no accidental dragging)
+    if (!st || !st.active || !isTauri || pinned) return;
+
+    const dx = e.clientX - st.startClientX;
+    const dy = e.clientY - st.startClientY;
+
+    if (!st.moved && Math.hypot(dx, dy) >= 3) {
+      st.moved = true;
+      isDraggingRef.current = true;
+      xMV.stop();
+      yMV.stop();
+      if (enterTimerRef.current !== null) {
+        window.clearTimeout(enterTimerRef.current);
+        enterTimerRef.current = null;
+      }
+      try {
+        e.currentTarget.setPointerCapture(st.pointerId);
+      } catch {
+        // ignore
+      }
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("set_island_dragging", { dragging: true }).catch(() => {})
+      );
+    }
+
+    if (st.moved) {
+      const minX = EDGE_MARGIN;
+      const maxX = Math.max(minX, viewSize.w - EDGE_MARGIN - dims.width);
+      const minY = EDGE_MARGIN;
+      const maxY = Math.max(minY, viewSize.h - EDGE_MARGIN - dims.height);
+
+      // Pure-GPU 120-240fps tracking with soft elastic rubber-band past the 10px edge!
+      const nextX = applyRubberBand(st.startIslandX + dx, minX, maxX);
+      const nextY = applyRubberBand(st.startIslandY + dy, minY, maxY);
+      xMV.set(nextX);
+      yMV.set(nextY);
+    }
+  };
+
+  const handleShellPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = shellDragRef.current;
+    shellDragRef.current = null;
+    if (!st || !st.active) return;
+
+    if (st.moved && isTauri) {
+      isDraggingRef.current = false;
+      try {
+        e.currentTarget.releasePointerCapture(st.pointerId);
+      } catch {
+        // ignore
+      }
+
+      const curX = xMV.get();
+      const curY = yMV.get();
+      const snapped = computeMagneticSnap(
+        curX,
+        curY,
+        dims.width,
+        dims.height,
+        viewSize.w,
+        viewSize.h,
+        effectiveMode === "compact" ? 68 : 56,
+        posterSideOpen
+      );
+
+      // Trigger lush ~460ms GPU magnetic rebound spring right back to the 10px margin!
+      reboundPendingRef.current = true;
+      setDockPos(snapped);
+      setSnapTick((n) => n + 1);
+      saveDockPos(snapped);
+
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("set_island_dragging", { dragging: false }).catch(() => {})
+      );
+      return;
+    }
+
+    // Pure click (< 6px movement) on non-interactive area
+    const movedDist = Math.hypot(e.clientX - st.startClientX, e.clientY - st.startClientY);
+    if (movedDist < 6) {
+      if (effectiveMode === "compact" && !forcedMode) {
+        if (st.fromExpandZone) {
+          setHovered(true);
+        }
+      } else if (isPoster && st.fromPosterHero) {
+        togglePosterMode();
+      }
+    }
+  };
 
   const activeLyricIdx = useMemo(() => {
     if (!lyrics.lines.length || !lyrics.synced) return -1;
@@ -551,10 +1862,11 @@ export function DynamicIsland({
     return idx;
   }, [lyrics.lines, lyrics.synced, media.positionSec, lyricOffsetSec]);
 
-  // Zero-jitter lyric alignment:
-  // - On initial open: instant one-shot positioning using the known final viewport height (never fights spring animation)
-  // - During playback line changes: single smooth scroll to dead-center
-  useEffect(() => {
+  // Unified 120fps GPU FLIP Lyric Motion Engine across ALL 3 styles (Beam / Wave / Calm):
+  // - Eliminates main-thread integer scrollTop stepping & scroll-event layout thrashing
+  // - Every visible line starts at its exact previous screen pixel and glides purely on GPU translate3d
+  // - Beam & Calm: unified sub-pixel glide (0ms stagger); Wave: staggered 32ms liquid cascade
+  useLayoutEffect(() => {
     const lyricsVisible =
       (isPoster && sidePanel === "lyrics") || (!isPoster && drawer === "lyrics");
     const justOpened = lyricsVisible && !wasLyricsVisibleRef.current;
@@ -562,30 +1874,78 @@ export function DynamicIsland({
 
     if (!lyricsVisible) return;
 
-    const raf = window.requestAnimationFrame(() => {
-      const container = lyricsScrollRef.current;
-      const target = activeLyricRef.current;
-      if (!container || !target) return;
+    const container = lyricsScrollRef.current;
+    const target = activeLyricRef.current;
+    if (!container || !target) return;
 
-      const cRect = container.getBoundingClientRect();
-      const tRect = target.getBoundingClientRect();
-      const targetCenterInScroll =
-        container.scrollTop + (tRect.top - cRect.top) + tRect.height / 2;
+    if (
+      !justOpened &&
+      (isUserDraggingLyricsRef.current || performance.now() < lyricUserScrollUntilRef.current)
+    ) {
+      return;
+    }
 
-      // During initial open, container.clientHeight may still be mid-spring; use known settled viewport height
-      const settledH = isPoster ? 416 : 216;
-      const viewH = justOpened ? Math.max(container.clientHeight, settledH) : container.clientHeight;
-      if (viewH < 40) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const targetCenterInScroll =
+      container.scrollTop + (tRect.top - cRect.top) + tRect.height / 2;
 
-      const nextTop = Math.max(0, targetCenterInScroll - viewH / 2);
-      container.scrollTo({
-        top: nextTop,
-        behavior: justOpened ? ("instant" as ScrollBehavior) : "smooth",
-      });
+    const settledH = isPoster ? 416 : 216;
+    const viewH = justOpened ? Math.max(container.clientHeight, settledH) : container.clientHeight;
+    if (viewH < 40) return;
+
+    const maxScroll = Math.max(0, container.scrollHeight - viewH);
+    const nextTop = Math.max(0, Math.min(maxScroll, targetCenterInScroll - viewH / 2));
+
+    if (justOpened) {
+      container.scrollTop = nextTop;
+      return;
+    }
+
+    const delta = nextTop - container.scrollTop;
+    if (Math.abs(delta) < 0.5) return;
+
+    const rows = Array.from(container.querySelectorAll<HTMLElement>(".lyric-row"));
+    const minIdx = Math.max(0, activeLyricIdx - 8);
+    const maxIdx = Math.min(rows.length - 1, activeLyricIdx + 10);
+    const visible = rows.slice(minIdx, maxIdx + 1);
+
+    // 1. FIRST: capture exact current on-screen Y of every visible line
+    const prevTops = visible.map((el) => el.getBoundingClientRect().top);
+
+    // 2. LAST: commit new scrollTop synchronously before paint
+    container.scrollTop = nextTop;
+    for (const el of visible) {
+      el.style.transition = "none";
+      el.style.transform = "translate3d(0, 0px, 0)";
+    }
+
+    // 3. INVERT: compensate back to exact previous pixel (0.0px jump, zero dip!)
+    const deltas = visible.map((el, i) => {
+      const newTop = el.getBoundingClientRect().top;
+      return Math.max(-240, Math.min(240, prevTops[i] - newTop));
     });
+    for (let i = 0; i < visible.length; i++) {
+      visible[i].style.transform = `translate3d(0, ${deltas[i].toFixed(2)}px, 0)`;
+    }
 
-    return () => window.cancelAnimationFrame(raf);
-  }, [isPoster, sidePanel, drawer, activeLyricIdx, lyrics.lines.length]);
+    // Flush inverted state before paint, then release into pure GPU compositor transition
+    void container.offsetHeight;
+
+    // 4. PLAY: smooth GPU-composited sub-pixel glide to resting position
+    for (const el of visible) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
+  }, [
+    isPoster,
+    sidePanel,
+    drawer,
+    activeLyricIdx,
+    lyrics.lines.length,
+    lyricMotionMode,
+    lyricReturnTick,
+  ]);
 
   const clearTimers = () => {
     if (enterTimerRef.current !== null) {
@@ -596,30 +1956,143 @@ export function DynamicIsland({
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = null;
     }
+    if (lyricReturnTimerRef.current !== null) {
+      window.clearTimeout(lyricReturnTimerRef.current);
+      lyricReturnTimerRef.current = null;
+    }
+  };
+
+  const hideSpectrumBtnNow = () => {
+    if (spectrumBtnTimerRef.current !== null) {
+      window.clearTimeout(spectrumBtnTimerRef.current);
+      spectrumBtnTimerRef.current = null;
+    }
+    setSpectrumBtnVisible(false);
+  };
+
+  const wakeSpectrumBtn = () => {
+    if (spectrumBtnTimerRef.current !== null) {
+      window.clearTimeout(spectrumBtnTimerRef.current);
+      spectrumBtnTimerRef.current = null;
+    }
+    setSpectrumBtnVisible(true);
+  };
+
+  const scheduleHideSpectrumBtn = (delayMs = 500) => {
+    if (spectrumBtnTimerRef.current !== null) {
+      window.clearTimeout(spectrumBtnTimerRef.current);
+    }
+    spectrumBtnTimerRef.current = window.setTimeout(() => {
+      spectrumBtnTimerRef.current = null;
+      setSpectrumBtnVisible(false);
+    }, delayMs);
+  };
+
+  useEffect(() => {
+    if (effectiveMode !== "expanded" || isPoster) {
+      hideSpectrumBtnNow();
+    }
+  }, [effectiveMode, isPoster]);
+
+  // Failsafe cleanup when cursor swiftly exits the transparent overlay window or window loses focus:
+  // use the same relaxed 1.6s delay instead of snapping hidden abruptly
+  useEffect(() => {
+    const onExit = () => scheduleHideSpectrumBtn(1600);
+    window.addEventListener("blur", onExit);
+    document.addEventListener("mouseleave", onExit);
+    return () => {
+      window.removeEventListener("blur", onExit);
+      document.removeEventListener("mouseleave", onExit);
+      if (spectrumBtnTimerRef.current !== null) {
+        window.clearTimeout(spectrumBtnTimerRef.current);
+        spectrumBtnTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const pauseLyricsAutoScroll = (scheduleReturn: boolean) => {
+    if (lyricReturnTimerRef.current !== null) {
+      window.clearTimeout(lyricReturnTimerRef.current);
+      lyricReturnTimerRef.current = null;
+    }
+    if (!scheduleReturn) {
+      lyricUserScrollUntilRef.current = Number.POSITIVE_INFINITY;
+      return;
+    }
+    lyricUserScrollUntilRef.current = performance.now() + 2200;
+    lyricReturnTimerRef.current = window.setTimeout(() => {
+      lyricReturnTimerRef.current = null;
+      if (isUserDraggingLyricsRef.current) return;
+      lyricUserScrollUntilRef.current = 0;
+      setLyricReturnTick((n) => n + 1);
+    }, 2200);
+  };
+
+  const cycleLyricMotionMode = () => {
+    setLyricMotionMode((cur) => {
+      const next =
+        LYRIC_MOTION_ORDER[(LYRIC_MOTION_ORDER.indexOf(cur) + 1) % LYRIC_MOTION_ORDER.length];
+      try {
+        window.localStorage.setItem(LYRIC_MOTION_STORAGE_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
   useEffect(() => clearTimers, []);
 
-  const handleMouseEnter = () => {
+  const handleMouseEnter = (e: React.MouseEvent<HTMLDivElement>) => {
     clearTimers();
+    if (!visible || shellDragRef.current?.active) return;
+    // Reverse design: ONLY hovering inside the album cover expands the Compact Pill;
+    // the entire rest of the pill stays compact for effortless free dragging!
+    if (effectiveMode === "compact" && !isPillExpandZone(e.target)) return;
     enterTimerRef.current = window.setTimeout(() => {
       setHovered(true);
     }, 90);
   };
 
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!visible || effectiveMode !== "compact" || shellDragRef.current?.active) return;
+    if (!isPillExpandZone(e.target)) {
+      if (enterTimerRef.current !== null) {
+        window.clearTimeout(enterTimerRef.current);
+        enterTimerRef.current = null;
+      }
+      return;
+    }
+    if (!hovered && enterTimerRef.current === null) {
+      enterTimerRef.current = window.setTimeout(() => {
+        setHovered(true);
+      }, 90);
+    }
+  };
+
   const handleMouseLeave = () => {
     clearTimers();
+    if (spectrumBtnVisible) {
+      scheduleHideSpectrumBtn(1600);
+    }
     if (inputFocused) return;
     leaveTimerRef.current = window.setTimeout(() => {
       setHovered(false);
     }, 280);
   };
 
-  const toggleCompactDrawer = (target: ActiveDrawer) => {
+  const toggleCompactDrawer = (target: ActiveDrawer, preservePendingTrack = false) => {
+    if (target === "add_playlist" && !preservePendingTrack) {
+      setPendingAddTrack(null);
+    }
     setDrawer((cur) => {
-      const next = cur === target ? "none" : target;
+      const next = cur === target && !preservePendingTrack ? "none" : target;
       if (next === "queue") {
-        onRefreshQueue(queue.length > 0);
+        if (queueTab === "recent") {
+          onLoadRecentlyPlayed(recentTracks.length > 0);
+        } else {
+          onRefreshQueue(queue.length > 0);
+        }
       } else if (next === "lyrics" && lyrics.lines.length === 0 && !lyrics.loading && !lyrics.instrumental) {
         onRefreshLyrics();
       } else if (next === "playlists") {
@@ -634,13 +2107,27 @@ export function DynamicIsland({
     });
   };
 
-  const openPosterSide = (target: SidePanelMode, albumIdOverride?: string) => {
+  const openPosterSide = (
+    target: SidePanelMode,
+    albumIdOverride?: string,
+    artistIdOverride?: string,
+    artistNameOverride?: string,
+    preservePendingTrack = false
+  ) => {
+    if (target === "add_playlist" && !preservePendingTrack) {
+      setPendingAddTrack(null);
+    }
     setPosterMode(true);
     setDrawer("none");
     setSidePanel((cur) => {
-      const next = cur === target && !albumIdOverride ? "none" : target;
+      const forceOpen = Boolean(albumIdOverride || artistIdOverride || preservePendingTrack);
+      const next = cur === target && !forceOpen ? "none" : target;
       if (next === "queue") {
-        onRefreshQueue(queue.length > 0);
+        if (queueTab === "recent") {
+          onLoadRecentlyPlayed(recentTracks.length > 0);
+        } else {
+          onRefreshQueue(queue.length > 0);
+        }
       } else if (next === "lyrics" && lyrics.lines.length === 0 && !lyrics.loading && !lyrics.instrumental) {
         onRefreshLyrics();
       } else if (next === "playlists") {
@@ -651,11 +2138,90 @@ export function DynamicIsland({
       } else if (next === "add_playlist") {
         onLoadPlaylists(playlists.length > 0);
       } else if (next === "artist") {
-        onLoadArtistDetail();
+        onLoadArtistDetail(artistIdOverride, artistNameOverride);
       } else if (next === "album") {
         onLoadAlbumDetail(albumIdOverride);
       }
       return next;
+    });
+  };
+
+  const openDirectAddForTrack = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    track: QueueTrackItem
+  ) => {
+    e.stopPropagation();
+    const trackUri = track.uri || (track.id ? `spotify:track:${track.id}` : "");
+    if (!trackUri || track.is_local || trackUri.startsWith("spotify:local:")) {
+      return;
+    }
+    setTrackMenu(null);
+    setPendingAddTrack({ uri: trackUri, title: track.title });
+    if (isPoster) {
+      openPosterSide("add_playlist", undefined, undefined, undefined, true);
+    } else {
+      toggleCompactDrawer("add_playlist", true);
+    }
+  };
+  const openDirectAddRef = useRef(openDirectAddForTrack);
+  openDirectAddRef.current = openDirectAddForTrack;
+  const stableDirectAddForTrack = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>, track: QueueTrackItem) => {
+      openDirectAddRef.current(e, track);
+    },
+    []
+  );
+
+  const openTrackMenu = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    track: QueueTrackItem,
+    playlistId?: string
+  ) => {
+    e.stopPropagation();
+    const trackUri = track.uri || (track.id ? `spotify:track:${track.id}` : "");
+    const trackId =
+      track.id ||
+      (trackUri.startsWith("spotify:track:") ? trackUri.slice("spotify:track:".length) : "");
+    if (!trackId || !trackUri || track.is_local || trackUri.startsWith("spotify:local:")) {
+      return;
+    }
+
+    // Toggle closed if clicking the same button
+    if (trackMenu && trackMenu.trackUri === trackUri && trackMenu.playlistId === playlistId) {
+      setTrackMenu(null);
+      return;
+    }
+
+    const shellEl = shellRef.current;
+    const btnRect = e.currentTarget.getBoundingClientRect();
+    const shellRect = shellEl?.getBoundingClientRect() ?? {
+      left: 0,
+      top: 0,
+      width: dims.width,
+      height: dims.height,
+    };
+
+    const showRemove = Boolean(playlistId);
+    const menuW = 140;
+    const itemCount = showRemove ? 2 : 1;
+    const menuH = itemCount * 31 + 12;
+
+    const rawLeft = btnRect.right - shellRect.left - menuW;
+    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
+    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
+    const openUpward = spaceBelow < menuH + 6;
+    const top = openUpward
+      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
+      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+
+    setTrackMenu({
+      trackId,
+      trackUri,
+      title: track.title,
+      playlistId,
+      left,
+      top,
+      openUpward,
     });
   };
 
@@ -680,10 +2246,37 @@ export function DynamicIsland({
   };
 
   const handleAddToPlaylistClick = async (pl: PlaylistItem) => {
-    const ok = await onAddCurrentToPlaylist(pl.id, pl.name);
+    const targetUri = pendingAddTrack?.uri || media.trackUri || "";
+    if (pl.id === "__liked__") {
+      const targetId = targetUri.startsWith("spotify:track:")
+        ? targetUri.slice("spotify:track:".length)
+        : pendingAddTrack?.uri || media.trackId || "";
+      if (targetId) {
+        const nextLike = !addTargetLiked;
+        const ok = await onToggleTrackLike(targetId, nextLike);
+        if (ok) {
+          setAddTargetLiked(nextLike);
+        }
+        return;
+      }
+      onToggleLike();
+      return;
+    }
+
+    // Scheme A: clicking an already-checked playlist (e.g. active playing playlist or just-added)
+    // immediately removes the song from that playlist; clicking unchecked adds it!
+    if (checkedPlaylists[pl.id]) {
+      if (!targetUri) return;
+      const ok = await onRemoveFromPlaylist(pl.id, targetUri);
+      if (ok) {
+        setCheckedPlaylists((prev) => ({ ...prev, [pl.id]: false }));
+      }
+      return;
+    }
+
+    const ok = await onAddCurrentToPlaylist(pl.id, pl.name, pendingAddTrack?.uri);
     if (ok) {
-      setAddedPlaylistId(pl.id);
-      window.setTimeout(() => setAddedPlaylistId(null), 1600);
+      setCheckedPlaylists((prev) => ({ ...prev, [pl.id]: true }));
     }
   };
 
@@ -691,12 +2284,19 @@ export function DynamicIsland({
     if (!newPlName.trim() || newPlSubmitting) return;
     setNewPlSubmitting(true);
     try {
-      const ok = await onCreatePlaylist(newPlName, newPlDesc, newPlPublic, true);
+      const ok = await onCreatePlaylist(
+        newPlName,
+        newPlDesc,
+        newPlPublic,
+        true,
+        pendingAddTrack?.uri
+      );
       if (ok) {
         setNewPlName("");
         setNewPlDesc("");
         setCreatingPlaylist(false);
         setInputFocused(false);
+        setMembershipRefreshTick((n) => n + 1);
       }
     } finally {
       setNewPlSubmitting(false);
@@ -777,11 +2377,21 @@ export function DynamicIsland({
     </div>
   );
 
-  // Lyrics Panel (zero blur, zero edge mask, active line dead-center)
+  // Lyrics Panel (finalized Concentric Acoustic Core 3-mode switcher)
   const renderLyricsBody = (inSideCard = false) => (
     <>
       <div className="drawer-header">
-        <span className="drawer-title">歌词</span>
+        <div className="drawer-title-group">
+          <span className="drawer-title">{t("lyrics", locale)}</span>
+          <button
+            type="button"
+            className="flat-icon-btn compact-cell lyric-mode-btn"
+            onClick={cycleLyricMotionMode}
+            aria-label={`切换歌词动效（当前：${LYRIC_MOTION_LABELS[lyricMotionMode]}）`}
+          >
+            <LyricConcentricIcon mode={lyricMotionMode} size={16} />
+          </button>
+        </div>
         <div className="drawer-header-actions">
           {lyrics.synced && (
             <div className="lyric-offset-group">
@@ -810,14 +2420,6 @@ export function DynamicIsland({
               </button>
             </div>
           )}
-          <button
-            type="button"
-            className="flat-icon-btn"
-            onClick={onRefreshLyrics}
-            aria-label="刷新歌词"
-          >
-            <RefreshCw size={12} strokeWidth={2.2} />
-          </button>
           {inSideCard && (
             <button
               type="button"
@@ -831,64 +2433,141 @@ export function DynamicIsland({
         </div>
       </div>
 
-      <div
-        ref={lyricsScrollRef}
-        className={`lyrics-scroll lyrics-clean ${inSideCard ? "is-tall" : ""}`}
+      <SmoothScrollArea
+        scrollRef={lyricsScrollRef}
+        className={`lyrics-scroll lyrics-clean lyric-scheme-${lyricMotionMode} ${
+          inSideCard ? "is-tall" : ""
+        }`}
+        onWheel={() => pauseLyricsAutoScroll(true)}
+        onDragStart={() => {
+          isUserDraggingLyricsRef.current = true;
+          pauseLyricsAutoScroll(false);
+        }}
+        onDragEnd={() => {
+          isUserDraggingLyricsRef.current = false;
+          pauseLyricsAutoScroll(true);
+        }}
       >
         {lyrics.loading ? (
-          <div className="drawer-empty">正在匹配同步歌词...</div>
+          <div className="drawer-empty">{t("loadingLyrics", locale)}</div>
         ) : lyrics.lines.length === 0 ? (
-          <div className="drawer-empty">
-            {lyrics.instrumental ? "纯音乐，暂无歌词" : "暂未找到同步歌词"}
+          <div className="drawer-empty drawer-empty-col">
+            <span>
+              {lyrics.instrumental
+                ? t("instrumentalNoLyrics", locale)
+                : t("noLyrics", locale)}
+            </span>
+            {!lyrics.instrumental && (
+              <button
+                type="button"
+                className="flat-icon-btn"
+                onClick={onRefreshLyrics}
+                aria-label="重试加载歌词"
+              >
+                <RefreshCw size={12} strokeWidth={2.1} />
+              </button>
+            )}
           </div>
         ) : (
           lyrics.lines.map((line, idx) => {
             const isCurrent = idx === activeLyricIdx;
+            const rel = activeLyricIdx >= 0 ? idx - activeLyricIdx : 0;
+            const absDist = Math.abs(rel);
+            const isPast = activeLyricIdx >= 0 && rel < 0;
+
+            // Distance-attenuated opacity per motion style
+            let rowOpacity = 1;
+            if (!isCurrent && activeLyricIdx >= 0) {
+              if (lyricMotionMode === "beam") {
+                // High base row opacity so the 0.34 -> 1.00 vertical beam contrast reads vividly
+                rowOpacity = absDist === 1 ? 1.0 : absDist === 2 ? 0.68 : 0.44;
+              } else if (lyricMotionMode === "wave") {
+                rowOpacity = isPast
+                  ? absDist === 1
+                    ? 0.32
+                    : 0.2
+                  : absDist === 1
+                    ? 0.56
+                    : absDist === 2
+                      ? 0.38
+                      : 0.24;
+              } else {
+                rowOpacity = absDist === 1 ? 0.48 : absDist === 2 ? 0.28 : 0.16;
+              }
+            }
+
+            // Wave mode staggered delay (lines cascade up sequentially like Apple Music)
+            const waveStaggerMs =
+              lyricMotionMode === "wave" && absDist <= 8
+                ? Math.max(0, Math.min(240, (rel + 3) * 32))
+                : 0;
+
             return (
               <button
                 key={`${line.time_sec}-${idx}`}
                 ref={isCurrent ? activeLyricRef : null}
                 type="button"
-                className={`lyric-row ${isCurrent ? "is-current" : ""}`}
+                className={`lyric-row ${isCurrent ? "is-current" : ""} ${
+                  isPast ? "is-past" : ""
+                }`}
+                style={
+                  {
+                    "--lyric-op": rowOpacity,
+                    "--wave-delay": `${waveStaggerMs}ms`,
+                  } as React.CSSProperties
+                }
                 onClick={() => {
-                  if (lyrics.synced) onSeek(line.time_sec);
+                  if (lyrics.synced) {
+                    isUserDraggingLyricsRef.current = false;
+                    lyricUserScrollUntilRef.current = 0;
+                    if (lyricReturnTimerRef.current !== null) {
+                      window.clearTimeout(lyricReturnTimerRef.current);
+                      lyricReturnTimerRef.current = null;
+                    }
+                    onSeek(line.time_sec);
+                  }
                 }}
               >
-                {line.text}
+                <span className="lyric-line-text">{line.text}</span>
               </button>
             );
           })
         )}
-      </div>
+      </SmoothScrollArea>
     </>
   );
 
-  // Queue Panel
+  // Queue & Recently Played Panel
   const renderQueueBody = (inSideCard = false) => (
     <>
       <div className="drawer-header">
-        <span className="drawer-title">播放队列</span>
+        <div className="drawer-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={queueTab === "queue"}
+            className={`drawer-tab-btn ${queueTab === "queue" ? "is-active" : ""}`}
+            onClick={() => {
+              setQueueTab("queue");
+              if (byokStatus.connected) onRefreshQueue(queue.length > 0);
+            }}
+          >
+            {t("queue", locale)}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={queueTab === "recent"}
+            className={`drawer-tab-btn ${queueTab === "recent" ? "is-active" : ""}`}
+            onClick={() => {
+              setQueueTab("recent");
+              if (byokStatus.connected) onLoadRecentlyPlayed(recentTracks.length > 0);
+            }}
+          >
+            {t("recentHistory", locale)}
+          </button>
+        </div>
         <div className="drawer-header-actions">
-          {byokStatus.connected && (
-            <>
-              <button
-                type="button"
-                className="flat-icon-btn"
-                onClick={() => onRefreshQueue(false)}
-                aria-label="刷新队列"
-              >
-                <RefreshCw size={12} strokeWidth={2.2} />
-              </button>
-              <button
-                type="button"
-                className="flat-icon-btn is-danger"
-                onClick={() => void onDisconnectByok()}
-                aria-label="断开连接"
-              >
-                <Unlink size={12} strokeWidth={1.95} />
-              </button>
-            </>
-          )}
           {inSideCard && (
             <button
               type="button"
@@ -903,25 +2582,19 @@ export function DynamicIsland({
       </div>
 
       {byokStatus.connected ? (
-        <div className="queue-scroll">
-          {queueLoading && keyedQueue.length === 0 ? (
-            <div className="drawer-empty">正在加载...</div>
-          ) : keyedQueue.length === 0 ? (
-            <div className="drawer-empty">暂无待播曲目</div>
-          ) : (
-            <AnimatePresence initial={false} mode="popLayout">
-              {keyedQueue.map(({ key, item }, idx) => (
-                <motion.div
-                  key={key}
-                  layout="position"
-                  initial={{ opacity: 0, y: 12 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -20, scale: 0.97 }}
-                  transition={{
-                    opacity: { duration: 0.16 },
-                    y: { duration: 0.2, ease: [0.22, 1, 0.36, 1] },
-                    layout: { type: "spring", stiffness: 460, damping: 36, mass: 0.7 },
-                  }}
+        queueTab === "recent" ? (
+          <SmoothScrollArea className="queue-scroll">
+            {recentNeedsReauth && (
+              <div className="recent-reauth-note">{t("recentNeedReauth", locale)}</div>
+            )}
+            {recentLoading && recentTracks.length === 0 ? (
+              <div className="drawer-empty">{t("loading", locale)}</div>
+            ) : (recentTracks.length > 0 ? recentTracks : history).length === 0 ? (
+              <div className="drawer-empty">{t("emptyRecent", locale)}</div>
+            ) : (
+              (recentTracks.length > 0 ? recentTracks : history).map((item, idx) => (
+                <div
+                  key={`${item.id}-${item.added_at || idx}`}
                   className="queue-item is-cover-play-only"
                 >
                   <div className="queue-cover-wrap">
@@ -930,34 +2603,59 @@ export function DynamicIsland({
                     ) : (
                       <div className="queue-cover queue-cover-empty" />
                     )}
-                    <button
-                      type="button"
-                      className="queue-cover-play"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onPlayQueueTrack(idx);
-                      }}
-                      aria-label={`播放 ${item.title}`}
-                    >
-                      <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                    </button>
+                    {item.uri && (
+                      <button
+                        type="button"
+                        className="queue-cover-play"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlayUri(item.uri!);
+                        }}
+                        aria-label={`播放 ${item.title}`}
+                      >
+                        <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                      </button>
+                    )}
                   </div>
                   <div className="queue-meta">
                     <div className="queue-title">{item.title}</div>
                     <div className="queue-artist">{item.artist}</div>
                   </div>
+                  {item.uri && !item.is_local && (
+                    <button
+                      type="button"
+                      className="row-more-btn"
+                      onClick={(e) => openDirectAddForTrack(e, item)}
+                      aria-label={t("addToPlaylist", locale)}
+                    >
+                      <CirclePlus size={14} strokeWidth={2.05} />
+                    </button>
+                  )}
                   <span className="queue-dur">{formatTime(item.duration_sec)}</span>
-                </motion.div>
-              ))}
-            </AnimatePresence>
-          )}
-        </div>
+                </div>
+              ))
+            )}
+          </SmoothScrollArea>
+        ) : (
+          <SmoothScrollArea className="queue-scroll">
+            {queueLoading && keyedQueue.length === 0 ? (
+              <div className="drawer-empty">{t("loading", locale)}</div>
+            ) : keyedQueue.length === 0 ? (
+              <div className="drawer-empty">{t("emptyQueue", locale)}</div>
+            ) : (
+              <QueueTrackList
+                items={keyedQueue}
+                addLabel={t("addToPlaylist", locale)}
+                onPlayTrack={onPlayQueueTrack}
+                onDirectAdd={stableDirectAddForTrack}
+              />
+            )}
+          </SmoothScrollArea>
+        )
       ) : (
-        <div className="queue-scroll">
+        <SmoothScrollArea className="queue-scroll">
           <div className="byok-card">
-            <div className="byok-desc">
-              填入个人 Spotify Client ID（PKCE 免密钥）解锁队列、歌单、设备切换与歌手/专辑页。
-            </div>
+            <div className="byok-desc">{t("connectInPlaylistsHint", locale)}</div>
             <div className="byok-uri-row">
               <code className="byok-uri-code">{byokStatus.redirect_uri}</code>
               <button
@@ -993,7 +2691,7 @@ export function DynamicIsland({
 
           {history.length > 0 && (
             <div className="history-section">
-              <div className="history-label">最近播放</div>
+              <div className="history-label">{t("recentHistory", locale)}</div>
               {history.slice(0, 6).map((item) => (
                 <div key={item.id} className="queue-item">
                   <div className="queue-cover-wrap">
@@ -1012,7 +2710,7 @@ export function DynamicIsland({
               ))}
             </div>
           )}
-        </div>
+        </SmoothScrollArea>
       )}
     </>
   );
@@ -1020,6 +2718,16 @@ export function DynamicIsland({
   // Playlists Panel
   const renderPlaylistsBody = (inSideCard = false) => {
     if (playlistDetail) {
+      const q = playlistSearchQuery.trim().toLowerCase();
+      const filteredTracks = q
+        ? playlistDetail.tracks.filter(
+            (tr) =>
+              tr.title.toLowerCase().includes(q) ||
+              tr.artist.toLowerCase().includes(q) ||
+              tr.album.toLowerCase().includes(q)
+          )
+        : playlistDetail.tracks;
+
       return (
         <>
           <div className="drawer-header">
@@ -1037,9 +2745,25 @@ export function DynamicIsland({
             <div className="drawer-header-actions">
               <button
                 type="button"
+                className={`flat-icon-btn ${playlistSearchOpen ? "is-active" : ""}`}
+                onClick={() => {
+                  setPlaylistSearchOpen((v) => {
+                    if (v) {
+                      setPlaylistSearchQuery("");
+                      setInputFocused(false);
+                    }
+                    return !v;
+                  });
+                }}
+                aria-label="搜索歌单内曲目"
+              >
+                <Search size={12} strokeWidth={2.2} />
+              </button>
+              <button
+                type="button"
                 className="flat-icon-btn"
                 onClick={() => {
-                  const firstPlayable = playlistDetail.tracks.find((t) => !t.is_local && t.uri);
+                  const firstPlayable = filteredTracks.find((t) => !t.is_local && t.uri);
                   onPlayContext(playlistDetail.uri, undefined, firstPlayable?.uri);
                 }}
                 aria-label="播放整张歌单"
@@ -1059,13 +2783,58 @@ export function DynamicIsland({
             </div>
           </div>
 
-          <div className="queue-scroll">
+          <AnimatePresence initial={false}>
+            {playlistSearchOpen && (
+              <motion.div
+                key="pl-search-bar-wrap"
+                className="inline-dissolve-collapse"
+                initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+                animate={{ opacity: 1, height: 28, marginTop: 0 }}
+                exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+                transition={INLINE_COLLAPSE_TRANSITION}
+              >
+                <div className="playlist-search-bar">
+                  <Search size={11.5} className="playlist-search-icon" />
+                  <input
+                    type="text"
+                    value={playlistSearchQuery}
+                    onChange={(e) => setPlaylistSearchQuery(e.target.value)}
+                    onFocus={() => setInputFocused(true)}
+                    onBlur={() => setInputFocused(false)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setPlaylistSearchQuery("");
+                        setPlaylistSearchOpen(false);
+                        setInputFocused(false);
+                      }
+                    }}
+                    placeholder={t("searchPlaylistPlaceholder", locale)}
+                    className="playlist-search-input"
+                  />
+                  {playlistSearchQuery && (
+                    <button
+                      type="button"
+                      className="flat-icon-btn compact-cell"
+                      onClick={() => setPlaylistSearchQuery("")}
+                      aria-label="清空搜索"
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <SmoothScrollArea className="queue-scroll">
             {playlistDetailLoading ? (
-              <div className="drawer-empty">正在加载曲目...</div>
+              <div className="drawer-empty">{t("loadingTracks", locale)}</div>
             ) : playlistDetail.tracks.length === 0 ? (
-              <div className="drawer-empty">该歌单暂无可播曲目</div>
+              <div className="drawer-empty">{t("emptyPlaylistTracks", locale)}</div>
+            ) : filteredTracks.length === 0 ? (
+              <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
             ) : (
-              playlistDetail.tracks.map((tr, idx) => (
+              filteredTracks.map((tr, idx) => (
                 <div
                   key={`${tr.uri || tr.id || tr.title}-${tr.playlist_position ?? idx}`}
                   className="queue-item is-cover-play-only is-virtualized"
@@ -1106,7 +2875,7 @@ export function DynamicIsland({
                     <div className="queue-artist">
                       {tr.is_local ? (
                         <>
-                          <span className="local-track-tag">本地</span>
+                          <span className="local-track-tag">{t("localTag", locale)}</span>
                           {tr.artist}
                         </>
                       ) : (
@@ -1114,28 +2883,68 @@ export function DynamicIsland({
                       )}
                     </div>
                   </div>
+                  {!tr.is_local && (tr.uri || tr.id) && (
+                    <button
+                      type="button"
+                      className={`row-more-btn ${
+                        trackMenu?.trackId === tr.id && trackMenu.playlistId === playlistDetail.id
+                          ? "is-open"
+                          : ""
+                      }`}
+                      onClick={(e) => openTrackMenu(e, tr, playlistDetail.id)}
+                      aria-label="更多操作"
+                    >
+                      <MoreHorizontal size={14} strokeWidth={2.1} />
+                    </button>
+                  )}
                   <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
                 </div>
               ))
             )}
-          </div>
+          </SmoothScrollArea>
         </>
       );
     }
 
+    const hasCatalogQuery = catalogSearchOpen && catalogSearchQuery.trim().length > 0;
+    const hasAnySearchHit =
+      Boolean(searchResults) &&
+      (searchResults!.tracks.length > 0 ||
+        searchResults!.artists.length > 0 ||
+        searchResults!.albums.length > 0);
+
     return (
       <>
         <div className="drawer-header">
-          <span className="drawer-title">个人歌单</span>
+          <span className="drawer-title">{t("playlists", locale)}</span>
           <div className="drawer-header-actions">
             {byokStatus.connected && (
               <button
                 type="button"
-                className="flat-icon-btn"
-                onClick={() => onLoadPlaylists(false)}
-                aria-label="刷新歌单"
+                className={`flat-icon-btn ${catalogSearchOpen ? "is-active" : ""}`}
+                onClick={() => {
+                  setCatalogSearchOpen((v) => {
+                    if (v) {
+                      setCatalogSearchQuery("");
+                      setInputFocused(false);
+                      onClearSearch();
+                    }
+                    return !v;
+                  });
+                }}
+                aria-label="搜索曲库"
               >
-                <RefreshCw size={12} />
+                <Search size={12} strokeWidth={2.2} />
+              </button>
+            )}
+            {byokStatus.connected && (
+              <button
+                type="button"
+                className="flat-icon-btn is-danger"
+                onClick={() => void onDisconnectByok()}
+                aria-label="断开 Spotify Client ID 连接"
+              >
+                <Unlink size={12} strokeWidth={1.95} />
               </button>
             )}
             {inSideCard && (
@@ -1151,13 +2960,209 @@ export function DynamicIsland({
           </div>
         </div>
 
-        <div className="queue-scroll">
+        <AnimatePresence initial={false}>
+          {catalogSearchOpen && byokStatus.connected && (
+            <motion.div
+              key="catalog-search-bar-wrap"
+              className="inline-dissolve-collapse"
+              initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+              animate={{ opacity: 1, height: 28, marginTop: 0 }}
+              exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+              transition={INLINE_COLLAPSE_TRANSITION}
+            >
+              <div className="playlist-search-bar">
+                <Search size={11.5} className="playlist-search-icon" />
+                <input
+                  type="text"
+                  value={catalogSearchQuery}
+                  onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                  onFocus={() => setInputFocused(true)}
+                  onBlur={() => setInputFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setCatalogSearchQuery("");
+                      setCatalogSearchOpen(false);
+                      setInputFocused(false);
+                      onClearSearch();
+                    }
+                  }}
+                  placeholder={t("searchCatalogPlaceholder", locale)}
+                  className="playlist-search-input"
+                />
+                {catalogSearchQuery && (
+                  <button
+                    type="button"
+                    className="flat-icon-btn compact-cell"
+                    onClick={() => {
+                      setCatalogSearchQuery("");
+                      onClearSearch();
+                    }}
+                    aria-label="清空搜索"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <SmoothScrollArea className="queue-scroll">
           {!byokStatus.connected ? (
-            <div className="drawer-empty">请在队列页连接个人 Spotify Client ID</div>
+            <div className="byok-card">
+              <div className="byok-desc">{t("connectInPlaylistsHint", locale)}</div>
+              <div className="byok-uri-row">
+                <code className="byok-uri-code">{byokStatus.redirect_uri}</code>
+                <button
+                  type="button"
+                  className="flat-icon-btn"
+                  onClick={() => void handleCopyRedirectUri()}
+                  aria-label="复制回调地址"
+                >
+                  {copiedUri ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              </div>
+              <div className="byok-input-row">
+                <input
+                  type="text"
+                  value={clientIdInput}
+                  onChange={(e) => setClientIdInput(e.target.value)}
+                  onFocus={() => setInputFocused(true)}
+                  onBlur={() => setInputFocused(false)}
+                  placeholder="Spotify Client ID"
+                  className="byok-input"
+                />
+                <button
+                  type="button"
+                  disabled={byokConnecting || !clientIdInput.trim()}
+                  className="byok-connect-btn"
+                  onClick={() => void onConnectByok(clientIdInput)}
+                  aria-label="授权连接"
+                >
+                  <Link2 size={13} />
+                </button>
+              </div>
+            </div>
+          ) : hasCatalogQuery ? (
+            <div className="catalog-search-results">
+              <div className="catalog-tabs" role="tablist">
+                {(
+                  [
+                    { id: "tracks", label: t("searchTracksTitle", locale) },
+                    { id: "artists", label: t("searchArtistsTitle", locale) },
+                    { id: "albums", label: t("searchAlbumsTitle", locale) },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={searchTab === tab.id}
+                    className={`catalog-tab-btn ${searchTab === tab.id ? "is-active" : ""}`}
+                    onClick={() => setSearchTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {searchLoading && !searchResults ? (
+                <div className="drawer-empty">{t("searchingCatalog", locale)}</div>
+              ) : !hasAnySearchHit ? (
+                <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+              ) : searchTab === "tracks" ? (
+                searchResults!.tracks.length === 0 ? (
+                  <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+                ) : (
+                  <div className="catalog-section">
+                    {searchResults!.tracks.map((tr) => (
+                      <div key={tr.id} className="queue-item is-cover-play-only">
+                        <div className="queue-cover-wrap">
+                          {tr.cover_url ? (
+                            <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+                          ) : (
+                            <div className="queue-cover queue-cover-empty" />
+                          )}
+                          <button
+                            type="button"
+                            className="queue-cover-play"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayUri(tr.uri || `spotify:track:${tr.id}`);
+                            }}
+                            aria-label={`播放 ${tr.title}`}
+                          >
+                            <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                          </button>
+                        </div>
+                        <div className="queue-meta">
+                          <div className="queue-title">{tr.title}</div>
+                          <div className="queue-artist">{tr.artist}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="row-more-btn"
+                          onClick={(e) => openDirectAddForTrack(e, tr)}
+                          aria-label={t("addToPlaylist", locale)}
+                        >
+                          <CirclePlus size={14} strokeWidth={2.05} />
+                        </button>
+                        <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : searchTab === "artists" ? (
+                searchResults!.artists.length === 0 ? (
+                  <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+                ) : (
+                  <div className="search-artist-list">
+                    {searchResults!.artists.map((ar) => (
+                      <button
+                        key={ar.id}
+                        type="button"
+                        className="search-artist-row"
+                        onClick={() => openPosterSide("artist", undefined, ar.id, ar.name)}
+                      >
+                        {ar.image_url ? (
+                          <img src={ar.image_url} alt={ar.name} className="search-artist-avatar" loading="lazy" />
+                        ) : (
+                          <div className="search-artist-avatar queue-cover-empty" />
+                        )}
+                        <span className="search-artist-name">{ar.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : searchResults!.albums.length === 0 ? (
+                <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+              ) : (
+                <div className="release-grid">
+                  {searchResults!.albums.map((alb) => (
+                    <button
+                      key={alb.id}
+                      type="button"
+                      className="release-card"
+                      onClick={() => openPosterSide("album", alb.id)}
+                    >
+                      <div className="release-cover-wrap">
+                        {alb.cover_url ? (
+                          <img src={alb.cover_url} alt={alb.name} className="release-cover" loading="lazy" />
+                        ) : (
+                          <div className="release-cover queue-cover-empty" />
+                        )}
+                      </div>
+                      <div className="release-name">{alb.name}</div>
+                      <div className="release-year">{alb.release_date.slice(0, 4)}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : playlistsLoading && playlists.length === 0 ? (
-            <div className="drawer-empty">正在加载个人歌单...</div>
+            <div className="drawer-empty">{t("loadingPlaylists", locale)}</div>
           ) : playlists.length === 0 ? (
-            <div className="drawer-empty">暂无歌单（若刚升级，请断开重连一次授权）</div>
+            <div className="drawer-empty">{t("emptyPlaylists", locale)}</div>
           ) : inSideCard ? (
             <div className="release-grid">
               {playlists.map((pl) => (
@@ -1167,8 +3172,12 @@ export function DynamicIsland({
                   onClick={() => onLoadPlaylistDetail(pl.id)}
                 >
                   <div className="release-cover-wrap">
-                    {pl.cover_url ? (
-                      <img src={pl.cover_url} alt={pl.name} className="release-cover" />
+                    {pl.id === "__liked__" ? (
+                      <div className="release-cover liked-songs-cover">
+                        <Heart size={30} strokeWidth={1.9} fill="currentColor" />
+                      </div>
+                    ) : pl.cover_url ? (
+                      <img src={pl.cover_url} alt={pl.name} className="release-cover" loading="lazy" />
                     ) : (
                       <div className="release-cover queue-cover-empty" />
                     )}
@@ -1184,8 +3193,10 @@ export function DynamicIsland({
                       <Play size={14} fill="currentColor" style={{ marginLeft: 1.5 }} />
                     </button>
                   </div>
-                  <div className="release-name">{pl.name}</div>
-                  <div className="release-year">{pl.track_count} 首</div>
+                  <div className="release-name">
+                    {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
+                  </div>
+                  <div className="release-year">{formatTrackCount(pl.track_count, locale)}</div>
                 </div>
               ))}
             </div>
@@ -1198,8 +3209,12 @@ export function DynamicIsland({
                   onClick={() => onLoadPlaylistDetail(pl.id)}
                 >
                   <div className="queue-cover-wrap is-playlist">
-                    {pl.cover_url ? (
-                      <img src={pl.cover_url} alt={pl.name} className="queue-cover" />
+                    {pl.id === "__liked__" ? (
+                      <div className="queue-cover liked-songs-cover is-sm">
+                        <Heart size={15} strokeWidth={2.1} fill="currentColor" />
+                      </div>
+                    ) : pl.cover_url ? (
+                      <img src={pl.cover_url} alt={pl.name} className="queue-cover" loading="lazy" />
                     ) : (
                       <div className="queue-cover queue-cover-empty" />
                     )}
@@ -1216,15 +3231,17 @@ export function DynamicIsland({
                     </button>
                   </div>
                   <div className="queue-meta">
-                    <div className="queue-title">{pl.name}</div>
+                    <div className="queue-title">
+                      {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
+                    </div>
                     <div className="queue-artist">{pl.owner || "Spotify"}</div>
                   </div>
-                  <span className="queue-dur">{pl.track_count} 首</span>
+                  <span className="queue-dur">{formatTrackCount(pl.track_count, locale)}</span>
                 </div>
               ))}
             </div>
           )}
-        </div>
+        </SmoothScrollArea>
       </>
     );
   };
@@ -1233,7 +3250,7 @@ export function DynamicIsland({
   const renderDevicesBody = (inSideCard = false) => (
     <>
       <div className="drawer-header">
-        <span className="drawer-title">播放设备</span>
+        <span className="drawer-title">{t("devices", locale)}</span>
         <div className="drawer-header-actions">
           {byokStatus.connected && (
             <button
@@ -1258,13 +3275,13 @@ export function DynamicIsland({
         </div>
       </div>
 
-      <div className="queue-scroll">
+      <SmoothScrollArea className="queue-scroll">
         {!byokStatus.connected ? (
-          <div className="drawer-empty">请在队列页连接个人 Spotify Client ID</div>
+          <div className="drawer-empty">{t("connectInQueueHint", locale)}</div>
         ) : devicesLoading && devices.length === 0 ? (
-          <div className="drawer-empty">正在扫描在线设备...</div>
+          <div className="drawer-empty">{t("scanningDevices", locale)}</div>
         ) : devices.length === 0 ? (
-          <div className="drawer-empty">未检测到在线 Spotify 播放设备</div>
+          <div className="drawer-empty">{t("noDevices", locale)}</div>
         ) : (
           devices.map((d) => (
             <button
@@ -1284,7 +3301,7 @@ export function DynamicIsland({
             </button>
           ))
         )}
-      </div>
+      </SmoothScrollArea>
     </>
   );
 
@@ -1292,27 +3309,17 @@ export function DynamicIsland({
   const renderAddToPlaylistBody = (inSideCard = false) => (
     <>
       <div className="drawer-header">
-        <span className="drawer-title">添加到歌单</span>
+        <span className="drawer-title">{t("addToPlaylist", locale)}</span>
         <div className="drawer-header-actions">
           {byokStatus.connected && (
-            <>
-              <button
-                type="button"
-                className={`flat-icon-btn ${creatingPlaylist ? "is-active" : ""}`}
-                onClick={() => setCreatingPlaylist((v) => !v)}
-                aria-label="新建歌单"
-              >
-                <Plus size={14} strokeWidth={2.2} />
-              </button>
-              <button
-                type="button"
-                className="flat-icon-btn"
-                onClick={() => onLoadPlaylists(false)}
-                aria-label="刷新歌单"
-              >
-                <RefreshCw size={12} strokeWidth={2.2} />
-              </button>
-            </>
+            <button
+              type="button"
+              className={`flat-icon-btn ${creatingPlaylist ? "is-active" : ""}`}
+              onClick={() => setCreatingPlaylist((v) => !v)}
+              aria-label="新建歌单"
+            >
+              <Plus size={14} strokeWidth={2.2} />
+            </button>
           )}
           {inSideCard && (
             <button
@@ -1327,65 +3334,76 @@ export function DynamicIsland({
         </div>
       </div>
 
-      {creatingPlaylist && byokStatus.connected && (
-        <div className="create-pl-form">
-          <div className="create-pl-row">
-            <input
-              type="text"
-              value={newPlName}
-              onChange={(e) => setNewPlName(e.target.value)}
-              onFocus={() => setInputFocused(true)}
-              onBlur={() => setInputFocused(false)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleCreatePlaylistSubmit();
-              }}
-              placeholder="新建歌单名称"
-              className="byok-input"
-              autoFocus
-            />
-            <button
-              type="button"
-              className="flat-icon-btn"
-              onClick={() => setNewPlPublic((v) => !v)}
-              aria-label={newPlPublic ? "公开歌单" : "私密歌单"}
-            >
-              {newPlPublic ? <Globe size={13} /> : <Lock size={13} />}
-            </button>
-            <button
-              type="button"
-              disabled={newPlSubmitting || !newPlName.trim()}
-              className="byok-connect-btn"
-              onClick={() => void handleCreatePlaylistSubmit()}
-              aria-label="创建歌单并加入当前歌曲"
-            >
-              <Check size={13} />
-            </button>
-          </div>
-          <input
-            type="text"
-            value={newPlDesc}
-            onChange={(e) => setNewPlDesc(e.target.value)}
-            onFocus={() => setInputFocused(true)}
-            onBlur={() => setInputFocused(false)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCreatePlaylistSubmit();
-            }}
-            placeholder="歌单简介（可选）"
-            className="byok-input is-sub"
-          />
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {creatingPlaylist && byokStatus.connected && (
+          <motion.div
+            key="create-pl-form-wrap"
+            className="inline-dissolve-collapse"
+            initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+            animate={{ opacity: 1, height: "auto", marginTop: 0 }}
+            exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
+            transition={INLINE_COLLAPSE_TRANSITION}
+          >
+            <div className="create-pl-form">
+              <div className="create-pl-row">
+                <input
+                  type="text"
+                  value={newPlName}
+                  onChange={(e) => setNewPlName(e.target.value)}
+                  onFocus={() => setInputFocused(true)}
+                  onBlur={() => setInputFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleCreatePlaylistSubmit();
+                  }}
+                  placeholder={t("newPlaylistName", locale)}
+                  className="byok-input"
+                />
+                <button
+                  type="button"
+                  className="flat-icon-btn"
+                  onClick={() => setNewPlPublic((v) => !v)}
+                  aria-label={newPlPublic ? "公开歌单" : "私密歌单"}
+                >
+                  {newPlPublic ? <Globe size={13} /> : <Lock size={13} />}
+                </button>
+                <button
+                  type="button"
+                  disabled={newPlSubmitting || !newPlName.trim()}
+                  className="byok-connect-btn"
+                  onClick={() => void handleCreatePlaylistSubmit()}
+                  aria-label="创建歌单并加入当前歌曲"
+                >
+                  <Check size={13} />
+                </button>
+              </div>
+              <input
+                type="text"
+                value={newPlDesc}
+                onChange={(e) => setNewPlDesc(e.target.value)}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCreatePlaylistSubmit();
+                }}
+                placeholder={t("newPlaylistDesc", locale)}
+                className="byok-input is-sub"
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      <div className="queue-scroll">
+      <SmoothScrollArea className="queue-scroll">
         {!byokStatus.connected ? (
-          <div className="drawer-empty">请在队列页连接个人 Spotify Client ID</div>
+          <div className="drawer-empty">{t("connectInQueueHint", locale)}</div>
         ) : playlistsLoading && playlists.length === 0 ? (
-          <div className="drawer-empty">正在加载歌单...</div>
+          <div className="drawer-empty">{t("loadingPlaylists", locale)}</div>
         ) : playlists.length === 0 ? (
-          <div className="drawer-empty">暂无可写入歌单</div>
+          <div className="drawer-empty">{t("emptyWritablePlaylists", locale)}</div>
         ) : (
           playlists.map((pl) => {
-            const justAdded = addedPlaylistId === pl.id;
+            const isLikedRow = pl.id === "__liked__";
+            const isChecked = isLikedRow ? addTargetLiked : Boolean(checkedPlaylists[pl.id]);
             return (
               <div
                 key={pl.id}
@@ -1393,30 +3411,40 @@ export function DynamicIsland({
                 onClick={() => void handleAddToPlaylistClick(pl)}
               >
                 <div className="queue-cover-wrap">
-                  {pl.cover_url ? (
+                  {isLikedRow ? (
+                    <div className="queue-cover liked-songs-cover is-sm">
+                      <Heart size={14} strokeWidth={2.1} fill="currentColor" />
+                    </div>
+                  ) : pl.cover_url ? (
                     <img src={pl.cover_url} alt={pl.name} className="queue-cover" />
                   ) : (
                     <div className="queue-cover queue-cover-empty" />
                   )}
                 </div>
                 <div className="queue-meta">
-                  <div className="queue-title">{pl.name}</div>
-                  <div className="queue-artist">{pl.track_count} 首</div>
+                  <div className="queue-title">
+                    {isLikedRow ? t("likedSongs", locale) : pl.name}
+                  </div>
+                  <div className="queue-artist">{formatTrackCount(pl.track_count, locale)}</div>
                 </div>
-                <span className={`add-pl-indicator ${justAdded ? "is-done" : ""}`}>
-                  {justAdded ? <Check size={14} strokeWidth={2.3} /> : <CirclePlus size={14} strokeWidth={2.15} />}
+                <span className={`add-pl-indicator ${isChecked ? "is-done" : ""}`}>
+                  {isChecked ? (
+                    <CymicCheckCircleIcon size={14} />
+                  ) : (
+                    <CirclePlus size={14} strokeWidth={2.15} />
+                  )}
                 </span>
               </div>
             );
           })
         )}
-      </div>
+      </SmoothScrollArea>
     </>
   );
 
   // Artist Page Side Card
   const renderArtistSideCard = () => (
-    <div className="side-panel-scroll">
+    <SmoothScrollArea className="side-panel-scroll">
       <div className="side-panel-float-close">
         <button
           type="button"
@@ -1429,9 +3457,9 @@ export function DynamicIsland({
       </div>
 
       {artistLoading && !artistDetail ? (
-        <div className="drawer-empty">正在加载歌手信息...</div>
+        <div className="drawer-empty">{t("loadingArtist", locale)}</div>
       ) : !artistDetail ? (
-        <div className="drawer-empty">未获取到歌手详情</div>
+        <div className="drawer-empty">{t("noArtist", locale)}</div>
       ) : (
         <div className="artist-view">
           <div className="artist-hero">
@@ -1455,7 +3483,7 @@ export function DynamicIsland({
 
           {artistDetail.top_tracks.length > 0 && (
             <div className="side-section">
-              <div className="side-section-title">热门曲目</div>
+              <div className="side-section-title">{t("topTracks", locale)}</div>
               {artistDetail.top_tracks.map((tr, i) => (
                 <div
                   key={`${tr.id}-${i}`}
@@ -1491,7 +3519,7 @@ export function DynamicIsland({
 
           {artistDetail.releases.length > 0 && (
             <div className="side-section">
-              <div className="side-section-title">专辑与单曲</div>
+              <div className="side-section-title">{t("albumsAndSingles", locale)}</div>
               <div className="release-grid">
                 {artistDetail.releases.slice(0, 6).map((rel) => (
                   <button
@@ -1500,11 +3528,18 @@ export function DynamicIsland({
                     className="release-card"
                     onClick={() => openPosterSide("album", rel.id)}
                   >
-                    {rel.cover_url ? (
-                      <img src={rel.cover_url} alt={rel.name} className="release-cover" />
-                    ) : (
-                      <div className="release-cover queue-cover-empty" />
-                    )}
+                    <div className="release-cover-wrap">
+                      {rel.cover_url ? (
+                        <img
+                          src={rel.cover_url}
+                          alt={rel.name}
+                          className="release-cover"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="release-cover queue-cover-empty" />
+                      )}
+                    </div>
                     <div className="release-name">{rel.name}</div>
                     <div className="release-year">{rel.release_date.slice(0, 4)}</div>
                   </button>
@@ -1514,12 +3549,12 @@ export function DynamicIsland({
           )}
         </div>
       )}
-    </div>
+    </SmoothScrollArea>
   );
 
   // Album Page Side Card
   const renderAlbumSideCard = () => (
-    <div className="side-panel-scroll">
+    <SmoothScrollArea className="side-panel-scroll">
       <div className="side-panel-float-close">
         <button
           type="button"
@@ -1532,9 +3567,9 @@ export function DynamicIsland({
       </div>
 
       {albumLoading && !albumDetail ? (
-        <div className="drawer-empty">正在加载专辑信息...</div>
+        <div className="drawer-empty">{t("loadingAlbum", locale)}</div>
       ) : !albumDetail ? (
-        <div className="drawer-empty">未获取到专辑详情</div>
+        <div className="drawer-empty">{t("noAlbum", locale)}</div>
       ) : (
         <div className="album-view">
           <div className="album-header-card">
@@ -1549,11 +3584,19 @@ export function DynamicIsland({
             )}
             <div className="album-side-meta">
               <div className="album-side-name">{albumDetail.name}</div>
-              <div className="album-side-sub">{albumDetail.artist}</div>
+              <button
+                type="button"
+                className="album-side-artist-btn"
+                onClick={() => openPosterSide("artist")}
+                aria-label={`返回 ${albumDetail.artist} 主页`}
+              >
+                <ChevronLeft size={12} strokeWidth={2.2} className="album-artist-chevron" />
+                <span>{albumDetail.artist}</span>
+              </button>
               <div className="album-side-stats">
-                <Disc3 size={11} />
                 <span>
-                  {albumDetail.release_date.slice(0, 4)} · {albumDetail.total_tracks} 首
+                  {albumDetail.release_date.slice(0, 4)} ·{" "}
+                  {formatTrackCount(albumDetail.total_tracks, locale)}
                 </span>
               </div>
             </div>
@@ -1582,53 +3625,111 @@ export function DynamicIsland({
           </div>
         </div>
       )}
-    </div>
+    </SmoothScrollArea>
   );
+
+  const sidePanelDissolveKey =
+    sidePanel === "playlists"
+      ? playlistDetail
+        ? `playlists-detail-${playlistDetail.id}`
+        : "playlists-list"
+      : sidePanel === "queue"
+        ? `queue-${queueTab}`
+        : sidePanel === "artist"
+          ? `artist-${artistDetail?.id ?? "loading"}`
+          : sidePanel === "album"
+            ? `album-${albumDetail?.id ?? "loading"}`
+            : sidePanel;
+
+  const compactDrawerDissolveKey =
+    drawer === "playlists"
+      ? playlistDetail
+        ? `playlists-detail-${playlistDetail.id}`
+        : "playlists-list"
+      : drawer === "queue"
+        ? `queue-${queueTab}`
+        : drawer;
 
   return (
     <motion.div
-      className="island-shell"
-      animate={{
-        width: dims.width,
-        height: dims.height,
-        borderRadius: dims.borderRadius,
-        x: dims.offsetX,
-      }}
-      transition={SPRING_TRANSITION}
+      ref={shellRef}
+      className={`island-shell ${isTauri ? "is-tauri-overlay" : ""} ${
+        isRightDocked ? "is-right-docked" : ""
+      } ${shellAnchorClasses}`}
+      onDragStart={(e) => e.preventDefault()}
       onMouseEnter={handleMouseEnter}
+      onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
-      onClick={() => {
-        if (effectiveMode === "compact" && !forcedMode) {
-          setHovered(true);
+      onPointerDownCapture={handleShellPointerDownCapture}
+      onPointerUpCapture={handleShellPointerUpCapture}
+      onPointerCancelCapture={() => {
+        rippleTapRef.current = null;
+      }}
+      onPointerDown={handleShellPointerDown}
+      onPointerMove={handleShellPointerMove}
+      onPointerUp={handleShellPointerUp}
+      onPointerCancel={() => {
+        const st = shellDragRef.current;
+        shellDragRef.current = null;
+        isDraggingRef.current = false;
+        if (st?.moved && isTauri) {
+          reboundPendingRef.current = true;
+          setSnapTick((n) => n + 1);
+          void import("@tauri-apps/api/core").then(({ invoke }) =>
+            invoke("set_island_dragging", { dragging: false }).catch(() => {})
+          );
         }
       }}
       style={
         {
+          x: xMV,
+          ...(isTauri ? { y: yMV } : {}),
+          width: wMV,
+          height: hMV,
+          borderRadius: rMV,
+          scale: visScaleMV,
+          opacity: visOpacityMV,
+          transformOrigin: visTransformOrigin,
+          pointerEvents: visible ? "auto" : "none",
           "--accent-1": primaryColor,
           "--accent-2": secondaryColor,
           "--accent-3": media.palette[2],
-        } as React.CSSProperties
+        } as MotionStyle
       }
     >
       <FluidAmbientCanvas
         palette={media.palette}
-        energy={spectrum.bassEnergy}
+        spectrumRef={spectrumRef}
         intensity={
           isPoster
-            ? 0.42
+            ? 0.68
             : effectiveMode === "expanded"
-              ? 0.7
+              ? 0.72
               : effectiveMode === "compact"
-                ? 0.34
+                ? 0.38
                 : 0.14
         }
-        isPlaying={media.isPlaying}
+        isPlaying={visible && media.isPlaying}
+        waterEnabled={visible && liquidActive}
+        dropQueueRef={dropQueueRef}
+        dropSignal={dropSignal}
       />
 
       <div className="island-grain" aria-hidden="true" />
 
-      <div className="island-content">
-        <AnimatePresence mode="popLayout" initial={false}>
+      <WaterRefractFilter
+        enabled={visible && liquidActive}
+        width={dims.width}
+        height={dims.height}
+        bleed={14}
+        waveQueueRef={refractQueueRef}
+        waveSignal={dropSignal}
+        targetRef={refractStageRef}
+      />
+
+      <div ref={refractStageRef} className="island-refract-stage">
+        <div className="island-content">
+        <AnimatePresence mode="sync" initial={false}>
           {effectiveMode === "idle" && (
             <motion.div
               key="idle"
@@ -1649,58 +3750,105 @@ export function DynamicIsland({
             </motion.div>
           )}
 
-          {effectiveMode === "compact" && (
+          {effectiveMode === "compact" && isSideDocked && (
+            <motion.div
+              key="compact-side"
+              className="island-compact-side"
+              variants={directionalMorphVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+            >
+              <div
+                data-pill-expand-zone="true"
+                className={`compact-side-cover-wrap ${media.isPlaying ? "" : "is-paused"}`}
+              >
+                {displayCover ? (
+                  <img
+                    src={displayCover}
+                    alt={media.title}
+                    className="compact-cover"
+                    draggable={false}
+                  />
+                ) : (
+                  <div className="compact-cover-placeholder" />
+                )}
+              </div>
+
+              <MiniSpectrum
+                spectrumRef={spectrumRef}
+                palette={media.palette}
+                spectrumGradient={media.spectrumGradient}
+                isPlaying={visible && media.isPlaying && !media.muted}
+              />
+            </motion.div>
+          )}
+
+          {effectiveMode === "compact" && !isSideDocked && (
             <motion.div
               key="compact"
               className="island-compact"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
+              variants={directionalMorphVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
             >
               <div
+                data-pill-expand-zone="true"
                 className={`compact-cover-wrap ${media.isPlaying ? "" : "is-paused"}`}
               >
                 {displayCover ? (
-                  <img src={displayCover} alt={media.title} className="compact-cover" />
+                  <img
+                    src={displayCover}
+                    alt={media.title}
+                    className="compact-cover"
+                    draggable={false}
+                  />
                 ) : (
                   <div className="compact-cover-placeholder" />
                 )}
               </div>
 
               <div className="compact-meta">
-                <div className="compact-title">{media.title}</div>
-                <div className="compact-sub">{compactSubtext}</div>
+                <HoverGlideText
+                  text={media.title}
+                  className={`compact-title ${isLongTitle ? "is-long" : ""}`}
+                />
+                <HoverGlideText
+                  text={compactSubtext}
+                  className="compact-sub"
+                />
               </div>
 
               <MiniSpectrum
-                spectrum={spectrum}
+                spectrumRef={spectrumRef}
                 palette={media.palette}
-                isPlaying={media.isPlaying && !media.muted}
+                spectrumGradient={media.spectrumGradient}
+                isPlaying={visible && media.isPlaying && !media.muted}
+                bars={7}
               />
             </motion.div>
           )}
 
-          {/* Full-Bleed 1:1 Poster Card + Optional Right Side Panel */}
+          {/* Full-Bleed 1:1 Poster Card + Optional Right/Left Side Panel */}
           {isPoster && (
             <motion.div
               key="poster-layout"
-              className="poster-shell-row"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.18 }}
+              className={`poster-shell-row ${isRightDocked ? "is-dock-right" : ""}`}
+              variants={MORPH_CONTENT_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
             >
               <div className="island-poster">
-                <div
-                  className="poster-hero"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    togglePosterMode();
-                  }}
-                >
+                <div className="poster-hero">
                   {displayCover ? (
-                    <img src={displayCover} alt={media.title} className="poster-hero-img" />
+                    <img
+                      src={displayCover}
+                      alt={media.title}
+                      className="poster-hero-img"
+                      draggable={false}
+                    />
                   ) : (
                     <div className="poster-hero-placeholder" />
                   )}
@@ -1710,22 +3858,50 @@ export function DynamicIsland({
                     className="poster-top-controls"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <span className="poster-mono-logo">
-                      <MonochromePlatformLogo sourceApp={media.sourceApp} size={18} />
+                    <span
+                      className={`poster-mono-logo ${
+                        media.coverCorners?.topLeft.shield ? "is-shielded" : ""
+                      }`}
+                      style={
+                        media.coverCorners?.topLeft
+                          ? {
+                              color: media.coverCorners.topLeft.color,
+                              filter: media.coverCorners.topLeft.shadow,
+                            }
+                          : undefined
+                      }
+                    >
+                      <MonochromePlatformLogo
+                        sourceApp={media.sourceApp}
+                        size={media.coverCorners?.topLeft.shield ? 15 : 18}
+                      />
                     </span>
 
-                    <div className="poster-top-right">
+                    <div
+                      className={`poster-top-right ${
+                        media.coverCorners?.topRight.shield ? "is-shielded" : ""
+                      }`}
+                      style={
+                        media.coverCorners?.topRight
+                          ? ({
+                              "--corner-ink": media.coverCorners.topRight.color,
+                              "--corner-shadow": media.coverCorners.topRight.shadow,
+                            } as React.CSSProperties)
+                          : undefined
+                      }
+                    >
                       <button
                         type="button"
                         className={`overlay-icon-btn ${pinned ? "is-active" : ""}`}
                         onClick={() => setPinned((v) => !v)}
-                        aria-label={pinned ? "取消固定" : "固定海报卡"}
+                        aria-label={pinned ? "取消钉住位置" : "钉住当前位置"}
                       >
-                        {pinned ? <PinOff size={14} strokeWidth={2.2} /> : <Pin size={14} strokeWidth={2.2} />}
+                        <Pin size={14} strokeWidth={2.2} fill={pinned ? "currentColor" : "none"} />
                       </button>
                       <button
                         type="button"
                         className="overlay-icon-btn"
+                        data-no-ripple="true"
                         onClick={togglePosterMode}
                         aria-label="返回标准灵动岛"
                       >
@@ -1766,21 +3942,13 @@ export function DynamicIsland({
                     <div className="poster-right-stack">
                       <button
                         type="button"
-                        className={`flat-icon-btn compact-cell ${media.isLiked ? "is-liked" : ""}`}
-                        onClick={onToggleLike}
-                        aria-label="收藏"
-                      >
-                        <Heart size={14} strokeWidth={2.2} fill={media.isLiked ? "currentColor" : "none"} />
-                      </button>
-                      <button
-                        type="button"
-                        className={`flat-icon-btn compact-cell ${
+                        className={`flat-icon-btn ${
                           sidePanel === "add_playlist" ? "is-active" : ""
                         }`}
                         onClick={() => openPosterSide("add_playlist")}
-                        aria-label="加入指定歌单"
+                        aria-label="加入歌单"
                       >
-                        <CirclePlus size={14} strokeWidth={2.2} />
+                        <CirclePlus size={15.5} strokeWidth={2.15} />
                       </button>
                     </div>
                   </div>
@@ -1788,6 +3956,7 @@ export function DynamicIsland({
                   <SmoothProgressBar
                     positionSec={media.positionSec}
                     durationSec={media.durationSec}
+                    isPlaying={media.isPlaying}
                     showRemaining={showRemaining}
                     onToggleRemaining={() => setShowRemaining((v) => !v)}
                     onSeek={onSeek}
@@ -1872,12 +4041,12 @@ export function DynamicIsland({
                     <div className="panel-dissolve-stage">
                       <AnimatePresence mode="sync" initial={false}>
                         <motion.div
-                          key={sidePanel}
+                          key={sidePanelDissolveKey}
                           className="panel-dissolve-layer"
                           initial={{ opacity: 0 }}
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
-                          transition={{ duration: 0.38, ease: [0.32, 0.08, 0.24, 1] }}
+                          transition={PANEL_DISSOLVE_TRANSITION}
                         >
                           {sidePanel === "lyrics" && (
                             <div className="side-panel-inner">{renderLyricsBody(true)}</div>
@@ -1923,11 +4092,21 @@ export function DynamicIsland({
           {effectiveMode === "expanded" && !isPoster && (
             <motion.div
               key="expanded"
-              className="island-expanded"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.18 }}
+              className={`island-expanded ${keepDrawerLayout ? "has-drawer" : ""}`}
+              variants={directionalMorphVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              onPointerMove={(e) => {
+                if (
+                  spectrumBtnVisible &&
+                  spectrumBtnTimerRef.current === null &&
+                  e.target instanceof Element &&
+                  !e.target.closest(".expanded-spectrum-wrap, .spectrum-style-btn")
+                ) {
+                  scheduleHideSpectrumBtn(1600);
+                }
+              }}
             >
               <div className="expanded-main">
                 <div className="expanded-header">
@@ -1946,116 +4125,129 @@ export function DynamicIsland({
                     transition={{ type: "spring", stiffness: 360, damping: 28 }}
                   >
                     {displayCover ? (
-                      <img src={displayCover} alt={media.title} className="expanded-cover" />
+                      <img
+                        src={displayCover}
+                        alt={media.title}
+                        className="expanded-cover"
+                        draggable={false}
+                      />
                     ) : (
                       <div className="expanded-cover-placeholder" />
                     )}
-                    <span className="cover-mono-corner" aria-hidden="true">
-                      <MonochromePlatformLogo sourceApp={media.sourceApp} size={13} />
+                    <span
+                      className={`cover-mono-corner ${
+                        media.coverCorners?.bottomLeft.shield ? "is-shielded" : ""
+                      }`}
+                      style={
+                        media.coverCorners?.bottomLeft
+                          ? {
+                              color: media.coverCorners.bottomLeft.color,
+                              filter: media.coverCorners.bottomLeft.shadow,
+                            }
+                          : undefined
+                      }
+                      aria-hidden="true"
+                    >
+                      <MonochromePlatformLogo
+                        sourceApp={media.sourceApp}
+                        size={media.coverCorners?.bottomLeft.shield ? 11 : 13}
+                      />
                     </span>
                     <span className="cover-expand-hint" aria-hidden="true">
                       <Maximize2 size={11} />
                     </span>
                   </motion.button>
 
-                  {/* 2-row meta strictly aligned with the 2x2 action grid on the right */}
+                  {/* 3-line stack (Title / Artist / Album) matching 56px cover height, zero double truncation */}
                   <div className="expanded-meta-grid">
                     <HoverGlideText
                       text={media.title}
                       className={`expanded-title ${isLongTitle ? "is-long" : ""}`}
                     />
-                    <div className="expanded-artist-links">
-                      <button
-                        type="button"
-                        className="meta-link-btn"
+                    <HoverGlideText
+                      text={media.artist}
+                      className="expanded-artist-link"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPosterSide("artist");
+                      }}
+                    />
+                    {media.album && (
+                      <HoverGlideText
+                        text={media.album}
+                        className="expanded-album-link"
                         onClick={(e) => {
                           e.stopPropagation();
-                          openPosterSide("artist");
+                          openPosterSide("album");
                         }}
-                      >
-                        {media.artist}
-                      </button>
-                      {media.album && (
-                        <>
-                          <span className="meta-dot">·</span>
-                          <button
-                            type="button"
-                            className="meta-link-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openPosterSide("album");
-                            }}
-                          >
-                            {media.album}
-                          </button>
-                        </>
-                      )}
-                    </div>
+                      />
+                    )}
                   </div>
 
-                  {/* Strict 2x2 Matrix: Row 1 [Spectrum][Pin] aligns with Title; Row 2 [Heart][+] aligns with Artist/Album */}
-                  <div className="expanded-actions-matrix">
+                  {/* Top UI layer: Spectrum Switcher (woken ONLY by spectrum hover, left of Pin) + Window Pin | Bottom Track layer: Add */}
+                  <div className="expanded-header-rail">
+                    <div className="expanded-rail-top">
+                      <button
+                        type="button"
+                        className={`spectrum-style-btn ${spectrumBtnVisible ? "is-visible" : ""}`}
+                        onMouseEnter={wakeSpectrumBtn}
+                        onMouseLeave={() => scheduleHideSpectrumBtn(480)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          wakeSpectrumBtn();
+                          onCycleSpectrumStyle();
+                        }}
+                        onFocus={wakeSpectrumBtn}
+                        onBlur={() => scheduleHideSpectrumBtn(360)}
+                        aria-label="切换频谱形态"
+                      >
+                        <SpectrumStyleIcon mode={spectrumStyle} size={15.5} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`flat-icon-btn expanded-rail-pin ${pinned ? "is-active" : ""}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPinned((v) => !v);
+                        }}
+                        aria-label={pinned ? "取消钉住位置与展开" : "钉住位置并保持展开"}
+                      >
+                        <Pin size={13.5} strokeWidth={2.15} fill={pinned ? "currentColor" : "none"} />
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      className="flat-icon-btn compact-cell"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onCycleSpectrumStyle();
-                      }}
-                      aria-label="切换频谱形态"
-                    >
-                      <AudioLines size={14} strokeWidth={1.95} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`flat-icon-btn compact-cell ${pinned ? "is-active" : ""}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPinned((v) => !v);
-                      }}
-                      aria-label={pinned ? "取消固定展开" : "固定展开状态"}
-                    >
-                      {pinned ? <PinOff size={14} strokeWidth={2.2} /> : <Pin size={14} strokeWidth={2.2} />}
-                    </button>
-                    <button
-                      type="button"
-                      className={`flat-icon-btn compact-cell ${media.isLiked ? "is-liked" : ""}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleLike();
-                      }}
-                      aria-label="收藏"
-                    >
-                      <Heart size={14} strokeWidth={2.2} fill={media.isLiked ? "currentColor" : "none"} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`flat-icon-btn compact-cell ${
+                      className={`flat-icon-btn expanded-rail-add ${
                         drawer === "add_playlist" ? "is-active" : ""
                       }`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleCompactDrawer("add_playlist");
                       }}
-                      aria-label="加入指定歌单"
+                      aria-label={t("addToPlaylist", locale)}
                     >
-                      <CirclePlus size={14} strokeWidth={2.2} />
+                      <CirclePlus size={15} strokeWidth={2.1} />
                     </button>
                   </div>
                 </div>
 
-                <div className="expanded-spectrum-wrap">
+                <div
+                  className="expanded-spectrum-wrap"
+                  onMouseEnter={wakeSpectrumBtn}
+                  onMouseLeave={() => scheduleHideSpectrumBtn(1600)}
+                >
                   <ExpandedSpectrum
-                    spectrum={spectrum}
+                    spectrumRef={spectrumRef}
                     palette={media.palette}
                     styleMode={spectrumStyle}
-                    isPlaying={media.isPlaying && !media.muted}
+                    isPlaying={visible && media.isPlaying && !media.muted}
                   />
                 </div>
 
                 <SmoothProgressBar
                   positionSec={media.positionSec}
                   durationSec={media.durationSec}
+                  isPlaying={media.isPlaying}
                   showRemaining={showRemaining}
                   onToggleRemaining={() => setShowRemaining((v) => !v)}
                   onSeek={onSeek}
@@ -2166,12 +4358,12 @@ export function DynamicIsland({
                     <div className="panel-dissolve-stage">
                       <AnimatePresence mode="sync" initial={false}>
                         <motion.div
-                          key={drawer}
+                          key={compactDrawerDissolveKey}
                           className="panel-dissolve-layer"
                           initial={{ opacity: 0 }}
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
-                          transition={{ duration: 0.38, ease: [0.32, 0.08, 0.24, 1] }}
+                          transition={PANEL_DISSOLVE_TRANSITION}
                         >
                           {drawer === "lyrics" && renderLyricsBody(false)}
                           {drawer === "queue" && renderQueueBody(false)}
@@ -2187,7 +4379,80 @@ export function DynamicIsland({
             </motion.div>
           )}
         </AnimatePresence>
+        </div>
       </div>
+
+      {/* Unified Cymic Anodized Obsidian Floating Track Context Menu (zero scroll-clipping) */}
+      <AnimatePresence>
+        {trackMenu && (
+          <div
+            className="track-menu-backdrop"
+            data-no-ripple="true"
+            onPointerDown={(e) => {
+              if (e.target === e.currentTarget) {
+                e.stopPropagation();
+                setTrackMenu(null);
+              }
+            }}
+          >
+            <motion.div
+              className="track-menu-card"
+              role="menu"
+              style={{
+                left: trackMenu.left,
+                top: trackMenu.top,
+                transformOrigin: trackMenu.openUpward ? "bottom right" : "top right",
+              }}
+              initial={{ opacity: 0, scale: 0.92, y: trackMenu.openUpward ? 6 : -6 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: trackMenu.openUpward ? 4 : -4 }}
+              transition={{ type: "spring", stiffness: 460, damping: 32, mass: 0.68 }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="track-menu-glow" aria-hidden="true" />
+              <div className="track-menu-grain" aria-hidden="true" />
+              <div className="track-menu-inner">
+                <button
+                  type="button"
+                  className="track-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const cur = trackMenu;
+                    setTrackMenu(null);
+                    setPendingAddTrack({ uri: cur.trackUri, title: cur.title });
+                    if (isPoster) {
+                      openPosterSide("add_playlist", undefined, undefined, undefined, true);
+                    } else {
+                      toggleCompactDrawer("add_playlist", true);
+                    }
+                  }}
+                >
+                  <CirclePlus size={13} strokeWidth={2.15} />
+                  <span>{t("menuAddToPlaylist", locale)}</span>
+                </button>
+
+                {trackMenu.playlistId && (
+                  <button
+                    type="button"
+                    className="track-menu-item is-danger"
+                    role="menuitem"
+                    onClick={() => {
+                      const cur = trackMenu;
+                      setTrackMenu(null);
+                      if (cur.playlistId) {
+                        void onRemoveFromPlaylist(cur.playlistId, cur.trackUri);
+                      }
+                    }}
+                  >
+                    <Trash2 size={13} strokeWidth={2.1} />
+                    <span>{t("menuRemoveFromPlaylist", locale)}</span>
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }

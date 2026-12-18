@@ -23,6 +23,7 @@
   font-weight: 400;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+2E80-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+3000-303F, U+20000-2A6DF;
 }
 
 @font-face {
@@ -31,6 +32,7 @@
   font-weight: 500;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+2E80-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+3000-303F, U+20000-2A6DF;
 }
 
 @font-face {
@@ -39,6 +41,7 @@
   font-weight: 600;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+2E80-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+3000-303F, U+20000-2A6DF;
 }
 
 @font-face {
@@ -47,6 +50,7 @@
   font-weight: 700;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+2E80-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+3000-303F, U+20000-2A6DF;
 }
 
 *,
@@ -76,16 +80,21 @@ select {
   font-family: inherit;
 }
 
+img {
+  -webkit-user-drag: none;
+  user-select: none;
+  pointer-events: none;
+}
+
 /* =========================================================
-   Tauri Transparent Overlay Root (Zero chrome, top-center)
+   Tauri Full-Work-Area Transparent Overlay Root (Zero-Ghost GPU Coordinate Space)
    ========================================================= */
 .tauri-overlay-root {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
-  padding-top: 10px;
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
   background: transparent;
 }
 
@@ -99,10 +108,16 @@ select {
   color: rgba(255, 255, 255, 0.94);
   cursor: default;
   isolation: isolate;
-  will-change: width, height, border-radius, transform;
+  will-change: transform;
   box-shadow:
-    0 24px 52px -12px rgba(0, 0, 0, 0.78),
-    0 8px 22px -6px rgba(0, 0, 0, 0.56);
+    0 5px 14px -3px rgba(0, 0, 0, 0.48),
+    0 2px 5px rgba(0, 0, 0, 0.28);
+}
+
+.island-shell.is-tauri-overlay {
+  position: fixed;
+  left: 0;
+  top: 0;
 }
 
 .fluid-ambient-canvas {
@@ -125,11 +140,96 @@ select {
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
+.island-refract-stage {
+  position: absolute;
+  inset: -14px;
+  padding: 14px;
+  z-index: 3;
+  box-sizing: border-box;
+  will-change: filter;
+}
+
 .island-content {
   position: relative;
-  z-index: 3;
+  z-index: 1;
   width: 100%;
   height: 100%;
+  contain: layout style;
+}
+
+/* Lock all morphing mode layers onto absolute coordinates (replaces popLayout reflow thrash!) */
+.island-content > .island-idle,
+.island-content > .island-compact,
+.island-content > .island-compact-side,
+.island-content > .island-expanded,
+.island-content > .poster-shell-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.island-content > .island-compact-side {
+  width: 54px;
+  height: 78px;
+}
+
+.island-content > .island-compact {
+  width: 300px;
+  height: 48px;
+}
+
+.island-content > .island-expanded {
+  width: 412px;
+  min-height: 214px;
+}
+
+/* Horizontal anchoring across all 9 dock positions (zero horizontal smear during expand/collapse!) */
+.island-shell.is-anchor-right .island-content > .island-compact,
+.island-shell.is-anchor-right .island-content > .island-compact-side,
+.island-shell.is-anchor-right .island-content > .island-expanded,
+.island-shell.is-anchor-right .island-content > .poster-shell-row {
+  left: auto;
+  right: 0;
+}
+
+.island-shell.is-anchor-hcenter .island-content > .island-compact {
+  left: 50%;
+  margin-left: -150px;
+}
+
+.island-shell.is-anchor-hcenter .island-content > .island-expanded {
+  left: 50%;
+  margin-left: -206px;
+}
+
+/* Vertical anchoring across all 9 dock positions (eliminates 166px bottom smear & 68px side vertical drift!) */
+.island-shell.is-anchor-bottom .island-content > .island-compact,
+.island-shell.is-anchor-bottom .island-content > .island-expanded,
+.island-shell.is-anchor-bottom .island-content > .poster-shell-row {
+  top: auto;
+  bottom: 0;
+}
+
+.island-shell.is-anchor-vcenter .island-content > .island-compact-side {
+  top: 50%;
+  margin-top: -39px;
+}
+
+.island-shell.is-anchor-vcenter .island-content > .island-compact {
+  top: 50%;
+  margin-top: -24px;
+}
+
+.island-shell.is-anchor-vcenter .island-content > .island-expanded:not(.has-drawer) {
+  top: 50%;
+  height: 214px;
+  margin-top: -107px;
+}
+
+.island-shell.is-anchor-vcenter .island-content > .island-expanded.has-drawer {
+  top: 0;
+  height: 100%;
+  margin-top: 0;
 }
 
 /* =========================================================
@@ -167,7 +267,7 @@ select {
 }
 
 .flat-icon-btn.is-liked {
-  color: #1ed760;
+  color: #ffffff;
 }
 
 .flat-icon-btn.is-danger:hover {
@@ -248,14 +348,56 @@ select {
   50% { opacity: 1; transform: scale(1.15); }
 }
 
-/* --- Compact Pill State (Generous breathing room, vector-sharp text) --- */
+/* --- Compact Pill State (Cover = Hover-to-Expand, Rest of Pill = Free 240Hz Drag) --- */
 .island-compact {
   width: 100%;
+  min-width: 300px;
   height: 100%;
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 8px 16px 8px 10px;
+  cursor: grab;
+  will-change: transform, opacity;
+}
+
+.island-compact:active,
+.island-compact-side:active {
+  cursor: grabbing;
+}
+
+/* --- Option A: Left/Right Docked Vertical Micro-Island (54x78) --- */
+.island-compact-side {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 9px 10px;
+  cursor: grab;
+  will-change: transform, opacity;
+}
+
+.compact-side-cover-wrap {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 1;
+  filter: brightness(1);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.54);
+  transition:
+    opacity 1150ms cubic-bezier(0.4, 0, 0.2, 1),
+    filter 1150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.compact-side-cover-wrap.is-paused {
+  opacity: 0.74;
+  filter: brightness(0.78);
 }
 
 .compact-cover-wrap {
@@ -265,6 +407,7 @@ select {
   border-radius: 9px;
   overflow: hidden;
   flex-shrink: 0;
+  cursor: pointer;
   opacity: 1;
   filter: brightness(1);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
@@ -307,25 +450,23 @@ select {
   font-weight: 500;
   letter-spacing: -0.005em;
   color: #ffffff;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   line-height: 1.25;
+}
+
+.compact-title.is-long {
+  font-size: 11.5px;
 }
 
 .compact-sub {
   font-size: 10.5px;
   font-weight: 400;
   color: rgba(255, 255, 255, 0.68);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   line-height: 1.25;
 }
 
 .mini-spectrum {
   width: 24px;
-  height: 16px;
+  height: 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -333,22 +474,42 @@ select {
   flex-shrink: 0;
 }
 
+.mini-spectrum.is-7 {
+  width: 36px;
+  gap: 2.5px;
+}
+
 .mini-spectrum-bar {
   width: 3px;
+  height: 100%;
   border-radius: 999px;
-  transition: height 55ms linear, opacity 200ms ease;
+  transform-origin: center center;
+  will-change: transform;
+  transition: opacity 200ms ease;
 }
 
 /* =========================================================
-   Full-Bleed 1:1 Poster Card + Right Side Panel Layout
+   Full-Bleed 1:1 Poster Card + Side Panel (Unified Album-Tinted Smoked Glass)
    ========================================================= */
 .poster-shell-row {
   width: 100%;
+  min-width: 300px;
   height: 100%;
   display: flex;
   flex-direction: row;
   position: relative;
-  background: #08080c;
+  background: transparent;
+  will-change: transform, opacity;
+}
+
+.poster-shell-row.is-dock-right {
+  flex-direction: row-reverse;
+}
+
+.island-compact-side .mini-spectrum {
+  width: 28px;
+  height: 18px;
+  gap: 2.5px;
 }
 
 .island-poster {
@@ -358,7 +519,7 @@ select {
   display: flex;
   flex-direction: column;
   position: relative;
-  background: #08080c;
+  background: transparent;
 }
 
 .poster-hero {
@@ -375,10 +536,41 @@ select {
   height: 100%;
   object-fit: cover;
   display: block;
+  /* 12-stop C1-smooth cosine scrim: zero Mach-band kink even on bright/white covers */
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 40%,
+    rgba(0, 0, 0, 0.985) 48%,
+    rgba(0, 0, 0, 0.945) 55%,
+    rgba(0, 0, 0, 0.87) 62%,
+    rgba(0, 0, 0, 0.75) 69%,
+    rgba(0, 0, 0, 0.59) 75%,
+    rgba(0, 0, 0, 0.41) 81%,
+    rgba(0, 0, 0, 0.24) 87%,
+    rgba(0, 0, 0, 0.11) 92%,
+    rgba(0, 0, 0, 0.03) 96%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 40%,
+    rgba(0, 0, 0, 0.985) 48%,
+    rgba(0, 0, 0, 0.945) 55%,
+    rgba(0, 0, 0, 0.87) 62%,
+    rgba(0, 0, 0, 0.75) 69%,
+    rgba(0, 0, 0, 0.59) 75%,
+    rgba(0, 0, 0, 0.41) 81%,
+    rgba(0, 0, 0, 0.24) 87%,
+    rgba(0, 0, 0, 0.11) 92%,
+    rgba(0, 0, 0, 0.03) 96%,
+    rgba(0, 0, 0, 0) 100%
+  );
   transition: transform 350ms ease;
 }
 
-.poster-hero:hover .poster-hero-img {
+.poster-hero:hover:not(:has(.poster-top-controls:hover)) .poster-hero-img {
   transform: scale(1.02);
 }
 
@@ -393,11 +585,9 @@ select {
   inset: 0;
   background: linear-gradient(
     180deg,
-    rgba(8, 8, 12, 0.22) 0%,
-    rgba(8, 8, 12, 0) 18%,
-    rgba(8, 8, 12, 0) 70%,
-    rgba(8, 8, 12, 0.72) 89%,
-    #08080c 100%
+    rgba(8, 8, 12, 0.24) 0%,
+    rgba(8, 8, 12, 0) 22%,
+    rgba(8, 8, 12, 0) 100%
   );
   pointer-events: none;
 }
@@ -412,24 +602,56 @@ select {
   justify-content: space-between;
 }
 
-/* Option A: Pure monochrome translucent white platform logo, zero grey backdrop */
+/* Scheme A: Bare open Cymic mark on clean corners; auto frosted obsidian micro-disc on cluttered/PA stickers */
 .poster-mono-logo {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.86);
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.72));
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.78));
+  transition:
+    color 320ms ease,
+    filter 320ms ease,
+    background 320ms ease,
+    box-shadow 320ms ease;
+}
+
+.poster-mono-logo.is-shielded {
+  background: rgba(10, 10, 15, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.45);
 }
 
 .cover-mono-corner {
   position: absolute;
   left: 4px;
   bottom: 4px;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.86);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85));
+  transition:
+    color 320ms ease,
+    filter 320ms ease,
+    background 320ms ease,
+    box-shadow 320ms ease;
+}
+
+.cover-mono-corner.is-shielded {
+  background: rgba(10, 10, 15, 0.74);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
 .poster-top-right {
@@ -438,9 +660,45 @@ select {
   gap: 4px;
 }
 
+.poster-top-right .overlay-icon-btn {
+  color: var(--corner-ink, rgba(255, 255, 255, 0.88));
+  opacity: 0.72;
+  filter: var(--corner-shadow, drop-shadow(0 1px 3px rgba(0, 0, 0, 0.78)));
+  transition:
+    color 260ms ease,
+    filter 260ms ease,
+    background 180ms ease,
+    box-shadow 260ms ease,
+    opacity 150ms ease;
+}
+
+.poster-top-right.is-shielded .overlay-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  opacity: 0.86;
+  background: rgba(10, 10, 15, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
+}
+
+.poster-top-right.is-shielded .overlay-icon-btn:hover,
+.poster-top-right.is-shielded .overlay-icon-btn.is-active {
+  background: rgba(10, 10, 15, 0.92);
+  opacity: 1;
+}
+
+.poster-top-right .overlay-icon-btn:hover,
+.poster-top-right .overlay-icon-btn.is-active {
+  color: var(--corner-ink, #ffffff);
+  opacity: 1;
+}
+
 .poster-deck {
   flex: 1;
-  padding: 6px 16px 13px;
+  margin-top: -18px;
+  padding: 12px 16px 13px;
   position: relative;
   z-index: 2;
   display: flex;
@@ -448,10 +706,10 @@ select {
   justify-content: space-between;
 }
 
-/* Poster top deck row: Left 3-line text stack | Right strict vertical [Heart][+] top-aligned with title */
+/* Poster top deck row: Left 3-line text stack | Right vertically-centered [+] aligned with metadata */
 .poster-meta-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
@@ -460,17 +718,16 @@ select {
   flex: 1;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 1px;
   min-width: 0;
 }
 
 .poster-right-stack {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
   flex-shrink: 0;
-  padding-top: 1px;
 }
 
 .poster-title {
@@ -486,6 +743,8 @@ select {
 }
 
 .poster-artist-link {
+  width: fit-content;
+  max-width: 100%;
   font-size: 12px;
   font-weight: 500;
   color: rgba(255, 255, 255, 0.72);
@@ -500,6 +759,8 @@ select {
 }
 
 .poster-album-link {
+  width: fit-content;
+  max-width: 100%;
   font-size: 11px;
   font-weight: 400;
   color: rgba(255, 255, 255, 0.46);
@@ -538,12 +799,12 @@ select {
   gap: 5px;
 }
 
-/* Right Side Panel (328px wide, slides open strictly to the right) */
+/* Right Side Panel (328px wide, subtle dark tint over unified album-tinted smoked glass) */
 .poster-side-panel {
   width: 328px;
   height: 100%;
   flex-shrink: 0;
-  background: #0e0e13;
+  background: rgba(6, 6, 10, 0.22);
   position: relative;
   display: flex;
   flex-direction: column;
@@ -579,31 +840,95 @@ select {
   min-height: 0;
 }
 
-.side-panel-scroll {
+/* =========================================================
+   Custom 120fps Auto-Hiding Overlay Scrollbar (All Panels)
+   - Hidden at rest; slow fade-in on wheel/hover, slow fade-out on idle
+   - Widens 3px -> 6.5px on hover/drag with 14px easy-grab rail
+   ========================================================= */
+.smooth-scroll-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.smooth-scroll-viewport {
   flex: 1;
   min-height: 0;
   width: 100%;
   overflow-x: hidden;
   overflow-y: auto;
-  position: relative;
+  scrollbar-width: none;
 }
 
-.side-panel-scroll::-webkit-scrollbar {
+.smooth-scroll-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.smooth-scroll-rail {
+  position: absolute;
+  top: 4px;
+  right: 1px;
+  bottom: 4px;
+  width: 14px;
+  z-index: 14;
+  pointer-events: none;
+  touch-action: none;
+}
+
+.smooth-scroll-rail.is-scrollable {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.smooth-scroll-thumb {
+  position: absolute;
+  top: 0;
+  right: 2px;
   width: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+  opacity: 0;
+  will-change: transform, opacity, width;
+  /* Slow fade-out when hiding */
+  transition:
+    opacity 780ms cubic-bezier(0.4, 0, 0.2, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 220ms ease;
 }
 
-.side-panel-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 999px;
+.smooth-scroll-rail.is-visible .smooth-scroll-thumb {
+  opacity: 1;
+  /* Gentle smooth wake on wheel / hover */
+  transition:
+    opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 220ms ease;
+}
+
+.smooth-scroll-rail:hover .smooth-scroll-thumb,
+.smooth-scroll-rail.is-dragging .smooth-scroll-thumb {
+  width: 6.5px;
+  background: rgba(255, 255, 255, 0.56);
+}
+
+.side-panel-scroll {
+  width: 100%;
+  position: relative;
 }
 
 .side-panel-float-close {
   position: sticky;
   top: 10px;
-  z-index: 10;
+  z-index: 16;
   display: flex;
   justify-content: flex-end;
-  padding: 0 10px;
+  padding: 0 14px;
   height: 0;
 }
 
@@ -631,6 +956,8 @@ select {
   object-fit: cover;
   object-position: center 22%;
   display: block;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
 }
 
 .artist-portrait-empty {
@@ -642,9 +969,9 @@ select {
   inset: 0;
   background: linear-gradient(
     180deg,
-    rgba(14, 14, 19, 0.15) 0%,
-    rgba(14, 14, 19, 0.45) 56%,
-    rgba(14, 14, 19, 0.98) 100%
+    rgba(10, 10, 14, 0.16) 0%,
+    rgba(10, 10, 14, 0.08) 50%,
+    rgba(10, 10, 14, 0.42) 100%
   );
 }
 
@@ -698,6 +1025,8 @@ select {
 .release-card {
   width: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   background: rgba(255, 255, 255, 0.045);
   border: none;
@@ -733,7 +1062,7 @@ select {
   opacity: 1;
 }
 
-/* Spotify-style bottom-right corner play button on big-card playlist grid covers */
+/* Pure obsidian-white bottom-right corner play button matching central Play button */
 .playlist-grid-play-btn {
   position: absolute;
   right: 7px;
@@ -742,13 +1071,13 @@ select {
   height: 32px;
   border: none;
   border-radius: 999px;
-  background: #1ed760;
+  background: rgba(255, 255, 255, 0.94);
   color: #09090b;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.54);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.56);
   opacity: 0;
   transform: translateY(5px);
   transition:
@@ -763,7 +1092,7 @@ select {
 }
 
 .playlist-grid-play-btn:hover {
-  background: #1fdf64;
+  background: #ffffff;
   transform: scale(1.06);
 }
 
@@ -830,12 +1159,42 @@ select {
   overflow: hidden;
 }
 
-.album-side-sub {
+.album-side-artist-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  margin-left: -3px;
+  padding: 1px 0;
+  border: none;
+  background: transparent;
   font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.62);
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.66);
+  cursor: pointer;
+  text-align: left;
+  transition: color 150ms ease;
+}
+
+.album-side-artist-btn span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.album-artist-chevron {
+  flex-shrink: 0;
+  opacity: 0.56;
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.album-side-artist-btn:hover {
+  color: #ffffff;
+}
+
+.album-side-artist-btn:hover .album-artist-chevron {
+  opacity: 1;
+  transform: translateX(-2px);
 }
 
 .album-side-stats {
@@ -895,12 +1254,14 @@ select {
    ========================================================= */
 .island-expanded {
   width: 100%;
+  min-width: 412px;
   height: 100%;
   padding: 15px 17px 13px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   position: relative;
+  will-change: transform, opacity;
 }
 
 .expanded-main {
@@ -968,33 +1329,56 @@ select {
 .expanded-meta-grid {
   flex: 1;
   min-width: 0;
-  height: 48px;
+  height: 54px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 2px 0;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
 }
 
 .expanded-title {
-  font-size: 15px;
+  /* Reserve dedicated right-side safe zone for the hover-revealed spectrum glyph (zero overlap!) */
+  width: calc(100% - 26px);
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: -0.015em;
   color: #ffffff;
-  line-height: 22px;
+  line-height: 20px;
 }
 
 .expanded-title.is-long {
   font-size: 13.5px;
 }
 
-.expanded-artist-links {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  height: 22px;
+.expanded-artist-link {
+  width: fit-content;
+  max-width: 100%;
   font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.62);
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+  line-height: 16px;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.expanded-artist-link:hover {
+  color: #ffffff;
+}
+
+.expanded-album-link {
+  width: fit-content;
+  max-width: 100%;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.46);
+  line-height: 15px;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.expanded-album-link:hover {
+  color: rgba(255, 255, 255, 0.9);
 }
 
 .meta-link-btn {
@@ -1021,19 +1405,94 @@ select {
   flex-shrink: 0;
 }
 
-/* Strict 2x2 Matrix aligned horizontally with Title (row 1) & Artist/Album (row 2) */
-.expanded-actions-matrix {
-  display: grid;
-  grid-template-columns: 22px 22px;
-  grid-template-rows: 22px 22px;
-  column-gap: 6px;
-  row-gap: 4px;
-  align-items: center;
-  justify-items: center;
+/* Top UI layer ([Spectrum fade-in] + [Pin]) | Bottom Track layer ([Add]) */
+.expanded-header-rail {
+  height: 54px;
+  width: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
   flex-shrink: 0;
 }
 
-/* Expanded Spectrum — taller 46px canvas with balanced compact top spacing */
+.expanded-rail-top {
+  position: relative;
+  width: 24px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.expanded-rail-pin {
+  width: 24px;
+  height: 22px;
+  color: rgba(255, 255, 255, 0.44);
+}
+
+.expanded-rail-pin:hover,
+.expanded-rail-pin.is-active {
+  color: #ffffff;
+}
+
+.expanded-rail-add {
+  width: 24px;
+  height: 22px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.expanded-rail-add:hover,
+.expanded-rail-add.is-active {
+  color: #ffffff;
+}
+
+/* Hover-revealed pure borderless spectrum glyph floating left of Pin (zero backdrop, zero layout shift) */
+.spectrum-style-btn {
+  position: absolute;
+  top: 0;
+  right: 28px;
+  z-index: 4;
+  width: 24px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(4px);
+  transition:
+    opacity 340ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 340ms cubic-bezier(0.4, 0, 0.2, 1),
+    color 150ms ease;
+}
+
+.spectrum-style-btn.is-visible,
+.spectrum-style-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(0);
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms ease;
+}
+
+.spectrum-style-btn:hover {
+  color: #ffffff;
+}
+
+.spectrum-style-btn:active {
+  transform: scale(0.92);
+}
+
+/* Expanded Spectrum — pure unobstructed 46px canvas (0 overlay clutter on all 3 styles) */
 .expanded-spectrum-wrap {
   width: 100%;
   height: 46px;
@@ -1091,36 +1550,66 @@ select {
   width: 100%;
   height: 4.5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
-  transition: height 140ms ease;
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.35);
+  transition: height 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
 }
 
 .progress-track-hit:hover .progress-track,
 .progress-track-hit.is-dragging .progress-track {
   height: 6px;
+  background: rgba(255, 255, 255, 0.19);
+}
+
+/* Clips translate3d fill cleanly inside the track's pill silhouette without squashing bullet caps */
+.progress-fill-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
-  background: #ffffff;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.58) 0%,
+    rgba(255, 255, 255, 0.9) 76%,
+    #ffffff 100%
+  );
+  transform: translate3d(-100%, 0, 0);
+  will-change: transform;
 }
 
 .progress-thumb {
   position: absolute;
   top: 50%;
-  width: 10px;
-  height: 10px;
-  border-radius: 999px;
-  background: #ffffff;
-  transform: translate(-50%, -50%) scale(0);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.65);
-  transition: transform 140ms ease;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  will-change: transform;
 }
 
-.progress-track-hit:hover .progress-thumb,
-.progress-track-hit.is-dragging .progress-thumb {
-  transform: translate(-50%, -50%) scale(1);
+.progress-thumb-dot {
+  display: block;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  margin-top: -5px;
+  border-radius: 999px;
+  background: #ffffff;
+  transform: scale(0);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.65);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.progress-track-hit:hover .progress-thumb-dot,
+.progress-track-hit.is-dragging .progress-thumb-dot {
+  transform: scale(1);
 }
 
 /* Bottom Controls (Zero grey circles) */
@@ -1182,7 +1671,7 @@ select {
 }
 
 .transport-sub.is-on {
-  color: #1ed760;
+  color: #ffffff;
 }
 
 .transport-sub.is-on::after {
@@ -1192,7 +1681,8 @@ select {
   width: 3px;
   height: 3px;
   border-radius: 999px;
-  background: #1ed760;
+  background: #ffffff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.55);
 }
 
 .transport-play {
@@ -1363,6 +1853,59 @@ select {
   flex-shrink: 0;
 }
 
+.inline-dissolve-collapse {
+  overflow: hidden;
+  flex-shrink: 0;
+  will-change: height, opacity, margin-top;
+}
+
+.playlist-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 9px;
+  border: none;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.065);
+  transition: background 180ms ease;
+  flex-shrink: 0;
+}
+
+.playlist-search-bar:focus-within {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.playlist-search-icon {
+  color: rgba(255, 255, 255, 0.46);
+  flex-shrink: 0;
+}
+
+.playlist-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 11.5px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.playlist-search-input:focus,
+.playlist-search-input:focus-visible {
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+
+.playlist-search-input::placeholder {
+  color: rgba(255, 255, 255, 0.36);
+}
+
 .lyric-offset-group {
   display: inline-flex;
   align-items: center;
@@ -1386,20 +1929,23 @@ select {
 }
 
 .offset-val {
-  color: #1ed760;
+  color: #ffffff;
 }
 
 .lyrics-scroll,
 .queue-scroll {
   position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-right: 4px;
+  padding-right: 12px;
+}
+
+.queue-list-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
 }
 
 /* Device Switcher & Add-to-Playlist Rows */
@@ -1424,7 +1970,7 @@ select {
 }
 
 .device-row.is-active {
-  background: rgba(30, 215, 96, 0.12);
+  background: rgba(255, 255, 255, 0.11);
   color: #ffffff;
 }
 
@@ -1439,7 +1985,7 @@ select {
 }
 
 .device-row.is-active .device-icon {
-  color: #1ed760;
+  color: #ffffff;
 }
 
 .device-info {
@@ -1467,8 +2013,8 @@ select {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: #1ed760;
-  box-shadow: 0 0 8px #1ed760aa;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.55);
   flex-shrink: 0;
 }
 
@@ -1478,9 +2024,9 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(255, 255, 255, 0.48);
   flex-shrink: 0;
-  transition: color 140ms ease;
+  transition: color 150ms ease, opacity 150ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .queue-item:hover .add-pl-indicator {
@@ -1488,7 +2034,12 @@ select {
 }
 
 .add-pl-indicator.is-done {
-  color: #1ed760 !important;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.queue-item:hover .add-pl-indicator.is-done {
+  color: #ffffff;
+  opacity: 0.84;
 }
 
 /* Crisp lyrics — zero blur, zero fade mask, generous vertical padding so active line sits dead-center */
@@ -1499,18 +2050,7 @@ select {
 
 .lyrics-clean.is-tall {
   gap: 10px;
-  padding: 156px 8px 168px 4px;
-}
-
-.lyrics-scroll::-webkit-scrollbar,
-.queue-scroll::-webkit-scrollbar {
-  width: 3px;
-}
-
-.lyrics-scroll::-webkit-scrollbar-thumb,
-.queue-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
+  padding: 156px 14px 168px 4px;
 }
 
 .drawer-empty {
@@ -1521,28 +2061,146 @@ select {
   padding: 24px 8px;
 }
 
+.drawer-empty-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Finalized Concentric Acoustic Core lyric motion switcher */
+.lyric-mode-btn {
+  margin-left: 3px;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.lyric-mode-btn:hover {
+  color: #ffffff;
+}
+
+.lyric-concentric-svg circle {
+  transition:
+    r 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke-width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke-opacity 240ms ease,
+    fill-opacity 240ms ease;
+}
+
+/* Base lyric row — ONLY handles FLIP translate3d; opacity/scale/highlight live on .lyric-line-text
+   so FLIP's synchronous `row.style.transition = "none"` NEVER snaps opacity/glow! */
 .lyric-row {
   text-align: left;
   background: transparent;
   border: none;
-  padding: 3px 6px;
+  padding: 4px 10px 4px 6px;
   border-radius: 8px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: rgba(255, 255, 255, 0.44);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.52;
+  color: #ffffff;
   cursor: pointer;
-  transition: color 180ms ease, background 140ms ease;
+  will-change: transform;
 }
 
 .lyric-row:hover {
   background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.9);
 }
 
-.lyric-row.is-current {
-  color: #ffffff;
-  font-weight: 700;
-  font-size: 14.5px;
+.lyric-row:hover .lyric-line-text {
+  opacity: 0.94;
+}
+
+.lyric-line-text {
+  display: inline-block;
+  width: 100%;
+  opacity: var(--lyric-op, 0.44);
+  transform-origin: left center;
+  will-change: transform, opacity;
+}
+
+/* =========================================================
+   Beam (流光) — 120fps Unified GPU FLIP Glide + Silky Top-to-Bottom Spotlight Wash
+   ========================================================= */
+.lyric-scheme-beam .lyric-row {
+  transform: translate3d(0, 0px, 0);
+  transition:
+    transform 600ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 160ms ease;
+}
+
+.lyric-scheme-beam .lyric-line-text {
+  transform: scale(1);
+  background-image: linear-gradient(
+    180deg,
+    #ffffff 0%,
+    #ffffff 38%,
+    rgba(255, 255, 255, 0.36) 58%,
+    rgba(255, 255, 255, 0.36) 100%
+  );
+  background-size: 100% 300%;
+  background-position: 0% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 0px rgba(255, 255, 255, 0));
+  transition:
+    opacity 620ms cubic-bezier(0.37, 0, 0.22, 1),
+    transform 560ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-position 680ms cubic-bezier(0.25, 0.1, 0.25, 1),
+    filter 620ms ease;
+}
+
+.lyric-scheme-beam .lyric-row.is-current .lyric-line-text {
+  opacity: 1;
+  transform: scale(1.055);
+  background-position: 0% 0%;
+  filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.22));
+}
+
+/* =========================================================
+   Wave (涟漪) — Apple Music 120fps Zero-Dip FLIP Liquid Stagger Wave + Soft Halo
+   ========================================================= */
+.lyric-scheme-wave .lyric-row {
+  transform: translate3d(0, 0px, 0);
+  transition:
+    transform 680ms cubic-bezier(0.22, 1, 0.36, 1) var(--wave-delay, 0ms),
+    background 160ms ease;
+}
+
+.lyric-scheme-wave .lyric-line-text {
+  transform: scale(1);
+  transition:
+    opacity 580ms cubic-bezier(0.22, 1, 0.36, 1) var(--wave-delay, 0ms),
+    transform 580ms cubic-bezier(0.22, 1, 0.36, 1),
+    text-shadow 580ms ease;
+}
+
+.lyric-scheme-wave .lyric-row.is-current .lyric-line-text {
+  opacity: 1;
+  transform: scale(1.065);
+  text-shadow: 0 0 18px rgba(255, 255, 255, 0.22);
+}
+
+/* =========================================================
+   Calm (静谧) — 120fps Unified Slow GPU FLIP Glide + Silky Breath Opacity (Zero Glow)
+   ========================================================= */
+.lyric-scheme-calm .lyric-row {
+  transform: translate3d(0, 0px, 0);
+  transition:
+    transform 720ms cubic-bezier(0.25, 0.1, 0.25, 1),
+    background 160ms ease;
+}
+
+.lyric-scheme-calm .lyric-line-text {
+  transform: scale(1);
+  transition:
+    opacity 720ms cubic-bezier(0.37, 0, 0.22, 1),
+    transform 680ms cubic-bezier(0.37, 0, 0.22, 1);
+}
+
+.lyric-scheme-calm .lyric-row.is-current .lyric-line-text {
+  opacity: 0.98;
+  transform: scale(1.035);
 }
 
 /* Queue & Spotify-style crisp dark gray hover scrim (ZERO blur) */
@@ -1666,6 +2324,272 @@ select {
   font-size: 8.5px;
   letter-spacing: 0.02em;
   color: rgba(255, 255, 255, 0.42);
+  flex-shrink: 0;
+}
+
+/* Minimal 2-Tab Header (Queue | Recent) */
+.drawer-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.drawer-tab-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.36);
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.drawer-tab-btn:hover {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.drawer-tab-btn.is-active {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.recent-reauth-note {
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.56);
+  text-align: center;
+}
+
+/* Bespoke Anodized Obsidian Liked Songs Cover Tile */
+.liked-songs-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.92);
+  background:
+    radial-gradient(
+      125% 110% at 18% 12%,
+      color-mix(in srgb, var(--accent-1, #c4c9d6) 36%, transparent) 0%,
+      transparent 65%
+    ),
+    linear-gradient(145deg, #1b1b24 0%, #0d0d13 100%);
+}
+
+/* Full-Catalog Search Category Tabs (Tracks | Artists | Albums) */
+.catalog-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.catalog-tabs {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 1px 6px 4px;
+  flex-shrink: 0;
+}
+
+.catalog-tab-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.36);
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.catalog-tab-btn:hover {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.catalog-tab-btn.is-active {
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.catalog-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.search-artist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.search-artist-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  cursor: pointer;
+  text-align: left;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.search-artist-row:hover {
+  background: rgba(255, 255, 255, 0.075);
+  color: #ffffff;
+}
+
+.search-artist-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.search-artist-name {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Hover-Reveal Row More (`···`) Trigger placed right next to duration */
+.row-more-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.54);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, color 140ms ease;
+}
+
+.queue-item:hover .row-more-btn,
+.row-more-btn.is-open,
+.row-more-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.row-more-btn:hover,
+.row-more-btn.is-open {
+  color: #ffffff;
+}
+
+/* Unified Cymic Anodized Obsidian Floating Track Context Menu */
+.track-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: transparent;
+}
+
+.track-menu-card {
+  position: absolute;
+  width: 140px;
+  border-radius: 13px;
+  background: #0c0c10;
+  overflow: hidden;
+  box-shadow:
+    0 12px 28px -4px rgba(0, 0, 0, 0.78),
+    0 2px 8px rgba(0, 0, 0, 0.48);
+  will-change: transform, opacity;
+}
+
+.track-menu-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      140% 95% at 12% 0%,
+      color-mix(in srgb, var(--accent-1, #c4c9d6) 20%, transparent) 0%,
+      transparent 66%
+    ),
+    radial-gradient(
+      110% 80% at 96% 100%,
+      color-mix(in srgb, var(--accent-1, #c4c9d6) 10%, transparent) 0%,
+      transparent 64%
+    );
+}
+
+.track-menu-grain {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.032;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.65) 0.5px, transparent 0.5px);
+  background-size: 4px 4px;
+}
+
+.track-menu-inner {
+  position: relative;
+  z-index: 2;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.track-menu-item {
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 130ms ease, color 130ms ease;
+}
+
+.track-menu-item svg {
+  color: rgba(255, 255, 255, 0.62);
+  flex-shrink: 0;
+  transition: color 130ms ease;
+}
+
+.track-menu-item:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.track-menu-item:hover svg {
+  color: #ffffff;
+}
+
+.track-menu-item:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.track-menu-item.is-danger:hover {
+  color: #fca5a5;
+}
+
+.track-menu-item.is-danger:hover svg {
+  color: #fca5a5;
 }
 
 .byok-card {
@@ -1716,12 +2640,15 @@ select {
   height: 30px;
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  background: rgba(0, 0, 0, 0.42);
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: rgba(255, 255, 255, 0.07);
   color: #ffffff;
   font-size: 11.5px;
   line-height: 1.2;
-  outline: none;
+  transition: background 180ms ease;
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -1730,8 +2657,12 @@ select {
   flex: 1;
 }
 
-.byok-input:focus {
-  border-color: rgba(255, 255, 255, 0.34);
+.byok-input:focus,
+.byok-input:focus-visible {
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: rgba(255, 255, 255, 0.11);
 }
 
 .byok-input.is-sub {
@@ -1762,14 +2693,18 @@ select {
   height: 28px;
   border-radius: 8px;
   border: none;
-  background: #1ed760;
-  color: #05110a;
+  background: rgba(255, 255, 255, 0.92);
+  color: #09090b;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: opacity 140ms ease;
+  transition: opacity 140ms ease, background 140ms ease;
+}
+
+.byok-connect-btn:hover:not(:disabled) {
+  background: #ffffff;
 }
 
 .byok-connect-btn:disabled {
@@ -1915,6 +2850,241 @@ select {
 }
 
 .dock-pill.is-active {
+  background: rgba(255, 255, 255, 0.92);
+  color: #09090b;
+  font-weight: 600;
+}
+
+/* =========================================================
+   Custom Anodized Obsidian System Tray Context Menu Card
+   ========================================================= */
+.tray-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: transparent;
+}
+
+.tray-menu-card {
+  position: fixed;
+  border-radius: 18px;
+  background: #0c0c10;
+  overflow: hidden;
+  box-shadow:
+    0 12px 32px -6px rgba(0, 0, 0, 0.72),
+    0 2px 8px rgba(0, 0, 0, 0.44);
+  will-change: transform, opacity;
+}
+
+.tray-menu-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      140% 95% at 12% 0%,
+      color-mix(in srgb, var(--tray-accent, #c4c9d6) 19%, transparent) 0%,
+      transparent 66%
+    ),
+    radial-gradient(
+      110% 80% at 96% 100%,
+      color-mix(in srgb, var(--tray-accent, #c4c9d6) 10%, transparent) 0%,
+      transparent 64%
+    );
+}
+
+.tray-menu-grain {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.032;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.65) 0.5px, transparent 0.5px);
+  background-size: 4px 4px;
+}
+
+.tray-menu-inner {
+  position: relative;
+  z-index: 2;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tray-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px 6px;
+}
+
+.tray-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.tray-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  transition: background 240ms ease, box-shadow 240ms ease;
+}
+
+.tray-status-dot.is-playing {
+  box-shadow: 0 0 8px var(--tray-accent, #ffffff);
+}
+
+.tray-brand-mark {
+  color: rgba(255, 255, 255, 0.92);
+  flex-shrink: 0;
+}
+
+.tray-brand-name {
+  font-family: "Michroma", "Inter", sans-serif;
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.tray-version-tag {
+  font-family: "Michroma", "Inter", sans-serif;
+  font-size: 8.5px;
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.tray-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.tray-menu-item {
+  width: 100%;
+  height: 33px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.tray-menu-item:hover {
+  background: rgba(255, 255, 255, 0.085);
+  color: #ffffff;
+}
+
+.tray-menu-item:active {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.tray-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tray-item-left svg {
+  color: rgba(255, 255, 255, 0.62);
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+.tray-menu-item:hover .tray-item-left svg {
+  color: #ffffff;
+}
+
+.tray-item-quit {
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.tray-item-quit:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.tray-pill-switch {
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.15);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background 180ms ease;
+}
+
+.tray-pill-switch.is-on {
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.tray-pill-knob {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.85);
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+}
+
+.tray-pill-switch.is-on .tray-pill-knob {
+  background: #0a0a0e;
+  transform: translateX(12px);
+}
+
+.tray-lang-row {
+  height: 34px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tray-lang-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.tray-lang-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  gap: 2px;
+}
+
+.tray-lang-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.tray-lang-btn:hover {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.tray-lang-btn.is-active {
   background: rgba(255, 255, 255, 0.92);
   color: #09090b;
   font-weight: 600;

@@ -1,45 +1,76 @@
-# Pulse Island
+# Cymic
 
-面向 Windows（后续计划扩展 macOS）的**黑曜石顶部灵动岛悬浮迷你播放器**，基于 **Tauri v2 + Rust + React 19 + TypeScript + Motion + WebGL2 + Windows SMTC + WASAPI Loopback + Spotify BYOK (PKCE)** 构建。
+面向 Windows 的**黑曜石灵动岛声学悬浮播放器**，基于 **Tauri v2 + Rust + React 19 + TypeScript + Motion + WebGL2 + Windows SMTC + WASAPI Loopback + Spotify BYOK (PKCE)** 构建。
 
-## 核心功能
-
-- **多形态灵动岛**：支持顶部休眠态、紧凑小胶囊、标准展开卡片与 1:1 全出血唱片大卡片（右侧平滑展开侧栏，主卡零位移）。
-- **零门槛基础播控 + 实时音频频谱**：通过 Windows SMTC + Core Audio 实现系统级切歌、进度拖动、应用独立音量控制，搭配 WASAPI 2048-FFT 实时频谱（支持物理重力峰值帽、Hi-Fi 点阵矩阵、镜面微针 3 种形态）。
-- **Spotify BYOK（PKCE 免密钥授权）**：用户填入自己的 Spotify Client ID 即可解锁实时播放队列、随机/循环控制、红心收藏、个人歌单全量浏览与新建/加歌、Connect 设备切换、歌手/专辑详情页与 640px 高清封面。
-- **同步歌词（LRCLIB）**：自动匹配同步 LRC 歌词，支持手调时间偏移与纯音乐识别。
-- **黑曜石视觉与低干扰交互**：无边框纯黑曜石基底 + 低饱和 WebGL2 流体背景，固定透明大窗与空白区鼠标穿透，避免 Windows 窗口缩放闪烁。
+> 完整操作说明请查阅 **[用户操作手册（USER_GUIDE.md）](docs/USER_GUIDE.md)**。
 
 ---
 
-## 开发环境要求
+## 核心特性
+
+- **四态流体灵动岛 & 全屏自由磁吸**：支持横胶囊、左右边缘竖胶囊、小卡片与 1:1 全出血唱片大卡片；支持全屏自由拖动与四边 / 四角 9 锚点磁吸，空白区域鼠标穿透不干扰底层窗口。
+- **实时音频频谱（WASAPI 2048-FFT）**：
+  - 胶囊态：横 7 柱 / 竖 5 柱纯平色谱渐变迷你频谱；
+  - 小卡片：物理重力峰值帽（Velocity Verlet 牛顿抛体）、Hi-Fi VFD 矩阵点阵、镜面中心微针 3 套可切换频谱。
+- **三套同步歌词动效（LRCLIB）**：自动匹配 LRC 同步歌词，支持「流光 / 涟漪 / 静谧」3 种滚动与高亮风格、±0.5s 时间微调、滚轮浏览后自动复位及纯音乐识别。
+- **Spotify BYOK（PKCE 免密钥直连）**：仅需填入个人 Spotify Client ID（凭据只保存在本机，不经过任何第三方服务器），即可解锁：
+  - 实时队列与云端「最近播放」、不打乱队列顺序的精准跳播、顺序新添加在前与同歌单自动续播；
+  - 顶置「已点赞」歌单、全歌单快照多归属勾选与双向一键移出、全曲库搜索（歌曲 / 歌手 / 专辑）；
+  - 歌手主页、专辑详情页、Spotify Connect 设备切换与后台静默唤醒 Spotify。
+- **黑曜石材质与定制托盘**：纯不透明黑曜石基底 + WebGL2 IGN 抗色带流光（可选开启 180Hz 液态点击涟漪与前景光学折射）、封面角标噪点自适应微磨砂护盾、全定制黑曜石右键托盘菜单与中/英双语自适应。
+
+---
+
+## 下载与运行（Windows 10 / 11 x64）
+
+前往本仓库 **[Releases](../../releases)** 下载 `v0.1.0` 产物：
+
+- **安装版（推荐）**：`Cymic_0.1.0_x64-setup.exe`（NSIS 安装向导，自动创建桌面/开始菜单快捷方式，支持标准卸载）
+- **便携版（免安装）**：`Cymic_0.1.0_x64_portable.exe`（双击即跑，不写注册表，适合试玩或放 U 盘）
+
+> 首次运行需系统具备 Microsoft Edge WebView2 Runtime（Windows 11 默认内置，Windows 10 若缺失可按系统提示自动安装）。
+
+---
+
+## 连接 Spotify 个人 API（推荐，解锁完整功能）
+
+不连接 API 也能通过 Windows SMTC 控制播放、音量与查看歌词和频谱；连接后可解锁队列、歌单、全曲库搜索与设备切换。
+
+1. 登录 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) 创建一个个人 App（免费，无需企业资质）。
+2. 在 App 设置中添加 Redirect URI：`http://127.0.0.1:43821/callback` 并保存。
+3. 复制该 App 的 **Client ID**。
+4. 在 Cymic 中打开「歌单」或「队列」面板，粘贴 Client ID 并点击连接图标，在弹出的浏览器页面确认授权即可。
+
+所有 Token 仅加密保存在本机 `%APPDATA%\dev.levi.cymic\spotify_byok.json`，不上传至任何外部服务器。
+
+---
+
+## 本地开发与自行构建
+
+### 环境要求
 
 - Node.js 20+
-- Rust 工具链（`rustup`，Windows 默认 MSVC）
-- Visual Studio Build Tools（含 C++ 桌面开发与 Windows SDK）
+- Rust 工具链（`rustup`，Windows MSVC）
+- Visual Studio Build Tools（勾选「使用 C++ 的桌面开发」与 Windows SDK）
+
+### 常用命令
+
+```powershell
+# 安装前端依赖
+npm install
+
+# 仅浏览器 UI 预览（Mock 数据）
+npm run dev
+
+# 启动完整 Windows 桌面开发版
+npm run tauri dev
+
+# 构建 Windows 正式版（输出独立 exe 与 NSIS/MSI 安装包）
+npm run tauri build
+```
 
 ---
 
-## 本地运行
+## 变更日志
 
-### 1. 仅前端浏览器预览（Mock 模式）
-
-```powershell
-npm install
-npm run dev
-```
-
-打开 `http://localhost:1420` 即可调试 UI、动效与材质。
-
-### 2. 启动完整 Windows 桌面悬浮窗
-
-```powershell
-npm install
-npm run tauri dev
-```
-
-### 3. 连接个人 Spotify API（可选，BYOK PKCE）
-
-1. 前往 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) 创建一个 App（仅需个人账号，无需企业主体）。
-2. 在 App 设置中添加 Redirect URI：`http://127.0.0.1:43821/callback`。
-3. 在 Pulse Island 的「播放队列」面板中粘贴你的 Client ID 完成一键 PKCE 授权（凭据仅保存在本机应用配置目录，不上传任何服务器）。
+完整迭代记录见 [CHANGELOG.md](CHANGELOG.md)。

@@ -39,7 +39,7 @@ pub struct LyricsCache {
 impl LyricsCache {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("PulseIsland/0.4.2 (https://github.com/pulse-island)")
+            .user_agent("Cymic/0.1.0 (desktop acoustic companion)")
             .timeout(Duration::from_secs(6))
             .build()
             .unwrap_or_default();

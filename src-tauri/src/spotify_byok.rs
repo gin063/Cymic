@@ -2,16 +2,17 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 const SCOPES: &str =
-    "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+    "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredAuth {
@@ -19,6 +20,8 @@ struct StoredAuth {
     access_token: String,
     refresh_token: String,
     expires_at_unix: u64,
+    #[serde(default)]
+    last_context_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +53,7 @@ pub struct SpotifyExtraState {
     pub artist_id: Option<String>,
     pub album_id: Option<String>,
     pub album_uri: Option<String>,
+    pub context_uri: Option<String>,
     pub shuffle: bool,
     pub repeat_mode: String,
     pub is_liked: bool,
@@ -127,6 +131,21 @@ pub struct PlaylistDetail {
     pub tracks: Vec<QueueTrackItem>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchArtistItem {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub image_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResultPayload {
+    pub tracks: Vec<QueueTrackItem>,
+    pub artists: Vec<SearchArtistItem>,
+    pub albums: Vec<ArtistReleaseItem>,
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -134,10 +153,42 @@ struct TokenResponse {
     expires_in: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PlaylistIndexEntry {
+    snapshot_id: String,
+    uris: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PlaylistSnapshotMeta {
+    id: String,
+    snapshot_id: String,
+    track_count: u32,
+}
+
 pub struct SpotifyByokClient {
     config_path: PathBuf,
-    http: reqwest::Client,
+    index_path: PathBuf,
+    http_inner: Arc<std::sync::RwLock<Option<reqwest::Client>>>,
+    accept_lang: Arc<std::sync::RwLock<String>>,
     auth: Arc<Mutex<StoredAuth>>,
+    last_context_uri: Arc<Mutex<Option<String>>>,
+    context_tracks_cache: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    playlist_snapshots: Arc<Mutex<(u64, Vec<PlaylistSnapshotMeta>)>>,
+    playlist_index: Arc<Mutex<HashMap<String, PlaylistIndexEntry>>>,
+    index_sync_lock: Arc<Mutex<()>>,
+}
+
+fn build_spotify_http(accept_lang: &str) -> reqwest::Client {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Ok(val) = reqwest::header::HeaderValue::from_str(accept_lang) {
+        default_headers.insert(reqwest::header::ACCEPT_LANGUAGE, val);
+    }
+    reqwest::Client::builder()
+        .default_headers(default_headers)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
 }
 
 fn now_unix() -> u64 {
@@ -151,34 +202,82 @@ impl SpotifyByokClient {
     pub fn new(config_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&config_dir);
         let config_path = config_dir.join("spotify_byok.json");
+        let index_path = config_dir.join("playlist_index.json");
         let loaded = std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<StoredAuth>(&s).ok())
             .unwrap_or_default();
-
-        let mut default_headers = reqwest::header::HeaderMap::new();
-        default_headers.insert(
-            reqwest::header::ACCEPT_LANGUAGE,
-            reqwest::header::HeaderValue::from_static("zh-CN,zh-HK;q=0.9,zh;q=0.8"),
-        );
-
-        let http = reqwest::Client::builder()
-            .default_headers(default_headers)
-            .timeout(Duration::from_secs(10))
-            .build()
+        let loaded_index = std::fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, PlaylistIndexEntry>>(&s).ok())
             .unwrap_or_default();
 
+        let initial_last_ctx = loaded.last_context_uri.clone();
+        // Lazy-init reqwest/rustls HTTP client on first API call so app cold-start never blocks on TLS root certs!
         Self {
             config_path,
-            http,
+            index_path,
+            http_inner: Arc::new(std::sync::RwLock::new(None)),
+            accept_lang: Arc::new(std::sync::RwLock::new(
+                "zh-CN,zh-HK;q=0.9,zh;q=0.8".to_string(),
+            )),
             auth: Arc::new(Mutex::new(loaded)),
+            last_context_uri: Arc::new(Mutex::new(initial_last_ctx)),
+            context_tracks_cache: Arc::new(Mutex::new(HashMap::new())),
+            playlist_snapshots: Arc::new(Mutex::new((0, Vec::new()))),
+            playlist_index: Arc::new(Mutex::new(loaded_index)),
+            index_sync_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn set_locale(&self, locale: &str) {
+        let lang = if locale.to_ascii_lowercase().starts_with("en") {
+            "en-US,en;q=0.9"
+        } else {
+            "zh-CN,zh-HK;q=0.9,zh;q=0.8"
+        };
+        if let Ok(mut lg) = self.accept_lang.write() {
+            *lg = lang.to_string();
+        }
+        if let Ok(mut guard) = self.http_inner.write() {
+            // Reset lazily so the next call rebuilds with the new Accept-Language header
+            *guard = None;
+        }
+    }
+
+    fn client(&self) -> reqwest::Client {
+        if let Ok(guard) = self.http_inner.read() {
+            if let Some(ref c) = *guard {
+                return c.clone();
+            }
+        }
+        let lang = self
+            .accept_lang
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "zh-CN,zh-HK;q=0.9,zh;q=0.8".to_string());
+        let built = build_spotify_http(&lang);
+        if let Ok(mut guard) = self.http_inner.write() {
+            *guard = Some(built.clone());
+        }
+        built
     }
 
     async fn save(&self, auth: &StoredAuth) {
         if let Ok(json) = serde_json::to_string_pretty(auth) {
             let _ = std::fs::write(&self.config_path, json);
         }
+    }
+
+    async fn save_playlist_index(&self) {
+        let snapshot = self.playlist_index.lock().await.clone();
+        let path = self.index_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let _ = std::fs::write(path, json);
+            }
+        })
+        .await;
     }
 
     pub async fn status(&self) -> ByokStatus {
@@ -198,8 +297,15 @@ impl SpotifyByokClient {
             access_token: String::new(),
             refresh_token: String::new(),
             expires_at_unix: 0,
+            last_context_uri: None,
         };
         self.save(&guard).await;
+        drop(guard);
+        self.playlist_snapshots.lock().await.1.clear();
+        self.playlist_snapshots.lock().await.0 = 0;
+        self.playlist_index.lock().await.clear();
+        let _ = std::fs::remove_file(&self.index_path);
+        let guard = self.auth.lock().await;
         ByokStatus {
             connected: false,
             client_id: guard.client_id.clone(),
@@ -239,7 +345,7 @@ impl SpotifyByokClient {
             .map_err(|_| "等待 Spotify 授权超时，请重试".to_string())??;
 
         let resp = self
-            .http
+            .client()
             .post("https://accounts.spotify.com/api/token")
             .form(&[
                 ("client_id", client_id.as_str()),
@@ -263,11 +369,13 @@ impl SpotifyByokClient {
             .map_err(|e| format!("解析 Token 失败: {}", e))?;
 
         let mut guard = self.auth.lock().await;
+        let prev_ctx = guard.last_context_uri.clone();
         *guard = StoredAuth {
             client_id: client_id.clone(),
             access_token: token.access_token,
             refresh_token: token.refresh_token.unwrap_or_default(),
             expires_at_unix: now_unix() + token.expires_in.saturating_sub(60),
+            last_context_uri: prev_ctx,
         };
         self.save(&guard).await;
 
@@ -295,7 +403,7 @@ impl SpotifyByokClient {
         }
 
         let resp = self
-            .http
+            .client()
             .post("https://accounts.spotify.com/api/token")
             .form(&[
                 ("client_id", guard.client_id.as_str()),
@@ -338,7 +446,7 @@ impl SpotifyByokClient {
             if active { "true" } else { "false" }
         );
         let resp = self
-            .http
+            .client()
             .put(&url)
             .bearer_auth(token)
             .header("Content-Length", "0")
@@ -364,7 +472,7 @@ impl SpotifyByokClient {
             valid_mode
         );
         let resp = self
-            .http
+            .client()
             .put(&url)
             .bearer_auth(token)
             .header("Content-Length", "0")
@@ -381,7 +489,7 @@ impl SpotifyByokClient {
     pub async fn get_extra_state(&self) -> Result<SpotifyExtraState, String> {
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .get("https://api.spotify.com/v1/me/player")
             .bearer_auth(&token)
             .send()
@@ -396,6 +504,7 @@ impl SpotifyByokClient {
                 artist_id: None,
                 album_id: None,
                 album_uri: None,
+                context_uri: None,
                 shuffle: false,
                 repeat_mode: "off".to_string(),
                 is_liked: false,
@@ -450,11 +559,22 @@ impl SpotifyByokClient {
             .and_then(|a| a.get("uri"))
             .and_then(|u| u.as_str())
             .map(|s| s.to_string());
+        let context_uri = val
+            .get("context")
+            .and_then(|c| c.get("uri"))
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string());
+
+        if let Some(ref ctx) = context_uri {
+            if ctx.starts_with("spotify:playlist:") || ctx.starts_with("spotify:album:") {
+                self.persist_last_context(ctx).await;
+            }
+        }
 
         let mut is_liked = false;
         if let Some(ref tid) = track_id {
             if let Ok(r) = self
-                .http
+                .client()
                 .get(format!(
                     "https://api.spotify.com/v1/me/tracks/contains?ids={}",
                     tid
@@ -476,6 +596,7 @@ impl SpotifyByokClient {
             artist_id,
             album_id,
             album_uri,
+            context_uri,
             shuffle,
             repeat_mode,
             is_liked,
@@ -486,9 +607,9 @@ impl SpotifyByokClient {
         let token = self.valid_access_token().await?;
         let url = format!("https://api.spotify.com/v1/me/tracks?ids={}", track_id);
         let req = if like {
-            self.http.put(&url)
+            self.client().put(&url)
         } else {
-            self.http.delete(&url)
+            self.client().delete(&url)
         };
         let resp = req
             .bearer_auth(token)
@@ -506,7 +627,7 @@ impl SpotifyByokClient {
     pub async fn get_queue(&self) -> Result<Vec<QueueTrackItem>, String> {
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .get("https://api.spotify.com/v1/me/player/queue")
             .bearer_auth(token)
             .send()
@@ -601,24 +722,28 @@ impl SpotifyByokClient {
     }
 
     pub async fn play_uris(&self, uris: Vec<String>) -> Result<(), String> {
-        let valid: Vec<String> = uris.into_iter().filter(|u| !u.is_empty()).take(25).collect();
+        self.play_uris_at_position(uris, None).await
+    }
+
+    pub async fn play_uris_at_position(
+        &self,
+        uris: Vec<String>,
+        position_ms: Option<u64>,
+    ) -> Result<(), String> {
+        let valid: Vec<String> = uris
+            .into_iter()
+            .filter(|u| !u.trim().is_empty() && !u.starts_with("spotify:local:"))
+            .take(75)
+            .collect();
         if valid.is_empty() {
             return Err("缺少可播放的曲目 URI".to_string());
         }
-        let token = self.valid_access_token().await?;
-        let resp = self
-            .http
-            .put("https://api.spotify.com/v1/me/player/play")
-            .bearer_auth(token)
-            .json(&serde_json::json!({ "uris": valid }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() || resp.status().as_u16() == 204 {
-            Ok(())
-        } else {
-            Err(format!("切换曲目失败 ({})", resp.status()))
+        let mut body = serde_json::json!({ "uris": valid });
+        if let Some(pos_ms) = position_ms.filter(|&ms| ms > 0) {
+            body["position_ms"] = serde_json::json!(pos_ms);
         }
+        self.put_play_with_auto_wake(Some(&body), "切换曲目失败")
+            .await
     }
 
     pub async fn play_context(
@@ -626,11 +751,17 @@ impl SpotifyByokClient {
         context_uri: String,
         offset_position: Option<u32>,
         offset_uri: Option<String>,
+        shuffle: Option<bool>,
     ) -> Result<(), String> {
         if context_uri.trim().is_empty() {
             return Err("缺少上下文 URI".to_string());
         }
-        let token = self.valid_access_token().await?;
+        if context_uri.starts_with("spotify:playlist:")
+            || context_uri.starts_with("spotify:album:")
+            || context_uri == "spotify:collection:tracks"
+        {
+            self.persist_last_context(&context_uri).await;
+        }
 
         let clean_uri = offset_uri
             .as_deref()
@@ -643,9 +774,53 @@ impl SpotifyByokClient {
         // Spotify Web API CANNOT start local files (`spotify:local:...`).
         // Sending offset.position for a local file silently skips/mis-indexes into a wrong cloud track!
         if is_local_uri {
-            return Err(
-                "Spotify API 不支持远程播放本地导入曲目，请在 Spotify 客户端中直接播放".to_string(),
-            );
+            return Err("本地曲目请在 Spotify 中播放".to_string());
+        }
+
+        // Liked Songs (`spotify:collection:tracks`): Spotify Web API does not accept it as `context_uri`,
+        // so play a 75-track batch directly from cached newest-first Liked Songs (sequential or shuffled).
+        if context_uri == "spotify:collection:tracks" {
+            let pool = self.get_context_cloud_uris(&context_uri).await;
+            if !pool.is_empty() {
+                let want_shuffle = shuffle.unwrap_or(false);
+                let ordered = if want_shuffle {
+                    let seed = clean_uri
+                        .map(|u| vec![u.to_string()])
+                        .unwrap_or_default();
+                    Self::extend_uris_from_pool(seed, &pool, true, 75)
+                } else {
+                    let start_idx = clean_uri
+                        .and_then(|u| pool.iter().position(|p| p == u))
+                        .unwrap_or(0);
+                    let mut seq = Vec::with_capacity(75);
+                    for step in 0..pool.len().min(75) {
+                        seq.push(pool[(start_idx + step) % pool.len()].clone());
+                    }
+                    seq
+                };
+                if !ordered.is_empty() {
+                    return self.play_uris(ordered).await;
+                }
+            }
+            return Err("已点赞中暂无可播曲目".to_string());
+        }
+
+        // Sequential playback on a playlist: follow our newest-added-first (`added_at DESC`) order
+        // instead of Spotify Web API's raw oldest-first `context_uri` order!
+        if !shuffle.unwrap_or(false) && context_uri.starts_with("spotify:playlist:") {
+            let pool = self.get_context_cloud_uris(&context_uri).await;
+            if !pool.is_empty() {
+                let start_idx = clean_uri
+                    .and_then(|u| pool.iter().position(|p| p == u))
+                    .unwrap_or(0);
+                let mut ordered: Vec<String> = Vec::with_capacity(75);
+                for step in 0..pool.len().min(75) {
+                    ordered.push(pool[(start_idx + step) % pool.len()].clone());
+                }
+                if !ordered.is_empty() {
+                    return self.play_uris(ordered).await;
+                }
+            }
         }
 
         // Prefer offset.uri for cloud tracks: immune to sorting, local files, or unavailable items!
@@ -663,19 +838,444 @@ impl SpotifyByokClient {
             serde_json::json!({ "context_uri": context_uri })
         };
 
+        self.put_play_with_auto_wake(Some(&body), "播放上下文失败")
+            .await?;
+        // Ensure Spotify Desktop restores native shuffle if the user had logical shuffle ON
+        // from a prior managed `uris` batch!
+        if shuffle == Some(true) {
+            let _ = self.set_shuffle(true).await;
+        }
+        Ok(())
+    }
+
+    pub async fn play_context_at_position(
+        &self,
+        context_uri: String,
+        offset_uri: Option<String>,
+        position_ms: Option<u64>,
+    ) -> Result<(), String> {
+        let ctx = context_uri.trim();
+        if ctx.is_empty()
+            || !(ctx.starts_with("spotify:playlist:")
+                || ctx.starts_with("spotify:album:")
+                || ctx.starts_with("spotify:artist:"))
+        {
+            return Err("不支持的上下文 URI".to_string());
+        }
+        let mut body = serde_json::json!({ "context_uri": ctx });
+        if let Some(u) = offset_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+        {
+            body["offset"] = serde_json::json!({ "uri": u });
+        }
+        if let Some(pos_ms) = position_ms.filter(|&ms| ms > 0) {
+            body["position_ms"] = serde_json::json!(pos_ms);
+        }
+        self.put_play_with_auto_wake(Some(&body), "恢复歌单上下文失败")
+            .await
+    }
+
+    async fn skip_next_once(&self, token: &str) -> Result<(), String> {
         let resp = self
-            .http
-            .put("https://api.spotify.com/v1/me/player/play")
+            .client()
+            .post("https://api.spotify.com/v1/me/player/next")
             .bearer_auth(token)
-            .json(&body)
+            .header("Content-Length", "0")
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        if resp.status().is_success() || resp.status().as_u16() == 204 {
+        if resp.status().is_success() {
             Ok(())
         } else {
-            Err(format!("播放上下文失败 ({})", resp.status()))
+            Err(format!("跳过曲目失败 ({})", resp.status()))
         }
+    }
+
+    async fn persist_last_context(&self, ctx: &str) {
+        let mut mem = self.last_context_uri.lock().await;
+        if mem.as_deref() == Some(ctx) {
+            return;
+        }
+        *mem = Some(ctx.to_string());
+        drop(mem);
+
+        let mut auth = self.auth.lock().await;
+        if auth.last_context_uri.as_deref() != Some(ctx) {
+            auth.last_context_uri = Some(ctx.to_string());
+            self.save(&auth).await;
+        }
+    }
+
+    async fn remember_context(&self, ctx: &Option<String>) -> Option<String> {
+        if let Some(c) = ctx.as_deref().map(str::trim).filter(|s| {
+            s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:")
+        }) {
+            self.persist_last_context(c).await;
+            return Some(c.to_string());
+        }
+        self.last_context_uri.lock().await.clone()
+    }
+
+    /// Cached cloud track URIs for the active playlist/album (0ms hit after first fetch).
+    /// Reuses `get_playlist_detail` (Spotify 2026 `/items` + `/tracks` fallback, sorted newest-added-first!)
+    /// and `get_album_detail` so it NEVER fails on Spotify Dev Mode's deprecated `/tracks` endpoint!
+    async fn get_context_cloud_uris(&self, context_uri: &str) -> Vec<String> {
+        {
+            let cache = self.context_tracks_cache.lock().await;
+            if let Some(hit) = cache.get(context_uri) {
+                if !hit.is_empty() {
+                    return hit.clone();
+                }
+            }
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        if context_uri == "spotify:collection:tracks" {
+            if let Ok(detail) = self.get_playlist_detail("__liked__".to_string()).await {
+                out = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+                    .map(|t| t.uri)
+                    .collect();
+            }
+        } else if let Some(pl_id) = context_uri.strip_prefix("spotify:playlist:") {
+            if let Ok(detail) = self.get_playlist_detail(pl_id.to_string()).await {
+                out = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+                    .map(|t| t.uri)
+                    .collect();
+            }
+        } else if let Some(alb_id) = context_uri.strip_prefix("spotify:album:") {
+            if let Ok(detail) = self.get_album_detail(alb_id.to_string()).await {
+                out = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+                    .map(|t| t.uri)
+                    .collect();
+            }
+        }
+
+        if !out.is_empty() {
+            let mut cache = self.context_tracks_cache.lock().await;
+            if cache.len() > 16 {
+                cache.clear();
+            }
+            cache.insert(context_uri.to_string(), out.clone());
+        }
+        out
+    }
+
+    fn extend_uris_from_pool(
+        base_uris: Vec<String>,
+        pool: &[String],
+        shuffle: bool,
+        cap: usize,
+    ) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+
+        for u in base_uris {
+            if !u.trim().is_empty() && !u.starts_with("spotify:local:") && seen.insert(u.clone()) {
+                out.push(u);
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+
+        if pool.is_empty() || out.len() >= cap {
+            return out;
+        }
+
+        if shuffle {
+            let mut candidates: Vec<String> = pool
+                .iter()
+                .filter(|u| !seen.contains(*u))
+                .cloned()
+                .collect();
+            // Fisher-Yates shuffle using rand::thread_rng / OsRng via RngCore
+            let mut rng = rand::thread_rng();
+            for i in (1..candidates.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                candidates.swap(i, j);
+            }
+            for u in candidates {
+                if seen.insert(u.clone()) {
+                    out.push(u);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Sequential continuation: find the tail track in pool and continue smoothly (with wrap-around)
+            let anchor_idx = out
+                .last()
+                .and_then(|last_u| pool.iter().position(|p| p == last_u))
+                .map(|i| (i + 1) % pool.len())
+                .unwrap_or(0);
+            for step in 0..pool.len() {
+                let u = &pool[(anchor_idx + step) % pool.len()];
+                if seen.insert(u.clone()) {
+                    out.push(u.clone());
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Option B+ — Instant, order-preserving Play Queue jump WITH same-playlist tail extension:
+    /// - Index 0 (the immediate next track): single 1-hop `POST /me/player/next` -> instant,
+    ///   zero re-shuffle, keeps full playlist context AND handles local files.
+    /// - Index >= 1 (jumping over tracks): single 1-hop `PUT /me/player/play { uris }` starting
+    ///   with exact remaining visible queue tracks + extended tracks ONLY from the SAME active
+    ///   playlist/album (up to 75 total) — NEVER pulls from Liked Songs or another playlist,
+    ///   and NEVER pollutes Spotify's persistent User Queue (`POST /me/player/queue`)!
+    pub async fn play_queue_track_preserving_context(
+        &self,
+        queue_index: Option<usize>,
+        context_uri: Option<String>,
+        target_uri: Option<String>,
+        target_title: Option<String>,
+        fallback_uris: Vec<String>,
+        shuffle: Option<bool>,
+    ) -> Result<(), String> {
+        let effective_ctx = self.remember_context(&context_uri).await;
+
+        let target_uri_clean = target_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let target_title_clean = target_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        // Fast 1-hop path for the immediate next track (index 0): preserves full context & exact queue
+        if queue_index == Some(0) {
+            if let Ok(live_queue) = self.get_queue().await {
+                if let Some(first) = live_queue.first() {
+                    let uri_match = target_uri_clean
+                        .as_deref()
+                        .is_some_and(|u| !first.uri.is_empty() && first.uri == u);
+                    let title_match = target_title_clean
+                        .as_deref()
+                        .is_some_and(|t| !first.title.is_empty() && first.title == t);
+                    if uri_match || title_match {
+                        let token = self.valid_access_token().await?;
+                        return self.skip_next_once(&token).await;
+                    }
+                }
+            }
+        }
+
+        // Guard: Spotify Web API cannot directly start a local file via `PUT /play { uris }`
+        if target_uri_clean
+            .as_deref()
+            .is_some_and(|u| u.starts_with("spotify:local:"))
+        {
+            return Err(
+                "Spotify API 不支持远程直跳本地导入曲目，请在 Spotify 客户端中直接播放"
+                    .to_string(),
+            );
+        }
+
+        // Extend ONLY from the SAME active/remembered playlist or album (NEVER cross playlists!)
+        let pool = if let Some(ref ctx) = effective_ctx {
+            self.get_context_cloud_uris(ctx).await
+        } else {
+            Vec::new()
+        };
+        let extended = Self::extend_uris_from_pool(
+            fallback_uris,
+            &pool,
+            shuffle.unwrap_or(false),
+            75,
+        );
+
+        // Instant single-request jump preserving exact visible queue order + same-playlist continuation
+        self.play_uris(extended).await
+    }
+
+    /// Continue within the SAME remembered playlist/album when reaching an empty queue
+    /// (clicking Next, clicking Prev at <=5s, or reaching the end of the final track).
+    /// Strictly stays inside the same playlist in newest-added-first order (sequential) or
+    /// freshly shuffled (shuffle mode), NEVER calls `POST /me/player/queue`!
+    pub async fn replenish_queue_or_continue(
+        &self,
+        current_track_uri: Option<String>,
+        _artist_id: Option<String>,
+        shuffle: bool,
+        advance_now: bool,
+        direction: Option<String>,
+    ) -> Result<bool, String> {
+        if !advance_now {
+            return Ok(false);
+        }
+
+        let Some(effective_ctx) = self.last_context_uri.lock().await.clone() else {
+            return Ok(false);
+        };
+        let pool = self.get_context_cloud_uris(&effective_ctx).await;
+        if pool.is_empty() {
+            return Ok(false);
+        }
+
+        let current_clean = current_track_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let is_prev = direction.as_deref() == Some("prev");
+
+        let next_batch: Vec<String> = if shuffle {
+            let base = current_clean.clone().into_iter().collect::<Vec<_>>();
+            let mut batch = Self::extend_uris_from_pool(base, &pool, true, 75);
+            if let Some(ref cur) = current_clean {
+                if batch.first().is_some_and(|u| u == cur) {
+                    batch.remove(0);
+                }
+            }
+            batch
+        } else {
+            // Strict newest-added-first sequential wrap-around (forward for Next, backward 1 step for Prev)
+            let cur_pos = current_clean
+                .as_deref()
+                .and_then(|u| pool.iter().position(|p| p == u));
+            let start_idx = match cur_pos {
+                Some(idx) if is_prev => (idx + pool.len() - 1) % pool.len(),
+                Some(idx) => (idx + 1) % pool.len(),
+                None => 0,
+            };
+            let mut batch = Vec::with_capacity(pool.len().min(75));
+            for step in 0..pool.len().min(75) {
+                batch.push(pool[(start_idx + step) % pool.len()].clone());
+            }
+            batch
+        };
+
+        if next_batch.is_empty() {
+            return Ok(false);
+        }
+
+        self.play_uris(next_batch).await?;
+        Ok(true)
+    }
+
+    pub async fn resume_with_auto_wake(&self) -> Result<(), String> {
+        self.put_play_with_auto_wake(None, "恢复播放失败").await
+    }
+
+    async fn pick_best_device_id(&self) -> Option<String> {
+        let devices = self.get_devices().await.ok()?;
+        devices
+            .iter()
+            .find(|d| d.is_active)
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.device_type.eq_ignore_ascii_case("computer"))
+            })
+            .or_else(|| devices.first())
+            .map(|d| d.id.clone())
+    }
+
+    async fn send_play_request(
+        &self,
+        token: &str,
+        device_id: Option<&str>,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::StatusCode, String> {
+        let url = match device_id {
+            Some(id) => format!(
+                "https://api.spotify.com/v1/me/player/play?device_id={}",
+                urlencoding::encode(id)
+            ),
+            None => "https://api.spotify.com/v1/me/player/play".to_string(),
+        };
+        let req = self.client().put(&url).bearer_auth(token);
+        let req = match body {
+            Some(b) => req.json(b),
+            None => req.header("Content-Length", "0"),
+        };
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        Ok(resp.status())
+    }
+
+    /// Execute `/v1/me/player/play`. If Spotify reports 404 (no active device), automatically:
+    /// 1. Target an idle online device if one exists;
+    /// 2. Otherwise silently launch local `Spotify.exe --minimized` (single-instance safe),
+    ///    wait for Connect registration, and start playback without popping up the Spotify window.
+    async fn put_play_with_auto_wake(
+        &self,
+        body: Option<&serde_json::Value>,
+        err_prefix: &str,
+    ) -> Result<(), String> {
+        let token = self.valid_access_token().await?;
+
+        let status = self.send_play_request(&token, None, body).await?;
+        if status.is_success() || status.as_u16() == 204 {
+            return Ok(());
+        }
+        if status.as_u16() != 404 {
+            return Err(format!("{} ({})", err_prefix, status));
+        }
+
+        // 404: No active device. Check if an idle device is already online first.
+        let mut target_dev = self.pick_best_device_id().await;
+
+        if target_dev.is_none() {
+            // Silently launch local Spotify Desktop minimized (only if process isn't already running)
+            if !is_spotify_process_running() {
+                launch_spotify_minimized()?;
+            }
+
+            // Wait up to 10s for local Spotify Desktop to register with Spotify Connect
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(dev_id) = self.pick_best_device_id().await {
+                    target_dev = Some(dev_id);
+                    break;
+                }
+            }
+        }
+
+        let Some(dev_id) = target_dev else {
+            return Err("已后台唤醒 Spotify，但暂未检测到在线播放设备，请稍候再试".to_string());
+        };
+
+        // Brief settle window on fresh cold launch, with 1 retry if Spotify audio engine is warming up
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let retry_status = self
+                .send_play_request(&token, Some(&dev_id), body)
+                .await?;
+            if retry_status.is_success() || retry_status.as_u16() == 204 {
+                return Ok(());
+            }
+            if retry_status.as_u16() != 404 && retry_status.as_u16() != 502 {
+                return Err(format!("{} ({})", err_prefix, retry_status));
+            }
+        }
+
+        Err(format!("{} (设备已上线但尚未就绪，请重试一次)", err_prefix))
     }
 
     pub async fn get_artist_detail(
@@ -685,14 +1285,51 @@ impl SpotifyByokClient {
     ) -> Result<ArtistDetail, String> {
         let token = self.valid_access_token().await?;
 
-        // 1. Core artist profile
+        let artist_url = format!("https://api.spotify.com/v1/artists/{}", artist_id);
+        let albums_url = format!(
+            "https://api.spotify.com/v1/artists/{}/albums?include_groups=album,single&limit=8",
+            artist_id
+        );
+        let clean_hint = artist_name_hint.trim().to_string();
+        let search_url = if !clean_hint.is_empty() {
+            let query = format!("artist:\"{}\"", clean_hint);
+            Some(format!(
+                "https://api.spotify.com/v1/search?q={}&type=track&limit=8",
+                urlencoding::encode(&query)
+            ))
+        } else {
+            None
+        };
+
+        // Fire all 3 requests concurrently (skips deprecated 2026 /top-tracks 403 hop -> ~3-4x faster!)
+        let http_albums = self.client();
+        let tok_albums = token.clone();
+        let albums_handle = tokio::spawn(async move {
+            http_albums.get(&albums_url).bearer_auth(&tok_albums).send().await
+        });
+
+        let http_search = self.client();
+        let tok_search = token.clone();
+        let search_handle = tokio::spawn(async move {
+            if let Some(url) = search_url {
+                http_search.get(&url).bearer_auth(&tok_search).send().await.ok()
+            } else {
+                None
+            }
+        });
+
         let artist_resp = self
-            .http
-            .get(format!("https://api.spotify.com/v1/artists/{}", artist_id))
+            .client()
+            .get(&artist_url)
             .bearer_auth(&token)
             .send()
             .await
             .map_err(|e| e.to_string())?;
+        let albums_res = albums_handle
+            .await
+            .map_err(|e| e.to_string())?;
+        let search_opt = search_handle.await.ok().flatten();
+
         if !artist_resp.status().is_success() {
             return Err(format!("读取歌手信息失败 ({})", artist_resp.status()));
         }
@@ -726,36 +1363,32 @@ impl SpotifyByokClient {
             })
             .unwrap_or_default();
 
-        // 2. Top tracks (try /top-tracks first; fall back to /search if 2026 Dev Mode restricts top-tracks)
+        // Parse parallel search top tracks (using compact 64px thumbnails for instant list paint)
         let mut top_tracks: Vec<QueueTrackItem> = Vec::new();
-        if let Ok(tt_resp) = self
-            .http
-            .get(format!(
-                "https://api.spotify.com/v1/artists/{}/top-tracks",
-                artist_id
-            ))
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            if tt_resp.status().is_success() {
-                if let Ok(tt_val) = tt_resp.json::<serde_json::Value>().await {
-                    if let Some(arr) = tt_val.get("tracks").and_then(|t| t.as_array()) {
+        if let Some(s_resp) = search_opt {
+            if s_resp.status().is_success() {
+                if let Ok(s_val) = s_resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = s_val
+                        .get("tracks")
+                        .and_then(|t| t.get("items"))
+                        .and_then(|i| i.as_array())
+                    {
                         for item in arr.iter().take(8) {
-                            top_tracks.push(parse_track_item(item));
+                            top_tracks.push(parse_track_item_compact(item));
                         }
                     }
                 }
             }
         }
 
-        if top_tracks.is_empty() && !name.is_empty() {
+        // Fallback search only if artist_name_hint was empty or differed from canonical name
+        if top_tracks.is_empty() && !name.is_empty() && name != clean_hint {
             let query = format!("artist:\"{}\"", name);
-            let search_url = format!(
+            let url = format!(
                 "https://api.spotify.com/v1/search?q={}&type=track&limit=8",
                 urlencoding::encode(&query)
             );
-            if let Ok(s_resp) = self.http.get(&search_url).bearer_auth(&token).send().await {
+            if let Ok(s_resp) = self.client().get(&url).bearer_auth(&token).send().await {
                 if s_resp.status().is_success() {
                     if let Ok(s_val) = s_resp.json::<serde_json::Value>().await {
                         if let Some(arr) = s_val
@@ -764,7 +1397,7 @@ impl SpotifyByokClient {
                             .and_then(|i| i.as_array())
                         {
                             for item in arr.iter().take(8) {
-                                top_tracks.push(parse_track_item(item));
+                                top_tracks.push(parse_track_item_compact(item));
                             }
                         }
                     }
@@ -772,18 +1405,9 @@ impl SpotifyByokClient {
             }
         }
 
-        // 3. Recent albums & singles
+        // Parse parallel albums & singles
         let mut releases: Vec<ArtistReleaseItem> = Vec::new();
-        if let Ok(rel_resp) = self
-            .http
-            .get(format!(
-                "https://api.spotify.com/v1/artists/{}/albums?include_groups=album,single&limit=8",
-                artist_id
-            ))
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
+        if let Ok(rel_resp) = albums_res {
             if rel_resp.status().is_success() {
                 if let Ok(rel_val) = rel_resp.json::<serde_json::Value>().await {
                     if let Some(arr) = rel_val.get("items").and_then(|i| i.as_array()) {
@@ -849,7 +1473,7 @@ impl SpotifyByokClient {
     pub async fn get_album_detail(&self, album_id: String) -> Result<AlbumDetail, String> {
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .get(format!("https://api.spotify.com/v1/albums/{}", album_id))
             .bearer_auth(&token)
             .send()
@@ -963,7 +1587,26 @@ impl SpotifyByokClient {
 
     pub async fn get_user_playlists(&self) -> Result<Vec<PlaylistItem>, String> {
         let token = self.valid_access_token().await?;
+
+        // Concurrently fetch Liked Songs total count (`GET /v1/me/tracks?limit=1`) so we can pin "我喜欢" at top
+        let http_liked = self.client();
+        let tok_liked = token.clone();
+        let liked_handle = tokio::spawn(async move {
+            let resp = http_liked
+                .get("https://api.spotify.com/v1/me/tracks?limit=1")
+                .bearer_auth(&tok_liked)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let val: serde_json::Value = resp.json().await.ok()?;
+            val.get("total").and_then(|v| v.as_u64()).map(|n| n as u32)
+        });
+
         let mut out = Vec::new();
+        let mut snapshots = Vec::new();
         let mut next_url = Some("https://api.spotify.com/v1/me/playlists?limit=50".to_string());
         let mut pages = 0u32;
 
@@ -974,7 +1617,7 @@ impl SpotifyByokClient {
             pages += 1;
 
             let resp = self
-                .http
+                .client()
                 .get(&url)
                 .bearer_auth(&token)
                 .send()
@@ -1030,6 +1673,16 @@ impl SpotifyByokClient {
                         .and_then(|u| u.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let snapshot_id = item
+                        .get("snapshot_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    snapshots.push(PlaylistSnapshotMeta {
+                        id: id.clone(),
+                        snapshot_id,
+                        track_count,
+                    });
                     out.push(PlaylistItem {
                         id,
                         uri,
@@ -1047,6 +1700,34 @@ impl SpotifyByokClient {
                 .map(|s| s.to_string());
         }
 
+        {
+            let mut snap_guard = self.playlist_snapshots.lock().await;
+            *snap_guard = (now_unix(), snapshots);
+        }
+
+        if let Ok(Some(liked_total)) = liked_handle.await {
+            let is_zh = self
+                .accept_lang
+                .read()
+                .map(|g| g.to_ascii_lowercase().starts_with("zh"))
+                .unwrap_or(true);
+            out.insert(
+                0,
+                PlaylistItem {
+                    id: "__liked__".to_string(),
+                    uri: "spotify:collection:tracks".to_string(),
+                    name: if is_zh {
+                        "已点赞".to_string()
+                    } else {
+                        "Liked".to_string()
+                    },
+                    owner: "Spotify".to_string(),
+                    track_count: liked_total,
+                    cover_url: String::new(),
+                },
+            );
+        }
+
         Ok(out)
     }
 
@@ -1058,13 +1739,32 @@ impl SpotifyByokClient {
         known_total: u32,
     ) -> Result<Vec<QueueTrackItem>, String> {
         let token = self.valid_access_token().await?;
+        if playlist_id == "__liked__" {
+            let resp = self
+                .client()
+                .get("https://api.spotify.com/v1/me/tracks?limit=50&offset=0")
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    let tracks = extract_playlist_entries(
+                        val.get("items").and_then(|i| i.as_array()),
+                        0,
+                    );
+                    return Ok(tracks);
+                }
+            }
+            return Ok(Vec::new());
+        }
         let offset = (known_total as usize).saturating_sub(100);
         for kind in ["items", "tracks"] {
             let url = format!(
                 "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset={}",
                 playlist_id, kind, offset
             );
-            if let Ok(r) = self.http.get(&url).bearer_auth(&token).send().await {
+            if let Ok(r) = self.client().get(&url).bearer_auth(&token).send().await {
                 if r.status().is_success() {
                     if let Ok(page) = r.json::<serde_json::Value>().await {
                         let arr = page.get("items").and_then(|i| i.as_array());
@@ -1087,9 +1787,13 @@ impl SpotifyByokClient {
     pub async fn get_playlist_detail(&self, playlist_id: String) -> Result<PlaylistDetail, String> {
         let token = self.valid_access_token().await?;
 
+        if playlist_id == "__liked__" {
+            return self.get_liked_songs_detail(&token).await;
+        }
+
         // 1. Fetch playlist metadata + first embedded page
         let meta_resp = self
-            .http
+            .client()
             .get(format!("https://api.spotify.com/v1/playlists/{}", playlist_id))
             .bearer_auth(&token)
             .send()
@@ -1165,7 +1869,7 @@ impl SpotifyByokClient {
                     "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset=0",
                     playlist_id, kind
                 );
-                if let Ok(r) = self.http.get(&url).bearer_auth(&token).send().await {
+                if let Ok(r) = self.client().get(&url).bearer_auth(&token).send().await {
                     if r.status().is_success() {
                         if let Ok(page) = r.json::<serde_json::Value>().await {
                             let arr = page.get("items").and_then(|i| i.as_array());
@@ -1201,7 +1905,7 @@ impl SpotifyByokClient {
             for chunk in offsets.chunks(8) {
                 let mut set = tokio::task::JoinSet::new();
                 for &page_offset in chunk {
-                    let http = self.http.clone();
+                    let http = self.client();
                     let tok = token.clone();
                     let pid = playlist_id.clone();
                     let kind = endpoint_kind.to_string();
@@ -1234,6 +1938,41 @@ impl SpotifyByokClient {
                 .then_with(|| b.playlist_position.cmp(&a.playlist_position))
         });
 
+        // Pre-warm newest-first cloud URI cache so instant sequential playback / queue extension takes 0ms!
+        let cloud_uris: Vec<String> = tracks
+            .iter()
+            .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+            .map(|t| t.uri.clone())
+            .collect();
+        if !cloud_uris.is_empty() {
+            let mut cache = self.context_tracks_cache.lock().await;
+            if cache.len() > 16 {
+                cache.clear();
+            }
+            cache.insert(uri.clone(), cloud_uris.clone());
+        }
+
+        // Also update the persistent membership index for free whenever a playlist detail is loaded
+        let detail_snapshot_id = val
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !detail_snapshot_id.is_empty() {
+            let uri_set: HashSet<String> = cloud_uris.into_iter().collect();
+            {
+                let mut idx = self.playlist_index.lock().await;
+                idx.insert(
+                    playlist_id.clone(),
+                    PlaylistIndexEntry {
+                        snapshot_id: detail_snapshot_id,
+                        uris: uri_set,
+                    },
+                );
+            }
+            self.save_playlist_index().await;
+        }
+
         Ok(PlaylistDetail {
             id: playlist_id,
             uri,
@@ -1247,7 +1986,7 @@ impl SpotifyByokClient {
     pub async fn get_devices(&self) -> Result<Vec<DeviceItem>, String> {
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .get("https://api.spotify.com/v1/me/player/devices")
             .bearer_auth(&token)
             .send()
@@ -1304,7 +2043,7 @@ impl SpotifyByokClient {
         }
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .put("https://api.spotify.com/v1/me/player")
             .bearer_auth(&token)
             .json(&serde_json::json!({
@@ -1334,7 +2073,7 @@ impl SpotifyByokClient {
         }
         let token = self.valid_access_token().await?;
         let resp = self
-            .http
+            .client()
             .post("https://api.spotify.com/v1/me/playlists")
             .bearer_auth(&token)
             .json(&serde_json::json!({
@@ -1372,10 +2111,35 @@ impl SpotifyByokClient {
             .to_string();
 
         let mut track_count = 0u32;
+        let mut initial_set: HashSet<String> = HashSet::new();
         if let Some(t_uri) = initial_track_uri.filter(|u| !u.trim().is_empty()) {
-            if self.add_to_playlist(id.clone(), t_uri).await.is_ok() {
+            if self.add_to_playlist(id.clone(), t_uri.clone()).await.is_ok() {
                 track_count = 1;
+                initial_set.insert(t_uri);
             }
+        }
+        let created_snap = val
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !id.is_empty() {
+            let mut idx = self.playlist_index.lock().await;
+            idx.entry(id.clone())
+                .and_modify(|e| {
+                    for u in &initial_set {
+                        e.uris.insert(u.clone());
+                    }
+                    if e.snapshot_id.is_empty() && !created_snap.is_empty() {
+                        e.snapshot_id = created_snap.clone();
+                    }
+                })
+                .or_insert(PlaylistIndexEntry {
+                    snapshot_id: created_snap,
+                    uris: initial_set,
+                });
+            drop(idx);
+            self.save_playlist_index().await;
         }
 
         Ok(PlaylistItem {
@@ -1407,7 +2171,7 @@ impl SpotifyByokClient {
                 playlist_id, suffix
             );
             let resp = self
-                .http
+                .client()
                 .post(&url)
                 .bearer_auth(&token)
                 .json(&body)
@@ -1416,6 +2180,32 @@ impl SpotifyByokClient {
                 .map_err(|e| e.to_string())?;
             last_status = resp.status();
             if last_status.is_success() {
+                let new_snap = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("snapshot_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
+                {
+                    let mut cache = self.context_tracks_cache.lock().await;
+                    cache.remove(&format!("spotify:playlist:{}", playlist_id));
+                }
+                {
+                    let mut idx = self.playlist_index.lock().await;
+                    if let Some(entry) = idx.get_mut(&playlist_id) {
+                        entry.uris.insert(track_uri.clone());
+                        if let Some(ref snap) = new_snap {
+                            entry.snapshot_id = snap.clone();
+                        }
+                    }
+                }
+                if let Some(ref snap) = new_snap {
+                    let mut snaps = self.playlist_snapshots.lock().await;
+                    if let Some(meta) = snaps.1.iter_mut().find(|m| m.id == playlist_id) {
+                        meta.snapshot_id = snap.clone();
+                        meta.track_count = meta.track_count.saturating_add(1);
+                    }
+                }
+                self.save_playlist_index().await;
                 return Ok(());
             }
             if last_status.as_u16() == 403 {
@@ -1424,6 +2214,656 @@ impl SpotifyByokClient {
         }
         Err(format!("加入歌单失败 ({})", last_status))
     }
+
+    pub async fn remove_from_playlist(
+        &self,
+        playlist_id: String,
+        track_uri: String,
+    ) -> Result<(), String> {
+        if playlist_id.trim().is_empty() || track_uri.trim().is_empty() {
+            return Err("缺少歌单或曲目信息".to_string());
+        }
+        if playlist_id == "__liked__" {
+            let track_id = track_uri
+                .strip_prefix("spotify:track:")
+                .unwrap_or(track_uri.as_str());
+            self.toggle_like(track_id, false).await?;
+            let mut cache = self.context_tracks_cache.lock().await;
+            cache.remove("spotify:collection:tracks");
+            return Ok(());
+        }
+
+        let token = self.valid_access_token().await?;
+        let mut last_status = reqwest::StatusCode::BAD_REQUEST;
+        for (suffix, body) in [
+            ("items", serde_json::json!({ "items": [{ "uri": track_uri }] })),
+            ("tracks", serde_json::json!({ "tracks": [{ "uri": track_uri }] })),
+        ] {
+            let url = format!(
+                "https://api.spotify.com/v1/playlists/{}/{}",
+                playlist_id, suffix
+            );
+            let resp = self
+                .client()
+                .delete(&url)
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            last_status = resp.status();
+            if last_status.is_success() {
+                let new_snap = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("snapshot_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
+                {
+                    let mut cache = self.context_tracks_cache.lock().await;
+                    cache.remove(&format!("spotify:playlist:{}", playlist_id));
+                }
+                {
+                    let mut idx = self.playlist_index.lock().await;
+                    if let Some(entry) = idx.get_mut(&playlist_id) {
+                        entry.uris.remove(&track_uri);
+                        if let Some(ref snap) = new_snap {
+                            entry.snapshot_id = snap.clone();
+                        }
+                    }
+                }
+                if let Some(ref snap) = new_snap {
+                    let mut snaps = self.playlist_snapshots.lock().await;
+                    if let Some(meta) = snaps.1.iter_mut().find(|m| m.id == playlist_id) {
+                        meta.snapshot_id = snap.clone();
+                        meta.track_count = meta.track_count.saturating_sub(1);
+                    }
+                }
+                self.save_playlist_index().await;
+                return Ok(());
+            }
+            if last_status.as_u16() == 403 {
+                return Err("缺少歌单编辑权限，请重连 Spotify".to_string());
+            }
+        }
+        Err(format!("移出歌单失败 ({})", last_status))
+    }
+
+    pub async fn check_tracks_liked(&self, track_ids: Vec<String>) -> Result<Vec<bool>, String> {
+        let clean: Vec<String> = track_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = self.valid_access_token().await?;
+        let url = format!(
+            "https://api.spotify.com/v1/me/tracks/contains?ids={}",
+            urlencoding::encode(&clean.join(","))
+        );
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Ok(vec![false; clean.len()]);
+        }
+        let flags: Vec<bool> = resp.json().await.unwrap_or_else(|_| vec![false; clean.len()]);
+        Ok(flags)
+    }
+
+    /// Snapshot-cached multi-playlist membership lookup:
+    /// Returns ALL user playlist IDs that contain `track_uri` (excluding `__liked__`).
+    /// - Warm hits (unchanged `snapshot_id`s) resolve in < 2ms with ZERO playlist-page API calls.
+    /// - Cold / changed playlists are incrementally synced using lightweight `fields` projections
+    ///   with a 4-way concurrency semaphore, automatic `/items` -> `/tracks` fallback, and disk persistence.
+    pub async fn find_playlists_containing_track(
+        &self,
+        track_uri_raw: String,
+    ) -> Result<Vec<String>, String> {
+        let trimmed = track_uri_raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("spotify:local:") {
+            return Ok(Vec::new());
+        }
+        let target_uri = if trimmed.starts_with("spotify:track:") {
+            trimmed.to_string()
+        } else {
+            format!("spotify:track:{}", trimmed)
+        };
+
+        // Single-flight guard so rapid track clicks share one incremental index sync
+        let _sync_guard = self.index_sync_lock.lock().await;
+
+        // Refresh playlist snapshot list if empty or older than 45s
+        let mut snapshots = {
+            let g = self.playlist_snapshots.lock().await;
+            if !g.1.is_empty() && now_unix().saturating_sub(g.0) <= 45 {
+                g.1.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        if snapshots.is_empty() {
+            let _ = self.get_user_playlists().await?;
+            snapshots = self.playlist_snapshots.lock().await.1.clone();
+        }
+        if snapshots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Determine which playlists need indexing (missing or snapshot_id changed)
+        let stale: Vec<PlaylistSnapshotMeta> = {
+            let idx = self.playlist_index.lock().await;
+            snapshots
+                .iter()
+                .filter(|meta| {
+                    if meta.id.is_empty() || meta.id == "__liked__" {
+                        return false;
+                    }
+                    match idx.get(&meta.id) {
+                        Some(entry) => {
+                            !meta.snapshot_id.is_empty() && entry.snapshot_id != meta.snapshot_id
+                        }
+                        None => true,
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+
+        if !stale.is_empty() {
+            let token = self.valid_access_token().await?;
+            let sem = Arc::new(Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+
+            for meta in stale {
+                let http = self.client();
+                let tok = token.clone();
+                let sem_cl = Arc::clone(&sem);
+                set.spawn(async move {
+                    let uris = fetch_playlist_uri_set(&http, &tok, &meta, &sem_cl).await;
+                    (meta.id, meta.snapshot_id, uris)
+                });
+            }
+
+            let mut dirty = false;
+            let active_ids: HashSet<String> = snapshots.iter().map(|m| m.id.clone()).collect();
+            while let Some(res) = set.join_next().await {
+                if let Ok((pl_id, snap_id, Some(uri_set))) = res {
+                    let mut idx = self.playlist_index.lock().await;
+                    idx.insert(
+                        pl_id,
+                        PlaylistIndexEntry {
+                            snapshot_id: snap_id,
+                            uris: uri_set,
+                        },
+                    );
+                    dirty = true;
+                }
+            }
+            // Prune deleted/unfollowed playlists from local index
+            {
+                let mut idx = self.playlist_index.lock().await;
+                let before = idx.len();
+                idx.retain(|k, _| active_ids.contains(k));
+                if idx.len() != before {
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.save_playlist_index().await;
+            }
+        }
+
+        let idx = self.playlist_index.lock().await;
+        let mut matched = Vec::new();
+        for meta in &snapshots {
+            if let Some(entry) = idx.get(&meta.id) {
+                if entry.uris.contains(&target_uri) {
+                    matched.push(meta.id.clone());
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    pub async fn get_recently_played(&self) -> Result<Vec<QueueTrackItem>, String> {
+        let token = self.valid_access_token().await?;
+        let resp = self
+            .client()
+            .get("https://api.spotify.com/v1/me/player/recently-played?limit=30")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 403 {
+            return Err("NEED_REAUTH_RECENT".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("读取最近播放失败 ({})", resp.status()));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut last_id = String::new();
+        if let Some(arr) = val.get("items").and_then(|i| i.as_array()) {
+            for entry in arr {
+                if let Some(tr) = entry.get("track").filter(|v| v.is_object()) {
+                    let mut item = parse_track_item_compact(tr);
+                    if item.id.is_empty() || item.id == last_id {
+                        continue;
+                    }
+                    last_id = item.id.clone();
+                    item.added_at = entry
+                        .get("played_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn search_catalog(&self, query: String) -> Result<SearchResultPayload, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(SearchResultPayload {
+                tracks: Vec::new(),
+                artists: Vec::new(),
+                albums: Vec::new(),
+            });
+        }
+        let token = self.valid_access_token().await?;
+        let url = format!(
+            "https://api.spotify.com/v1/search?q={}&type=track,artist,album&limit=12",
+            urlencoding::encode(q)
+        );
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("搜索失败 ({})", resp.status()));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+
+        let mut tracks = Vec::new();
+        if let Some(arr) = val
+            .get("tracks")
+            .and_then(|t| t.get("items"))
+            .and_then(|i| i.as_array())
+        {
+            for item in arr {
+                let parsed = parse_track_item_compact(item);
+                if !parsed.id.is_empty() {
+                    tracks.push(parsed);
+                }
+            }
+        }
+
+        let mut artists = Vec::new();
+        if let Some(arr) = val
+            .get("artists")
+            .and_then(|a| a.get("items"))
+            .and_then(|i| i.as_array())
+        {
+            for item in arr.iter().take(10) {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let uri = item
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("spotify:artist:{}", id));
+                let image_url = item
+                    .get("images")
+                    .and_then(|imgs| imgs.as_array())
+                    .and_then(|a| a.get(1).or_else(|| a.first()))
+                    .and_then(|img| img.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                artists.push(SearchArtistItem {
+                    id,
+                    uri,
+                    name,
+                    image_url,
+                });
+            }
+        }
+
+        let mut albums = Vec::new();
+        if let Some(arr) = val
+            .get("albums")
+            .and_then(|a| a.get("items"))
+            .and_then(|i| i.as_array())
+        {
+            for item in arr.iter().take(10) {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let uri = item
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("spotify:album:{}", id));
+                let release_date = item
+                    .get("release_date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let album_type = item
+                    .get("album_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("album")
+                    .to_string();
+                let cover_url = item
+                    .get("images")
+                    .and_then(|imgs| imgs.as_array())
+                    .and_then(|a| a.get(1).or_else(|| a.first()))
+                    .and_then(|img| img.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                albums.push(ArtistReleaseItem {
+                    id,
+                    uri,
+                    name,
+                    release_date,
+                    album_type,
+                    cover_url,
+                });
+            }
+        }
+
+        Ok(SearchResultPayload {
+            tracks,
+            artists,
+            albums,
+        })
+    }
+
+    async fn get_liked_songs_detail(&self, token: &str) -> Result<PlaylistDetail, String> {
+        let first_resp = self
+            .client()
+            .get("https://api.spotify.com/v1/me/tracks?limit=50&offset=0")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if first_resp.status().as_u16() == 403 {
+            return Err("缺少喜欢曲库读取权限，请重连 Spotify".to_string());
+        }
+        if !first_resp.status().is_success() {
+            return Err(format!("读取已点赞失败 ({})", first_resp.status()));
+        }
+        let first_val: serde_json::Value = first_resp.json().await.map_err(|e| e.to_string())?;
+        let total = first_val
+            .get("total")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let mut tracks = extract_playlist_entries(
+            first_val.get("items").and_then(|i| i.as_array()),
+            0,
+        );
+
+        // Fetch up to 5 more pages (300 newest liked tracks total) concurrently
+        let max_fetch = total.min(300);
+        let mut handles = Vec::new();
+        let mut offset = 50usize;
+        while offset < max_fetch {
+            let http = self.client();
+            let tok = token.to_string();
+            let off = offset;
+            handles.push(tokio::spawn(async move {
+                let url = format!(
+                    "https://api.spotify.com/v1/me/tracks?limit=50&offset={}",
+                    off
+                );
+                let resp = http.get(&url).bearer_auth(&tok).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val: serde_json::Value = resp.json().await.ok()?;
+                Some((
+                    off,
+                    extract_playlist_entries(val.get("items").and_then(|i| i.as_array()), off),
+                ))
+            }));
+            offset += 50;
+        }
+
+        let mut pages: Vec<(usize, Vec<QueueTrackItem>)> = Vec::new();
+        for h in handles {
+            if let Ok(Some(page)) = h.await {
+                pages.push(page);
+            }
+        }
+        pages.sort_by_key(|(off, _)| *off);
+        for (_, mut page_tracks) in pages {
+            tracks.append(&mut page_tracks);
+        }
+
+        let cloud_uris: Vec<String> = tracks
+            .iter()
+            .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+            .map(|t| t.uri.clone())
+            .collect();
+        if !cloud_uris.is_empty() {
+            let mut cache = self.context_tracks_cache.lock().await;
+            cache.insert("spotify:collection:tracks".to_string(), cloud_uris);
+        }
+
+        let is_zh = self
+            .accept_lang
+            .read()
+            .map(|g| g.to_ascii_lowercase().starts_with("zh"))
+            .unwrap_or(true);
+
+        Ok(PlaylistDetail {
+            id: "__liked__".to_string(),
+            uri: "spotify:collection:tracks".to_string(),
+            name: if is_zh {
+                "已点赞".to_string()
+            } else {
+                "Liked".to_string()
+            },
+            owner: "Spotify".to_string(),
+            cover_url: String::new(),
+            tracks,
+        })
+    }
+}
+
+fn extract_uris_from_page(val: &serde_json::Value, out: &mut HashSet<String>) -> usize {
+    let Some(items) = val.get("items").and_then(|i| i.as_array()) else {
+        return 0;
+    };
+    for entry in items {
+        let candidate = entry
+            .get("item")
+            .filter(|v| v.is_object())
+            .or_else(|| entry.get("track").filter(|v| v.is_object()));
+        if let Some(tr) = candidate {
+            if let Some(uri) = tr.get("uri").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if !uri.starts_with("spotify:local:") {
+                    out.insert(uri.to_string());
+                }
+            } else if let Some(id) = tr.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            {
+                out.insert(format!("spotify:track:{}", id));
+            }
+            if let Some(linked) = tr
+                .get("linked_from")
+                .and_then(|l| l.get("uri"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+            {
+                out.insert(linked.to_string());
+            }
+        }
+    }
+    items.len()
+}
+
+async fn fetch_uri_page_with_retry(
+    http: &reqwest::Client,
+    token: &str,
+    url: &str,
+    sem: &Arc<Semaphore>,
+) -> Result<Option<serde_json::Value>, u16> {
+    for attempt in 0..2 {
+        let _permit = sem.acquire().await.map_err(|_| 500u16)?;
+        let resp = http.get(url).bearer_auth(token).send().await.map_err(|_| 500u16)?;
+        let code = resp.status().as_u16();
+        if code == 429 && attempt == 0 {
+            let wait_sec = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 3);
+            drop(_permit);
+            tokio::time::sleep(Duration::from_secs(wait_sec)).await;
+            continue;
+        }
+        if code == 403 || code == 404 {
+            return Err(code);
+        }
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let val = resp.json::<serde_json::Value>().await.ok();
+        return Ok(val);
+    }
+    Ok(None)
+}
+
+async fn fetch_playlist_uri_set(
+    http: &reqwest::Client,
+    token: &str,
+    meta: &PlaylistSnapshotMeta,
+    sem: &Arc<Semaphore>,
+) -> Option<HashSet<String>> {
+    let mut uris = HashSet::new();
+    if meta.track_count == 0 {
+        return Some(uris);
+    }
+
+    let fields = "items(item(uri,id,linked_from(uri)),track(uri,id,linked_from(uri))),total";
+    let mut endpoint_kind: Option<&str> = None;
+    let mut use_fields = true;
+    let mut total_expected = meta.track_count as usize;
+    let mut first_raw_len = 0usize;
+
+    // Probe page 0: try lightweight `fields` first on `/items` then `/tracks`, fallback without `fields`
+    for &(kind, with_fields) in &[
+        ("items", true),
+        ("tracks", true),
+        ("items", false),
+        ("tracks", false),
+    ] {
+        let url = if with_fields {
+            format!(
+                "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset=0&fields={}",
+                meta.id,
+                kind,
+                urlencoding::encode(fields)
+            )
+        } else {
+            format!(
+                "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset=0",
+                meta.id, kind
+            )
+        };
+        match fetch_uri_page_with_retry(http, token, &url, sem).await {
+            Err(403) | Err(404) => {
+                // Restricted/editorial playlist: cache empty set under its snapshot_id to avoid re-probing
+                return Some(HashSet::new());
+            }
+            Ok(Some(val)) => {
+                let before = uris.len();
+                let raw_len = extract_uris_from_page(&val, &mut uris);
+                let reported_total = val
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(total_expected);
+                // Accept if we extracted URIs or the playlist genuinely has 0 items
+                if uris.len() > before || raw_len == 0 || reported_total == 0 {
+                    endpoint_kind = Some(kind);
+                    use_fields = with_fields;
+                    total_expected = reported_total;
+                    first_raw_len = raw_len;
+                    break;
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    let Some(kind) = endpoint_kind else {
+        return None;
+    };
+
+    // Paginate remaining pages (cap 2000 tracks per playlist, bounded by global 4-way semaphore)
+    let cap_total = total_expected.min(2000);
+    if first_raw_len > 0 && first_raw_len < cap_total {
+        let mut set = tokio::task::JoinSet::new();
+        let mut off = first_raw_len;
+        while off < cap_total {
+            let page_off = off;
+            let http_cl = http.clone();
+            let tok_cl = token.to_string();
+            let pid = meta.id.clone();
+            let sem_cl = Arc::clone(sem);
+            let k = kind.to_string();
+            let url = if use_fields {
+                format!(
+                    "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset={}&fields={}",
+                    pid,
+                    k,
+                    page_off,
+                    urlencoding::encode(fields)
+                )
+            } else {
+                format!(
+                    "https://api.spotify.com/v1/playlists/{}/{}?limit=100&offset={}",
+                    pid, k, page_off
+                )
+            };
+            set.spawn(async move {
+                let mut page_uris = HashSet::new();
+                if let Ok(Some(val)) = fetch_uri_page_with_retry(&http_cl, &tok_cl, &url, &sem_cl).await {
+                    extract_uris_from_page(&val, &mut page_uris);
+                }
+                page_uris
+            });
+            off += 100;
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(page_uris) = res {
+                uris.extend(page_uris);
+            }
+        }
+    }
+
+    Some(uris)
 }
 
 fn extract_playlist_entries(
@@ -1460,6 +2900,21 @@ fn extract_playlist_entries(
         }
     }
     tracks
+}
+
+fn parse_track_item_compact(item: &serde_json::Value) -> QueueTrackItem {
+    let mut tr = parse_track_item(item);
+    if let Some(small_url) = item
+        .get("album")
+        .and_then(|a| a.get("images"))
+        .and_then(|imgs| imgs.as_array())
+        .and_then(|arr| arr.last().or_else(|| arr.first()))
+        .and_then(|img| img.get("url"))
+        .and_then(|u| u.as_str())
+    {
+        tr.cover_url = small_url.to_string();
+    }
+    tr
 }
 
 fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
@@ -1534,6 +2989,59 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
     }
 }
 
+/// Locate local Spotify executable on Windows (standard installer + Microsoft Store alias).
+pub fn find_spotify_exe() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata).join("Spotify").join("Spotify.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p1 = PathBuf::from(&local).join("Spotify").join("Spotify.exe");
+        if p1.exists() {
+            return Some(p1);
+        }
+        let p2 = PathBuf::from(&local)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("Spotify.exe");
+        if p2.exists() {
+            return Some(p2);
+        }
+    }
+    None
+}
+
+/// Check if Spotify.exe is already running (avoids spawning a second instance that might restore its window).
+pub fn is_spotify_process_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq Spotify.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return stdout.to_ascii_lowercase().contains("spotify.exe");
+        }
+    }
+    false
+}
+
+/// Silently launch Spotify Desktop minimized so it registers with Spotify Connect without popping up a window.
+pub fn launch_spotify_minimized() -> Result<(), String> {
+    let exe = find_spotify_exe()
+        .ok_or_else(|| "未在本机找到 Spotify 客户端，请先安装或手动打开 Spotify".to_string())?;
+    std::process::Command::new(exe)
+        .arg("--minimized")
+        .spawn()
+        .map_err(|e| format!("后台启动 Spotify 失败: {}", e))?;
+    Ok(())
+}
+
 async fn wait_for_oauth_code(listener: TcpListener) -> Result<String, String> {
     let (mut socket, _) = listener
         .accept()
@@ -1562,9 +3070,9 @@ async fn wait_for_oauth_code(listener: TcpListener) -> Result<String, String> {
     }
 
     let html = if code.is_some() {
-        "<html><body style='background:#09090b;color:#f4f4f5;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div><h2>Pulse Island 授权成功</h2><p style='color:#a1a1aa'>可以关闭此页面，返回顶部灵动岛使用完整队列与随机/循环控制。</p></div></body></html>"
+        "<html><body style='background:#09090b;color:#f4f4f5;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div><h2>Cymic 授权成功</h2><p style='color:#a1a1aa'>可以关闭此页面，返回桌面灵动岛使用完整队列与随机/循环控制。</p></div></body></html>"
     } else {
-        "<html><body style='background:#09090b;color:#fca5a5;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div><h2>授权未完成</h2><p>请返回 Pulse Island 重试。</p></div></body></html>"
+        "<html><body style='background:#09090b;color:#fca5a5;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div><h2>授权未完成</h2><p>请返回 Cymic 重试。</p></div></body></html>"
     };
 
     let response = format!(

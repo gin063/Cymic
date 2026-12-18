@@ -1,5 +1,16 @@
 export type IslandMode = "idle" | "compact" | "expanded";
 
+export type DockEdge =
+  | "top"
+  | "top-left"
+  | "top-right"
+  | "bottom"
+  | "bottom-left"
+  | "bottom-right"
+  | "left"
+  | "right"
+  | "free";
+
 export type ActiveDrawer = "none" | "lyrics" | "queue" | "playlists" | "devices" | "add_playlist";
 
 export type SidePanelMode =
@@ -18,6 +29,30 @@ export type SpectrumStyle = "caps" | "matrix" | "needles";
 
 export type StageBackdrop = "dark-desktop" | "light-desktop" | "code-ide" | "studio";
 
+export interface SpectrumGradientSpec {
+  left: string;
+  right: string;
+  /** Proportional split in [0.22, 0.78] — left color's share across the spectrum bars */
+  split: number;
+  /** True for 2-color covers (smooth junction at `split`), false for 1-color/B&W (full linear sweep) */
+  isDual: boolean;
+}
+
+export interface CornerInkStyle {
+  /** Exact high-contrast CSS color chosen against the pixel distribution directly beneath this corner */
+  color: string;
+  /** Opposing micro-halo drop-shadow for crisp separation on busy/textured corners */
+  shadow: string;
+  /** True when underlying pixels are high-variance clutter (e.g. Parental Advisory sticker / zebra text) */
+  shield: boolean;
+}
+
+export interface CoverCornerContrast {
+  topLeft: CornerInkStyle;
+  topRight: CornerInkStyle;
+  bottomLeft: CornerInkStyle;
+}
+
 export interface MediaState {
   title: string;
   artist: string;
@@ -25,6 +60,8 @@ export interface MediaState {
   coverUrl: string;
   hdCoverUrl?: string;
   palette: [string, string, string];
+  spectrumGradient?: SpectrumGradientSpec;
+  coverCorners?: CoverCornerContrast;
   isPlaying: boolean;
   positionSec: number;
   durationSec: number;
@@ -38,6 +75,7 @@ export interface MediaState {
   artistId?: string;
   albumId?: string;
   albumUri?: string;
+  contextUri?: string;
   isLiked?: boolean;
 }
 
@@ -146,4 +184,17 @@ export interface ByokStatus {
   connected: boolean;
   client_id: string;
   redirect_uri: string;
+}
+
+export interface SearchArtistItem {
+  id: string;
+  uri: string;
+  name: string;
+  image_url: string;
+}
+
+export interface SearchResultPayload {
+  tracks: QueueTrackItem[];
+  artists: SearchArtistItem[];
+  albums: ArtistReleaseItem[];
 }

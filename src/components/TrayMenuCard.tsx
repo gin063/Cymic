@@ -1,0 +1,288 @@
+import { useEffect } from "react";
+import { AnimatePresence, motion } from "motion/react";
+
+declare const __APP_VERSION__: string;
+import { Droplets, Eye, Globe, Power, RotateCcw } from "lucide-react";
+import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
+
+export interface TrayMenuState {
+  open: boolean;
+  x: number;
+  y: number;
+  islandVisible: boolean;
+  spotifyOnly: boolean;
+}
+
+interface TrayMenuCardProps {
+  menu: TrayMenuState;
+  palette: [string, string, string];
+  isPlaying: boolean;
+  liquidEnabled: boolean;
+  onClose: () => void;
+  onToggleIsland: () => void;
+  onResetPosition: () => void;
+  onToggleSpotifyOnly: () => void;
+  onToggleLiquid: () => void;
+  onSelectLocale: (pref: LocalePref) => void;
+  onQuit: () => void;
+}
+
+const CARD_WIDTH = 224;
+const CARD_HEIGHT = 288;
+const EDGE_PAD = 10;
+
+function SpotifyOutlineIcon({ size = 13.5 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.0"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9.5" />
+      <path d="M7.6 9.9c2.9-.85 6.4-.65 9.1.75" />
+      <path d="M8.5 13.1c2.35-.65 5.15-.48 7.35.68" />
+      <path d="M9.4 16.1c1.85-.46 4.0-.32 5.75.56" />
+    </svg>
+  );
+}
+
+export function TrayMenuCard({
+  menu,
+  palette,
+  isPlaying,
+  liquidEnabled,
+  onClose,
+  onToggleIsland,
+  onResetPosition,
+  onToggleSpotifyOnly,
+  onToggleLiquid,
+  onSelectLocale,
+  onQuit,
+}: TrayMenuCardProps) {
+  const locale = useLocale();
+  const localePref = useLocalePref();
+
+  useEffect(() => {
+    if (!menu.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    const onBlur = () => {
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [menu.open, onClose]);
+
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
+
+  // Anchor smoothly above/near the system tray icon, strictly clamped within work area
+  const nearBottom = menu.y > vh * 0.55 || menu.y <= 0;
+  const anchorX = menu.x > 0 ? menu.x - CARD_WIDTH + 22 : vw - CARD_WIDTH - EDGE_PAD;
+  const left = Math.max(EDGE_PAD, Math.min(vw - CARD_WIDTH - EDGE_PAD, anchorX));
+  const rawTop = nearBottom
+    ? (menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD) - CARD_HEIGHT
+    : Math.max(EDGE_PAD, menu.y + 8);
+  const top = Math.max(EDGE_PAD, Math.min(vh - CARD_HEIGHT - EDGE_PAD, rawTop));
+
+  const accent = palette[0] || "#c4c9d6";
+
+  return (
+    <AnimatePresence>
+      {menu.open && (
+        <div
+          className="tray-menu-backdrop"
+          onPointerDown={(e) => {
+            if (e.target === e.currentTarget) {
+              onClose();
+            }
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            onClose();
+          }}
+        >
+          <motion.div
+            className="tray-menu-card"
+            role="menu"
+            style={
+              {
+                left,
+                top,
+                width: CARD_WIDTH,
+                transformOrigin: nearBottom ? "bottom right" : "top right",
+                "--tray-accent": accent,
+              } as React.CSSProperties
+            }
+            initial={{ opacity: 0, scale: 0.93, y: nearBottom ? 10 : -10 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.95, y: nearBottom ? 6 : -6 }}
+            transition={{
+              type: "spring",
+              stiffness: 430,
+              damping: 32,
+              mass: 0.72,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="tray-menu-glow" aria-hidden="true" />
+            <div className="tray-menu-grain" aria-hidden="true" />
+
+            <div className="tray-menu-inner">
+              <div className="tray-menu-header">
+                <div className="tray-brand-row">
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 64 64"
+                    fill="none"
+                    className="tray-brand-mark"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M47 18C43 13 37.5 11 31 11C19.5 11 11.5 20 11.5 32C11.5 44 19.5 53 31 53C37.5 53 43 51 47 46"
+                      stroke="currentColor"
+                      strokeWidth="6.4"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      d="M40 25.5A10 10 0 1 0 40 38.5"
+                      stroke="currentColor"
+                      strokeOpacity="0.46"
+                      strokeWidth="5.4"
+                      strokeLinecap="round"
+                    />
+                    <circle
+                      cx="33"
+                      cy="32"
+                      r="4.5"
+                      fill={isPlaying ? accent : "currentColor"}
+                    />
+                  </svg>
+                  <span className="tray-brand-name">CYMIC</span>
+                </div>
+                <span className="tray-version-tag">v{__APP_VERSION__}</span>
+              </div>
+
+              <div className="tray-menu-divider" />
+
+              <button
+                type="button"
+                className="tray-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onToggleIsland();
+                }}
+              >
+                <span className="tray-item-left">
+                  <Eye size={13.5} strokeWidth={2.1} />
+                  <span>{t("trayShowIsland", locale)}</span>
+                </span>
+                <span className={`tray-pill-switch ${menu.islandVisible ? "is-on" : ""}`}>
+                  <span className="tray-pill-knob" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="tray-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onResetPosition();
+                  onClose();
+                }}
+              >
+                <span className="tray-item-left">
+                  <RotateCcw size={13.5} strokeWidth={2.1} />
+                  <span>{t("trayResetPos", locale)}</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="tray-menu-item"
+                role="menuitemcheckbox"
+                aria-checked={menu.spotifyOnly}
+                onClick={onToggleSpotifyOnly}
+              >
+                <span className="tray-item-left">
+                  <SpotifyOutlineIcon size={13.5} />
+                  <span>{t("traySpotifyOnly", locale)}</span>
+                </span>
+                <span className={`tray-pill-switch ${menu.spotifyOnly ? "is-on" : ""}`}>
+                  <span className="tray-pill-knob" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="tray-menu-item"
+                role="menuitemcheckbox"
+                aria-checked={liquidEnabled}
+                onClick={onToggleLiquid}
+              >
+                <span className="tray-item-left">
+                  <Droplets size={13.5} strokeWidth={2.1} />
+                  <span>{t("trayLiquidEffect", locale)}</span>
+                </span>
+                <span className={`tray-pill-switch ${liquidEnabled ? "is-on" : ""}`}>
+                  <span className="tray-pill-knob" />
+                </span>
+              </button>
+
+              <div className="tray-lang-row">
+                <span className="tray-item-left tray-lang-label">
+                  <Globe size={13.5} strokeWidth={2.1} />
+                  <span>{t("trayLanguage", locale)}</span>
+                </span>
+                <div className="tray-lang-seg" role="group">
+                  {(
+                    [
+                      { id: "auto", label: t("trayLangAuto", locale) },
+                      { id: "zh-CN", label: "中" },
+                      { id: "en", label: "EN" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`tray-lang-btn ${localePref === opt.id ? "is-active" : ""}`}
+                      onClick={() => onSelectLocale(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="tray-menu-divider" />
+
+              <button
+                type="button"
+                className="tray-menu-item tray-item-quit"
+                role="menuitem"
+                onClick={onQuit}
+              >
+                <span className="tray-item-left">
+                  <Power size={13.5} strokeWidth={2.1} />
+                  <span>{t("trayQuit", locale)}</span>
+                </span>
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+}

@@ -9,18 +9,20 @@ use serde::Serialize;
 use smtc::{MediaStatePayload, SmtcController};
 use spotify_byok::{
     AlbumDetail, ArtistDetail, ByokStatus, DeviceItem, PlaylistDetail, PlaylistItem,
-    QueueTrackItem, SpotifyByokClient, SpotifyExtraState,
+    QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, PhysicalPosition, State, WebviewWindow};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct IslandBounds {
+    left: f64,
+    top: f64,
     width: f64,
     height: f64,
-    offset_x: f64,
+    dragging: bool,
 }
 
 struct AppState {
@@ -28,6 +30,17 @@ struct AppState {
     lyrics: LyricsCache,
     spotify: SpotifyByokClient,
     bounds: Arc<Mutex<IslandBounds>>,
+    tray_menu_open: Arc<AtomicBool>,
+    island_visible: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TrayMenuEventPayload {
+    open: bool,
+    x: f64,
+    y: f64,
+    island_visible: bool,
+    spotify_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,8 +62,64 @@ fn media_get_state(state: State<'_, AppState>) -> Option<MediaStatePayload> {
 }
 
 #[tauri::command]
-fn media_toggle_play(state: State<'_, AppState>) -> Result<(), String> {
-    state.smtc.toggle_play()
+async fn media_toggle_play(
+    state: State<'_, AppState>,
+    fallback_context_uri: Option<String>,
+    fallback_track_uri: Option<String>,
+    fallback_uris: Option<Vec<String>>,
+    fallback_position_ms: Option<u64>,
+) -> Result<(), String> {
+    // Fast path: active SMTC session already exists (0ms)
+    if state.smtc.toggle_play().is_ok() {
+        return Ok(());
+    }
+
+    // No active SMTC session (Spotify closed or freshly started):
+    // 1. Try native resume (keeps Spotify's exact last playlist/context)
+    // 2. If Spotify has no active cloud context after reboot, prefer restoring full playlist context
+    //    (so queue never truncates to <=20 tracks), falling back to cached URIs seamlessly!
+    if state.spotify.is_connected().await {
+        match state.spotify.resume_with_auto_wake().await {
+            Ok(()) => return Ok(()),
+            Err(resume_err) => {
+                if let Some(ctx) = fallback_context_uri {
+                    if state
+                        .spotify
+                        .play_context_at_position(ctx, fallback_track_uri, fallback_position_ms)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                if let Some(uris) = fallback_uris {
+                    let valid: Vec<String> = uris
+                        .into_iter()
+                        .filter(|u| !u.trim().is_empty() && !u.starts_with("spotify:local:"))
+                        .collect();
+                    if !valid.is_empty() {
+                        return state
+                            .spotify
+                            .play_uris_at_position(valid, fallback_position_ms)
+                            .await;
+                    }
+                }
+                return Err(resume_err);
+            }
+        }
+    }
+
+    // Fallback for non-BYOK users: silently launch Spotify minimized and trigger SMTC play once online
+    if !spotify_byok::is_spotify_process_running() {
+        spotify_byok::launch_spotify_minimized()?;
+    }
+    for _ in 0..14 {
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        if state.smtc.toggle_play().is_ok() {
+            return Ok(());
+        }
+    }
+    Err("已在后台启动 Spotify，请稍候再次点击播放或选择歌单".to_string())
 }
 
 #[tauri::command]
@@ -197,6 +266,11 @@ async fn lyrics_fetch(
 }
 
 #[tauri::command]
+fn spotify_set_locale(state: State<'_, AppState>, locale: String) {
+    state.spotify.set_locale(&locale);
+}
+
+#[tauri::command]
 async fn spotify_byok_status(state: State<'_, AppState>) -> Result<ByokStatus, String> {
     Ok(state.spotify.status().await)
 }
@@ -244,15 +318,60 @@ async fn spotify_play_uris(
 }
 
 #[tauri::command]
+async fn spotify_play_queue_track(
+    state: State<'_, AppState>,
+    queue_index: Option<usize>,
+    context_uri: Option<String>,
+    target_uri: Option<String>,
+    target_title: Option<String>,
+    fallback_uris: Vec<String>,
+    shuffle: Option<bool>,
+) -> Result<(), String> {
+    state
+        .spotify
+        .play_queue_track_preserving_context(
+            queue_index,
+            context_uri,
+            target_uri,
+            target_title,
+            fallback_uris,
+            shuffle,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn spotify_replenish_queue(
+    state: State<'_, AppState>,
+    current_track_uri: Option<String>,
+    artist_id: Option<String>,
+    shuffle: bool,
+    advance_now: bool,
+    direction: Option<String>,
+) -> Result<bool, String> {
+    state
+        .spotify
+        .replenish_queue_or_continue(
+            current_track_uri,
+            artist_id,
+            shuffle,
+            advance_now,
+            direction,
+        )
+        .await
+}
+
+#[tauri::command]
 async fn spotify_play_context(
     state: State<'_, AppState>,
     context_uri: String,
     offset_position: Option<u32>,
     offset_uri: Option<String>,
+    shuffle: Option<bool>,
 ) -> Result<(), String> {
     state
         .spotify
-        .play_context(context_uri, offset_position, offset_uri)
+        .play_context(context_uri, offset_position, offset_uri, shuffle)
         .await
 }
 
@@ -337,6 +456,49 @@ async fn spotify_create_playlist(
 }
 
 #[tauri::command]
+async fn spotify_remove_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_uri: String,
+) -> Result<(), String> {
+    state
+        .spotify
+        .remove_from_playlist(playlist_id, track_uri)
+        .await
+}
+
+#[tauri::command]
+async fn spotify_check_tracks_liked(
+    state: State<'_, AppState>,
+    track_ids: Vec<String>,
+) -> Result<Vec<bool>, String> {
+    state.spotify.check_tracks_liked(track_ids).await
+}
+
+#[tauri::command]
+async fn spotify_find_track_playlists(
+    state: State<'_, AppState>,
+    track_uri: String,
+) -> Result<Vec<String>, String> {
+    state.spotify.find_playlists_containing_track(track_uri).await
+}
+
+#[tauri::command]
+async fn spotify_get_recently_played(
+    state: State<'_, AppState>,
+) -> Result<Vec<QueueTrackItem>, String> {
+    state.spotify.get_recently_played().await
+}
+
+#[tauri::command]
+async fn spotify_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<SearchResultPayload, String> {
+    state.spotify.search_catalog(query).await
+}
+
+#[tauri::command]
 fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
     window
         .set_ignore_cursor_events(ignore)
@@ -344,30 +506,104 @@ fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn set_island_bounds(state: State<'_, AppState>, width: f64, height: f64, offset_x: Option<f64>) {
+fn set_island_bounds(
+    state: State<'_, AppState>,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) {
     if let Ok(mut b) = state.bounds.lock() {
-        b.width = width.clamp(100.0, 960.0);
-        b.height = height.clamp(14.0, 530.0);
-        b.offset_x = offset_x.unwrap_or(0.0).clamp(-320.0, 320.0);
+        b.left = left;
+        b.top = top;
+        b.width = width.clamp(44.0, 960.0);
+        b.height = height.clamp(14.0, 620.0);
     }
 }
 
-fn position_top_center(window: &WebviewWindow) {
-    if let Ok(Some(monitor)) = window.primary_monitor() {
-        let screen_size = monitor.size();
-        let screen_pos = monitor.position();
-        if let Ok(win_size) = window.outer_size() {
-            let x = screen_pos.x + (screen_size.width as i32 - win_size.width as i32) / 2;
-            let y = screen_pos.y;
-            let _ = window.set_position(PhysicalPosition::new(x, y));
-        }
+#[tauri::command]
+fn set_island_dragging(window: WebviewWindow, state: State<'_, AppState>, dragging: bool) {
+    if let Ok(mut b) = state.bounds.lock() {
+        b.dragging = dragging;
+    }
+    if dragging {
+        let _ = window.set_ignore_cursor_events(false);
     }
 }
 
-/// Watches cursor position relative to the exact active island rect (scaled by monitor DPI)
-/// so clicks outside the pill/drawer always pass straight through to the desktop.
+#[tauri::command]
+fn tray_menu_set_open(window: WebviewWindow, state: State<'_, AppState>, open: bool) {
+    state.tray_menu_open.store(open, Ordering::Relaxed);
+    if open {
+        let _ = window.set_ignore_cursor_events(false);
+    } else if !state.island_visible.load(Ordering::Relaxed) {
+        let _ = window.set_ignore_cursor_events(true);
+    }
+}
+
+#[tauri::command]
+fn tray_action_toggle_island(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let next = !state.island_visible.load(Ordering::Relaxed);
+    state.island_visible.store(next, Ordering::Relaxed);
+    let _ = app.emit("app://set-island-vis", next);
+    next
+}
+
+#[tauri::command]
+fn tray_action_reset_position(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.island_visible.store(true, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        fit_overlay_to_work_area(&win);
+    }
+    let _ = app.emit("app://set-island-vis", true);
+    let _ = app.emit("app://reset-position", ());
+}
+
+#[tauri::command]
+fn tray_action_toggle_spotify_only(state: State<'_, AppState>) -> bool {
+    let next = !state.smtc.is_spotify_only();
+    state.smtc.set_spotify_only(next);
+    next
+}
+
+#[tauri::command]
+fn tray_action_set_locale(app: tauri::AppHandle, state: State<'_, AppState>, pref: String) {
+    if pref == "zh-CN" || pref == "en" {
+        state.spotify.set_locale(&pref);
+    }
+    let _ = app.emit("app://locale", pref);
+}
+
+#[tauri::command]
+fn tray_action_quit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+/// Sizes the transparent click-through overlay to cover the entire monitor work area (never covering
+/// the Windows taskbar), so the island drags, snaps, rebounds, and morphs purely on GPU inside
+/// one single coordinate space with ZERO Win32 SetWindowPos calls and ZERO 1-frame ghosting!
+fn fit_overlay_to_work_area(window: &WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(m) = monitor {
+        let area = m.work_area();
+        let _ = window.set_position(area.position);
+        let _ = window.set_size(area.size);
+    }
+}
+
+/// Watches cursor position relative to the exact logical island rect (scaled by monitor DPI)
+/// so clicks everywhere outside the island pass straight through to the desktop & other apps.
 #[cfg(target_os = "windows")]
-fn spawn_hover_wake_poller(window: WebviewWindow, bounds: Arc<Mutex<IslandBounds>>) {
+fn spawn_hover_wake_poller(
+    window: WebviewWindow,
+    bounds: Arc<Mutex<IslandBounds>>,
+    tray_menu_open: Arc<AtomicBool>,
+    island_visible: Arc<AtomicBool>,
+) {
     use std::time::Duration;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -375,33 +611,48 @@ fn spawn_hover_wake_poller(window: WebviewWindow, bounds: Arc<Mutex<IslandBounds
     std::thread::spawn(move || {
         let mut last_inside = false;
         loop {
-            std::thread::sleep(Duration::from_millis(28));
+            std::thread::sleep(Duration::from_millis(20));
+            if tray_menu_open.load(Ordering::Relaxed) {
+                if !last_inside {
+                    last_inside = true;
+                    let _ = window.set_ignore_cursor_events(false);
+                }
+                continue;
+            }
+            if !island_visible.load(Ordering::Relaxed) {
+                if last_inside {
+                    last_inside = false;
+                    let _ = window.set_ignore_cursor_events(true);
+                }
+                continue;
+            }
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
             }
-            let (Ok(pos), Ok(size), Ok(scale)) = (
-                window.outer_position(),
-                window.outer_size(),
-                window.scale_factor(),
-            ) else {
+            let (Ok(pos), Ok(scale)) = (window.outer_position(), window.scale_factor()) else {
                 continue;
             };
 
-            let (logical_w, logical_h, logical_ox) = bounds
+            let (b_left, b_top, b_w, b_h, is_dragging) = bounds
                 .lock()
-                .map(|b| (b.width, b.height, b.offset_x))
-                .unwrap_or((274.0, 42.0, 0.0));
+                .map(|b| (b.left, b.top, b.width, b.height, b.dragging))
+                .unwrap_or((400.0, 10.0, 300.0, 48.0, false));
 
-            // Add subtle logical halo for forgiving pointer entry, shifted by logical offset_x
-            let active_w = ((logical_w + 12.0) * scale) as i32;
-            let active_h = ((logical_h + 18.0) * scale) as i32;
-            let shift_x = (logical_ox * scale) as i32;
-            let top_pad = (6.0 * scale) as i32;
-            let left = pos.x + (size.width as i32 - active_w) / 2 + shift_x;
-            let right = left + active_w;
-            let top = pos.y + top_pad;
-            let bottom = top + active_h;
+            if is_dragging {
+                if !last_inside {
+                    last_inside = true;
+                    let _ = window.set_ignore_cursor_events(false);
+                }
+                continue;
+            }
+
+            // Exact screen hitbox of the island + subtle 8px forgiving entry halo
+            let halo = 8.0;
+            let left = pos.x + ((b_left - halo) * scale).round() as i32;
+            let top = pos.y + ((b_top - halo) * scale).round() as i32;
+            let right = pos.x + ((b_left + b_w + halo) * scale).round() as i32;
+            let bottom = pos.y + ((b_top + b_h + halo) * scale).round() as i32;
 
             let inside = pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
             if inside != last_inside {
@@ -413,38 +664,76 @@ fn spawn_hover_wake_poller(window: WebviewWindow, bounds: Arc<Mutex<IslandBounds
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let toggle_item = MenuItem::with_id(app, "toggle_vis", "显示 / 隐藏灵动岛", true, None::<&str>)?;
-    let spotify_only_item =
-        CheckMenuItem::with_id(app, "spotify_only", "仅锁定 Spotify", true, false, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 Pulse Island", true, None::<&str>)?;
-
-    let menu = Menu::with_items(app, &[&toggle_item, &spotify_only_item, &quit_item])?;
-
     let mut builder = TrayIconBuilder::new()
-        .menu(&menu)
-        .tooltip("Pulse Island")
-        .on_menu_event(move |app, event| match event.id().as_ref() {
-            "toggle_vis" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(true) {
-                        let _ = win.hide();
-                    } else {
-                        let _ = win.show();
-                    }
+        .tooltip("Cymic")
+        .on_tray_icon_event(|tray, event| {
+            let app = tray.app_handle();
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    let state = app.state::<AppState>();
+                    let next = !state.island_visible.load(Ordering::Relaxed);
+                    state.island_visible.store(next, Ordering::Relaxed);
+                    state.tray_menu_open.store(false, Ordering::Relaxed);
+                    let _ = app.emit("app://set-island-vis", next);
+                    let _ = app.emit(
+                        "app://tray-menu",
+                        TrayMenuEventPayload {
+                            open: false,
+                            x: 0.0,
+                            y: 0.0,
+                            island_visible: next,
+                            spotify_only: state.smtc.is_spotify_only(),
+                        },
+                    );
                 }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } => {
+                    let state = app.state::<AppState>();
+                    let was_open = state.tray_menu_open.load(Ordering::Relaxed);
+                    let next_open = !was_open;
+                    state.tray_menu_open.store(next_open, Ordering::Relaxed);
+
+                    let mut local_x = 0.0;
+                    let mut local_y = 0.0;
+                    if let Some(win) = app.get_webview_window("main") {
+                        if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
+                            local_x = (position.x - pos.x as f64) / scale.max(0.5);
+                            local_y = (position.y - pos.y as f64) / scale.max(0.5);
+                        }
+                        if next_open {
+                            let _ = win.show();
+                            let _ = win.set_ignore_cursor_events(false);
+                            let _ = win.set_focus();
+                        }
+                    }
+
+                    let _ = app.emit(
+                        "app://tray-menu",
+                        TrayMenuEventPayload {
+                            open: next_open,
+                            x: local_x,
+                            y: local_y,
+                            island_visible: state.island_visible.load(Ordering::Relaxed),
+                            spotify_only: state.smtc.is_spotify_only(),
+                        },
+                    );
+                }
+                _ => {}
             }
-            "spotify_only" => {
-                let state = app.state::<AppState>();
-                let next = !state.smtc.is_spotify_only();
-                state.smtc.set_spotify_only(next);
-            }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
         });
 
-    if let Some(icon) = app.default_window_icon() {
+    if let Ok(tray_img) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
+    {
+        builder = builder.icon(tray_img);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 
@@ -483,38 +772,67 @@ pub fn run() {
             let config_dir = app
                 .path()
                 .app_config_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("pulse-island"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("cymic"));
+
+            // Zero-loss one-time migration of Spotify BYOK credentials from legacy `dev.levi.pulse-island`
+            let new_byok = config_dir.join("spotify_byok.json");
+            if !new_byok.exists() {
+                if let Some(parent) = config_dir.parent() {
+                    let legacy_byok = parent.join("dev.levi.pulse-island").join("spotify_byok.json");
+                    if legacy_byok.exists() {
+                        let _ = std::fs::create_dir_all(&config_dir);
+                        let _ = std::fs::copy(&legacy_byok, &new_byok);
+                    }
+                }
+            }
 
             let smtc = SmtcController::new();
             let lyrics = LyricsCache::new();
             let spotify = SpotifyByokClient::new(config_dir);
             let bounds = Arc::new(Mutex::new(IslandBounds {
+                left: 400.0,
+                top: 10.0,
                 width: 300.0,
                 height: 48.0,
-                offset_x: 0.0,
+                dragging: false,
             }));
+            let tray_menu_open = Arc::new(AtomicBool::new(false));
+            let island_visible = Arc::new(AtomicBool::new(true));
 
             let app_handle = app.handle().clone();
             smtc.spawn_watcher(app_handle.clone());
             audio_fft::spawn_audio_spectrum_worker(app_handle);
 
             let bounds_for_poller = Arc::clone(&bounds);
+            let tray_for_poller = Arc::clone(&tray_menu_open);
+            let vis_for_poller = Arc::clone(&island_visible);
             app.manage(AppState {
                 smtc,
                 lyrics,
                 spotify,
                 bounds,
+                tray_menu_open,
+                island_visible,
             });
+
+            if let Some(window) = app.get_webview_window("main") {
+                fit_overlay_to_work_area(&window);
+                let _ = window.set_ignore_cursor_events(true);
+                #[cfg(target_os = "windows")]
+                spawn_hover_wake_poller(window, bounds_for_poller, tray_for_poller, vis_for_poller);
+            }
 
             let _ = setup_tray(app);
             setup_global_shortcuts(app);
 
-            if let Some(window) = app.get_webview_window("main") {
-                position_top_center(&window);
-                let _ = window.set_ignore_cursor_events(true);
-                #[cfg(target_os = "windows")]
-                spawn_hover_wake_poller(window, bounds_for_poller);
-            }
+            // Delay background Spotify warm-launch by 650ms so Pulse Island's own window
+            // renders first without competing for cold-start CPU & disk I/O.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(650));
+                if !spotify_byok::is_spotify_process_running() {
+                    let _ = spotify_byok::launch_spotify_minimized();
+                }
+            });
 
             Ok(())
         })
@@ -531,6 +849,7 @@ pub fn run() {
             media_set_spotify_only,
             media_get_spotify_only,
             lyrics_fetch,
+            spotify_set_locale,
             spotify_byok_status,
             spotify_byok_connect,
             spotify_byok_disconnect,
@@ -538,6 +857,8 @@ pub fn run() {
             spotify_get_extra_state,
             spotify_toggle_like,
             spotify_play_uris,
+            spotify_play_queue_track,
+            spotify_replenish_queue,
             spotify_play_context,
             spotify_get_artist_detail,
             spotify_get_album_detail,
@@ -548,9 +869,21 @@ pub fn run() {
             spotify_transfer_playback,
             spotify_add_to_playlist,
             spotify_create_playlist,
+            spotify_remove_from_playlist,
+            spotify_check_tracks_liked,
+            spotify_find_track_playlists,
+            spotify_get_recently_played,
+            spotify_search,
             set_click_through,
             set_island_bounds,
+            set_island_dragging,
+            tray_menu_set_open,
+            tray_action_toggle_island,
+            tray_action_reset_position,
+            tray_action_toggle_spotify_only,
+            tray_action_set_locale,
+            tray_action_quit,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Pulse Island");
+        .expect("error while running Cymic");
 }

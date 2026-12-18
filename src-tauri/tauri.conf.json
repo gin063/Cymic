@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Pulse Island",
+  "productName": "Cymic",
   "version": "0.1.0",
-  "identifier": "dev.levi.pulse-island",
+  "identifier": "dev.levi.cymic",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Pulse Island",
+        "title": "Cymic",
         "width": 980,
         "height": 540,
         "decorations": false,
@@ -22,7 +22,8 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": false,
-        "focus": false
+        "focus": false,
+        "additionalBrowserArgs": "--force-high-performance-gpu"
       }
     ],
     "security": {

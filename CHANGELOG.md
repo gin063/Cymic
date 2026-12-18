@@ -1,4 +1,1208 @@
-# CHANGELOG — Pulse Island
+# CHANGELOG — Cymic
+
+## 2026-12-18 — V0.7.18 修复审计查出的 2 处隐性副作用（抽屉关闭跳动 + 队列行内过渡残留）
+
+### 做了什么
+- **修复左/右边缘与自由态小卡片关闭抽屉时的 +127px 跳动（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增同步闭抽保护状态 `keepDrawerLayout`（关闭抽屉瞬间同步保持 `.has-drawer` 顶对齐 `420ms`，待外壳从 `468px` 平滑缩回 `214px` 后无缝切换回居中锚定），彻底消除 1 帧下跳。
+- **修复队列切歌 FLIP 后前 12 行悬停渐亮失效与合成层残留（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 在 `QueueTrackList` 上滑动画结束（`240ms`）及卸载时自动清空前 12 行的行内 `style.transition` 与 `style.transform`，恢复 `.queue-item` 的 `background 140ms ease` 柔和悬停过渡并释放多余合成层。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.32s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.17 回退 `audio_fft.rs` 休眠时长至 `16ms`，恢复白帽物理定稿手感
+
+### 做了什么
+- **回退 [audio_fft.rs](src-tauri/src/audio_fft.rs) 采样循环休眠为原定稿值 `16ms`**：
+  - 核查确认 V0.7.15 将 `sleep(16ms)` 改为 `12ms` 后，因 `audio_fft.rs` 内的频段平滑系数（`0.62 / 0.24`）与 AGC 衰减（`0.992`）未做 `dt` 归一化，采样频率翻倍间接改变了柱体瞬时速度 `barVel` 与白帽抛起/落体手感；`SpectrumVisualizer.tsx` 中的 `stepPhysics` 本身未曾修改。现已精确还原 `16ms`。
+
+### 当前状态
+- Rust `cargo check`（2.14s，0 errors / 0 warnings）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.16 小卡片歌名右侧避让频谱按钮 + 根治搜索框/新建歌单展开收起掉帧与末尾跳动
+
+### 做了什么
+- **为小卡片歌名划定右侧安全区（[global.css](src/styles/global.css)）**：
+  - 将 `.expanded-title` 宽度限定为 `calc(100% - 26px)`，超长歌名在图钉左侧频谱图标前提前柔和渐隐并支持悬停滑动，彻底杜绝歌名覆盖频谱切换按钮（下方歌手/专辑行保持全宽不受影响）。
+- **根治歌单搜索框与新建歌单表单展开/收起卡顿与末尾上顿 Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [SmoothScrollArea.tsx](src/components/SmoothScrollArea.tsx) + [global.css](src/styles/global.css)）**：
+  - **末尾忽然向上顿一下根因**：Flex 容器（小卡片 `gap: 6px` / 大卡片 `gap: 8px`）在搜索框高度缩至 `0` 时仍保留一份 `gap`，直到最后一帧卸载节点瞬间抽走 `6–8px` 造成列表猛跳。现同步补齐负 `marginTop`（`-6px` / `-8px` ↔ `0`）并用精确 `height: 28` 替代 `"auto"`，实现 **0.0px 无缝落地**。
+  - **动画掉帧根因**：展开/收起高度变化每帧触发下方 `SmoothScrollArea` 的 `ResizeObserver` 同步强制布局测量。现将滚动条隐藏态下的尺寸测量合并为 `140ms` 防抖（滚动条可见态合批至 `rAF`），小卡片与大卡片搜索框展开/收起均恢复丝滑高帧数。
+
+### 当前状态
+- 前端 `tsc && vite build`（4.55s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.15 根治队列页导致主频谱掉帧 + 全形态画布零布局读取 + Windows FFT 帧率翻倍修复
+
+### 做了什么
+- **根治小卡片 / 大卡片展开「队列」页时的掉帧元凶（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [SmoothScrollArea.tsx](src/components/SmoothScrollArea.tsx)）**：
+  - **原根因**：队列列表是全站唯一对 20–75 行全部包裹 `<AnimatePresence mode="popLayout">` + `<motion.div layout="position">` 的页面。每 250ms 播放时间时钟触发 `<DynamicIsland>` 重渲染时，Motion 对所有队列行执行同步 `getBoundingClientRect()` FLIP 强制重排（4 次/秒 × 数十节点），直接挤占 `<ExpandedSpectrum>` 的 `rAF` 帧预算，并同步拖累大卡片队列侧栏性能。
+  - **修复**：抽离独立 `React.memo` 组件 `QueueTrackList` 与 250ms 进度重渲染彻底隔离（稳态 0 次/秒重渲染）；移除所有常驻 Motion `layout` 节点，改用普通 DOM + `.is-virtualized`（`content-visibility: auto`），仅在切歌队首变化时对可视前 12 行执行一次纯 GPU `translate3d` FLIP 上滑。同步增强 `SmoothScrollArea` 监听容器子元素高度变化。
+- **消除 `FluidAmbientCanvas` 与 `ExpandedSpectrum` 每帧强制布局读取（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 用 `ResizeObserver` 缓存画布宽高，移除 60–120fps `rAF` 循环内每帧读取 `canvas.clientWidth / clientHeight` 的开销。
+- **修复 Windows 音频 FFT 时钟跨滴答掉频（[audio_fft.rs](src-tauri/src/audio_fft.rs)）**：
+  - 将工作线程休眠由 `16ms` 调整为 `12ms`，避免在 Windows 默认 `15.625ms` 系统时钟粒度下被向上取整到 2 个滴答（`31.25ms ≈ 32Hz`），让胶囊迷你频谱与主频谱的底层 FFT 采样稳定维持在 ~60–64Hz。
+
+### 当前状态
+- 前端 `tsc && vite build`（4.22s，0 errors）与 Rust `cargo check`（3.65s，0 errors / 0 warnings）均验证通过。
+
+---
+
+## 2026-12-18 — V0.7.14 全 9 位吸附内容精准锚定 + 方向感知展开微位移 + 回弹五轴同频弹簧
+
+### 做了什么
+- **全 9 种吸附/自由位置内容层精准锚定（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 为 `.island-shell` 注入水平/垂直语义锚定类（`is-anchor-left/right/hcenter` × `is-anchor-top/bottom/vcenter`）：
+    - **下边 / 左下 / 右下**：内容层底对齐（`bottom: 0` + `min-height: 214px`），彻底消除收回/展开时 166px 垂直拖影；
+    - **上边 / 下边中段 / 自由态**：胶囊（300px）与小卡片（412px）水平居中锚定（`left: 50%` + 负半宽 `margin-left`，不干扰 Motion `transform`），消除 56px 横向微滑；
+    - **左右中段 / 自由态**：胶囊与无抽屉小卡片垂直居中锚定（`top: 50%` + 负半高 `margin-top`），消除 68px 垂直微滑。
+- **方向感知内容微位移（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增 `getDirectionalMorphVariants(dockEdge)`，使胶囊 ↔ 小卡片内容入/出场沿实际展开方向顺势微滑（上 `y: -3`、下 `y: +4`、左 `x: -5`、右 `x: +5`、自由态纯中心缩放）；保留大卡片 ↔ 小卡片既有过渡不变。
+- **修复吸附回弹时的双弹簧不同步（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 拖拽松手触发磁吸回弹（如横胶囊拖到左右边缘变成竖胶囊）时，将 `x / y / w / h / r` 五个维度统一使用 `REBOUND_SPRING` 同频收口，消除回弹落地瞬间的边缘微晃。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.30s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.13 浮岛显隐双向缩放动画（0ms 实时打断）+ 根治右侧吸附展开/收回迟滞与残影
+
+### 做了什么
+- **浮岛显隐升级为双向柔和缩放 + 0ms 实时打断（[App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 移除 `{islandVisible && islandNode}` 的暴力卸载，改为常驻挂载并通过纯 GPU `visScaleMV`（`0.72 ↔ 1.00`，临界阻尼平滑弹簧 `stiffness: 195 / damping: 25`，约 450ms）与 `visOpacityMV`（`0 ↔ 1`）驱动对称入/出场动画，缩放锚点自动匹配当前吸附边缘（`top center` / `right center` / `bottom center` 等）。
+  - 快速连续开关「显示浮岛」时保留当前运动速度即时反转，零闪烁、零 WebGL 重建；隐藏态自动停用频谱与流光循环、置 `pointer-events: none`，保持 0% GPU 占用。
+- **根治右侧吸附展开与收回的迟滞感与残影（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **单引擎坐标耦合**：将 `width / height / borderRadius / x / y` 全部统一至单个同步 `useLayoutEffect` 驱动，右侧吸附时每帧按 `x(t) = rightAnchorX - w(t)` 亚像素死锁右边距（底部吸附同步死锁底边距），彻底消除原双弹簧异步导致的 358px 右缘抖动与裁切。
+  - **消除 `popLayout` 重排卡顿与左对齐残影**：将模式切换容器由 `AnimatePresence mode="popLayout"` 改为 `mode="sync"` + 绝对定位层，并在右侧吸附（`.is-right-docked`）时将内容层统一右对齐锚定（`left: auto; right: 0`），展开与收回时卡片文字/封面在屏幕空间绝对静止，如帘幕平滑开合，彻底消除横移拖影。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.59s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.12 液态涟漪默认关闭 + 托盘自动读取真实版本号
+
+### 做了什么
+- **液态涟漪默认关闭（[App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将 `loadLiquidEnabled()` 与 `DynamicIsland` 的 `liquidEnabled` 默认值均改为 `false`，并切换存储键为 `cymic_liquid_effect_v2` 立即生效；用户仍可在系统托盘右键菜单随时手动开启。
+- **托盘菜单版本号改为自动读取 + 固定「显示浮岛」开关语义（[vite.config.ts](vite.config.ts) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)）**：
+  - 构建期从 `src-tauri/tauri.conf.json`（回退 `package.json`）注入 `__APP_VERSION__`，托盘抬头自动显示 `v{version}`（当前为 `v0.1.0`），零运行时开销。
+  - 修复托盘菜单「隐藏浮岛」与右侧开关状态反向的歧义，固定显示 `显示浮岛`（英文 `Show Island`）与 `Eye` 图标，且切换开关后菜单保持展开不自动关闭（与「仅 Spotify」「液态涟漪」一致）。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.48s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.11 延长频谱图标隐藏等待 + 图钉升级为「锁定屏幕位置 + 保持展开」
+
+### 做了什么
+- **延长频谱切换按钮自动隐藏等待时间（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 鼠标离开频谱画布、移出整张卡片或失焦时统一走 **`1600ms`** 从容等待后再缓缓淡出（离开按钮本体 `480ms`），不再在快速划出卡片边缘时突然闪隐，同时杜绝卡死常亮。
+- **图钉升级为方案 1：锁定屏幕位置 + 保持展开合一（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 点亮图钉（纯白实心）后，`handleShellPointerMove` 锁定拖拽——**小卡片**保持展开不自动收回且禁止拖动，**大卡片**钉死在当前屏幕区域防误拖（短按 `<6px` 点击大卡片封面仍可正常收起回小卡片，按住拖拽超过 6px 不会误触发收起）。
+  - 取消图钉（空心）后恢复自由拖拽与小卡片自动收回。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.50s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.10 修复频谱图标光学比例、去除深色背景、根治快移卡死与取消图钉误唤醒
+
+### 做了什么
+- **增大频谱图标光学比例（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：`SpectrumStyleIcon` 升至 `15.5px` 并拓宽 3 套 SVG 内部坐标填充（2.5..21.5 / 24），与旁边 `图钉`（13.5px）和 `圆环 + 号`（15px）保持一致的视觉体量。
+- **彻底移除深色背景（[global.css](src/styles/global.css)）**：将 `.spectrum-style-btn` 改为纯 `background: transparent` 并移除右侧悬停桥。
+- **根治快移出画布后图标一直显现的 Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 原根因：`handleMouseLeave` 调用 `clearTimers()` 清掉了延迟隐藏计时器却未置 `false`，导致固定/抽屉展开态下图标永久常亮。
+  - 修复：拆分 `hideSpectrumBtnNow()`，在卡片 `onMouseLeave`、`document mouseleave`、`window blur` 立即熄灭，并在 `.island-expanded` 的 `onPointerMove` 兜底检查防漏事件。
+- **取消悬浮图钉触发频谱图标（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：仅悬浮频谱区（`.expanded-spectrum-wrap`）唤醒，鼠标移到图标本体保持常亮，悬浮图钉不再触发。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.53s，0 errors）验证通过。
+- 待用户确认：图钉按钮是否升级为「锁定屏幕位置防误拖 + 小卡片保持展开」合一行为。
+
+---
+
+## 2026-12-18 — V0.7.9 频谱切换按钮移至图钉左侧（按需淡入淡出 + 频谱区零遮挡）
+
+### 做了什么
+- **频谱切换按钮移至右上角图钉左侧（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 彻底清空频谱画布上方空间，三种频谱（尤其是矩阵点阵的 9 行暗底格）100% 零遮挡、零紧贴；右侧纵轴仅剩「图钉（顶）+ 圆环 `+` 号（底）」两颗，与 56px 封面上下齐平。
+  - `.spectrum-style-btn` 以绝对定位悬停于图钉左侧 `28px` 处，平时完全隐藏，不挤压长歌名宽度、显现时零排版抖动；鼠标移到频谱区或右上角图钉区时 220ms 温柔滑入淡入，离开频谱后保留 520ms 移动宽限期（离开顶栏区 240ms）再 340ms 缓缓淡出。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.49s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.8 三态频谱定制 SVG 图标、右侧三键垂直节律重排与去描边外框
+
+### 做了什么
+- **移除频谱图标的矩形描边与微底框（[global.css](src/styles/global.css)）**：与全站无框单色线性图标体系完全统一，同时大幅缩小视觉占位。
+- **重排右侧三键垂直间距，频谱图标上提至廊道避让柱体（[global.css](src/styles/global.css)）**：
+  - `图钉`（顶部）与 `圆环 + 号`（上中）收敛为 6px 紧致间距（中心距 26px），在顶栏与频谱画布之间腾出干净的横向廊道；
+  - 将 `.spectrum-style-fab` 上移至 `top: -15px`（中心距下方约 28px，三键垂直节律几乎等距），使其底边停在频谱柱体上方，三种频谱模式下几乎零遮挡，并通过 `.expanded-spectrum-wrap::before` 透明悬停桥保证鼠标由频谱滑向图标不掉悬停态。
+- **为三种频谱类型分别绘制极简 SVG 图标 `SpectrumStyleIcon`（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - `caps`（悬浮帽）：3 根不等高柱体 + 顶部悬空高亮白帽；
+  - `matrix`（矩阵点阵）：3 列错落的分段 VFD LED 方格；
+  - `needles`（镜面微针）：5 根沿水平中轴对称分布的圆头微针。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.10s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.7 小卡片顶栏信息层级重构（方案 A：窗口图钉 / 曲目加单上下分置 + 频谱悬停切换）
+
+### 做了什么
+- **小卡片顶栏垂直分轨（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 将原横排混放的 `[加入歌单] [切换频谱] [图钉]` 拆分为与 56px 封面等高的竖向两极 `.expanded-header-rail`：
+    - **右上顶角（窗口层）**：`图钉`（静息 `0.44`、悬浮/钉住高亮纯白实心），与大卡片右上角图钉位置统一；
+    - **右下侧（曲目层）**：`圆环 + 号`（静息 `0.68`，对齐歌手/专辑行，与大卡片曲目右侧加单呼应）。
+  - 右侧占位从 `84px` 缩窄至 `24px`，为歌名/歌手/专辑行多释放 **60px** 横向空间。
+- **「切换频谱」归位频谱区按需浮现（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 静息时完全隐藏，鼠标悬停到 `.expanded-spectrum-wrap` 频谱区域时，在其右上角温柔淡入带熏黑微底的 `13px` 切换按钮（`.spectrum-style-fab`）；点击频谱其他空白处仍纯粹触发液态涟漪，零误触。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.71s，0 errors）验证通过。
+
+---
+
+## 2026-12-18 — V0.7.6 全歌单快照归属索引（多歌单精准勾选）+ 队列/最近/搜索圆环加号直达
+
+### 做了什么
+- **队列 / 最近 / 搜索列表 `···` 直改圆环 `+` 号按钮（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将「队列」、「最近」与「搜索·歌曲」每行悬停的 `MoreHorizontal`（`···`）替换为与主卡统一的 `CirclePlus`（14px 圆环 `+` 号），点击直接打开「加入歌单」面板并锁定该曲目，消除多余的一步菜单展开。
+  - 「歌单详情页」每行保留 `···` 悬浮菜单（提供「加入歌单」与「移出歌单」）。
+- **全歌单多归属快照索引（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 修复仅凭 `media.contextUri` 无法覆盖 `play_uris` 顺序/跳播与跨歌单多归属的问题。
+  - Rust 后端新增持久化快照索引 `playlist_index.json` 与命令 `spotify_find_track_playlists`：基于 Spotify 每张歌单的 `snapshot_id` 增量同步（未改动歌单 0 次请求、毫秒级命中；首次建索引或变更歌单使用轻量 `fields` 投影 + 4 路信号量并发 + `/items`→`/tracks` 自动回退 + 429 退避与 403 跳过）。
+  - 在 `add_to_playlist`、`remove_from_playlist`、`create_playlist`、`get_playlist_detail` 中实时同步本地索引与 `snapshot_id`，在 `disconnect` 时清理本地索引文件避免跨账号残留。
+  - 前端打开「加入歌单」时并发校验「已点赞」与全量所属歌单：若一首歌同时存在于多个歌单，所有对应歌单均亮起纯白 `CymicCheckCircleIcon`，点击任意已勾选歌单即可直接移出。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.38s，0 errors）与 Rust `cargo check`（3.43s，0 errors / 0 warnings）均验证通过。
+
+---
+
+## 2026-12-18 — V0.7.5 「已点赞」更名、彩色手写封面护盾升级、顶栏悬浮高亮修复与方案 A 双向勾选移出
+
+### 做了什么
+- **「喜欢」更名为「已点赞」（[i18n/index.ts](src/i18n/index.ts) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：中英文统一更新为 `已点赞` / `Liked`。
+- **封面顶部角标杂乱识别升级（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - `pickAdaptiveCornerInk` 在原有亮度离散度检测之外，新增 **3D RGB 像素间边缘梯度能量（`meanRgbEdge` / `p90RgbEdge`）**与 **RGB 色彩扩散度（`rgbSpread`）**，并将左上/右上采样框对齐至完整 24px 按钮足迹，解决浅灰底+红蓝手写体（如 *Synchronicity*）漏触发磨砂黑曜石微盾的问题，同时保留纯色与平滑渐变的裸标通透感。
+- **修复大卡片顶部右侧按钮悬浮高亮失效（[global.css](src/styles/global.css)）**：
+  - 将封面悬浮微放大限定为 `.poster-hero:hover:not(:has(.poster-top-controls:hover)) .poster-hero-img`，悬浮顶栏按钮时封面不再被触发放大。
+  - 为 `.poster-top-right .overlay-icon-btn` 恢复清晰的静息 / 悬浮对比度（无护盾 `0.72 → 1.0`；护盾态 `0.86 / 0.72底 → 1.0 / 0.92底`）。
+- **方案 A：在「加入歌单」列表支持当前来源歌单的双向勾选移出（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 定制 Cymic 视觉体系专属勾选图标 `CymicCheckCircleIcon`（14px 纯白实心圆 + `#0a0a0e` 黑曜石镂空圆头对勾，与未选态 `CirclePlus` 同尺寸光学对齐，零绿点）。
+  - 打开「加入歌单」面板时自动标记当前播放来源歌单（`media.contextUri`）及顶部「已点赞」实时状态；点击已勾选歌单立即移除曲目并翻回 `⊕`，点击未勾选歌单直接加入并点亮纯白勾选图标。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.29s，0 errors）与 Rust `cargo check`（2.01s，0 errors / 0 warnings）均验证通过。
+- 待用户确认：队列 / 最近 / 搜索列表中当前 `···` 菜单仅剩「加入歌单」1 项，是否直接替换为单键悬停 `⊕` 以省去一次点击。
+
+---
+
+## 2026-12-18 — V0.7.4 统一「加入歌单」收藏入口、搜索横排分类切换与托盘 Spotify 默认锁定
+
+### 做了什么
+- **「我喜欢」更名为「喜欢」（[i18n/index.ts](src/i18n/index.ts) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：中英文统一精简为 `喜欢` / `Liked`。
+- **全曲库搜索升级为横排分类 Tab（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 搜索栏下方以等距横排展示 `歌曲` / `歌手` / `专辑` 三个切换标签，点击后仅展示对应分类结果，同时将搜索结果上限由 4 条提升至 10–12 条。
+- **移除全部独立点赞按钮与菜单项，统一收口至「加入歌单（`⊕`）」（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 大卡片移除 `Heart` 按钮，单独保留 `⊕` 并在 `.poster-meta-header` 中与左侧 3 行曲目信息严格垂直居中对齐。
+  - 小卡片移除 `Heart` 按钮，将右侧按钮重排为与左侧 3 行曲目信息垂直居中的单排 `[⊕] [频谱] [固定]`。
+  - 「加入歌单」列表顶部固定展示「喜欢」歌单（实时同步当前目标曲目的喜欢状态：已喜欢显示 `✓`，点击可直接切换喜欢 / 取消喜欢）。
+  - `···` 悬浮菜单移除独立「喜欢」项：队列/最近/搜索页保留「加入歌单」，歌单详情内保留「加入歌单」与「移出歌单」。
+- **系统托盘「仅 Spotify」默认开启 + 官方风格单色 SVG 图标（[smtc.rs](src-tauri/src/smtc.rs) + [App.tsx](src/App.tsx) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)）**：
+  - `SmtcController::spotify_only` 默认改为 `true`；托盘图标替换为与 Lucide 线性图标同笔划粗细（`13.5px` / `strokeWidth=2.0`）的单色 Spotify 官方轮廓 SVG。
+
+### 当前状态
+- Rust `cargo check`（2.43s，0 errors / 0 warnings）与前端 `tsc && vite build`（3.27s，0 errors）均验证通过。
+
+---
+
+## 2026-12-18 — V0.7.3 全站中文文案极致精简 + 4 项 Spotify 实用能力 + Cymic 黑曜石 `···` 曲目菜单
+
+### 做了什么
+- **全站中文文案精简（[i18n/index.ts](src/i18n/index.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 托盘精简：`显示浮岛` / `隐藏浮岛`、`重置位置`、`仅 Spotify`、`液态涟漪`、`退出`。
+  - 面板与状态精简：`队列` / `最近`、`歌单` / `我喜欢`、`设备`、`加入歌单`、`热门`、`专辑`、`加载中...`、`暂无队列`、`无在线设备` 等全部缩减为短词，同步精简所有底部 Toast 提示。
+- **后端新增 4 项 Spotify Personal API 能力（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs)）**：
+  1. **「我喜欢（Liked Songs）」置顶入口**：`get_user_playlists` 并发读取 `GET /v1/me/tracks?limit=1` 并置顶虚拟歌单 `__liked__`；`get_playlist_detail("__liked__")` 并发拉取最新 300 首收藏曲目并缓存至 `spotify:collection:tracks`，顺序/随机播放与空队列自动续播全链路打通。
+  2. **全曲库快速搜索（`spotify_search`）**：调用 `GET /v1/search?type=track,artist,album`，返回歌曲、歌手、专辑三组结果，点击即播或直达歌手/专辑页。
+  3. **云端「最近播放」（`spotify_get_recently_played`）**：`SCOPES` 新增 `user-read-recently-played`，调用 `GET /v1/me/player/recently-played?limit=30`；旧 Token 若返回 `403` 自动提示重连授权并优雅降级展示本地历史。
+  4. **歌单移出曲目（`spotify_remove_from_playlist`）+ 单曲喜欢状态查询（`spotify_check_tracks_liked`）**：支持 `DELETE /v1/playlists/{id}/items`（含 `/tracks` 回退），在「我喜欢」内移出直接取消喜欢。
+- **前端统一黑曜石 `···` 曲目菜单与新界面（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [media.ts](src/types/media.ts) + [App.tsx](src/App.tsx)）**：
+  - 队列页顶栏升级为极简双标签 **`队列 | 最近`**（带 380ms 溶解切换）；歌单页顶栏新增搜索图标，展开全曲库搜索（280ms 防抖）；「我喜欢」配有 Cymic 专属黑曜石爱心封面。
+  - 在队列、最近播放、歌单详情与搜索结果每行时长左侧加入**悬停浮现的 `···` 按钮**，弹出与托盘菜单同源的 **Cymic 黑曜石悬浮卡**（`#0c0c10` + 专辑配色微光 + 噪点 + Spring 弹入 + 智能上下翻转防裁切），提供「喜欢 / 取消喜欢」、「加入歌单（支持指定该曲目）」与「移出歌单（仅歌单内显示，队列因 Spotify API 无移出接口不显示无效项）」。
+
+### 当前状态
+- Rust `cargo check`（0.93s，0 errors / 0 warnings）与前端 `tsc && vite build`（3.42s，0 errors）均验证通过。
+- ⚠️ **使用提示**：本次新增了 `user-read-recently-played` 权限，若想查看云端「最近」记录，请在歌单页点一次右上角断开图标并重新授权；其余 3 项能力（「我喜欢」、全曲库搜索、歌单移出与 `···` 菜单）现有 Token 立即可用。
+
+---
+
+## 2026-12-18 — V0.7.2 精简面板标题文案（播放队列 → 队列、个人歌单 → 歌单）
+
+### 做了什么
+- **精简中文标题文案（[i18n/index.ts](src/i18n/index.ts)）**：
+  - `播放队列` → `队列`、`个人歌单` → `歌单`（同步精简对应加载提示与引导文案）。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过。
+
+---
+
+## 2026-12-18 — V0.7.1 完整回退网易云第 1 期改动，回到 V0.6.9 稳定基线
+
+### 做了什么
+- **完整移除 V0.7.0 全部网易云相关代码与依赖**：
+  - 删除 `src-tauri/src/netease.rs`，从 [Cargo.toml](src-tauri/Cargo.toml) 移除 `ncmapi` 与 `qrcode`，从 [lib.rs](src-tauri/src/lib.rs) 移除 5 个 `netease_*` Tauri 命令与状态字段。
+  - 从 [media.ts](src/types/media.ts)、[i18n/index.ts](src/i18n/index.ts)、[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)（恢复 `CARD_HEIGHT = 288`）、[App.tsx](src/App.tsx)、[mediaBridge.ts](src/bridge/mediaBridge.ts)、[DynamicIsland.tsx](src/components/DynamicIsland.tsx) 与 [global.css](src/styles/global.css) 完整移除音乐源切换与网易云扫码登录卡片。
+  - **完整保留 V0.6.9 之前的全部改动**：包含 Client ID 输入框全选/清空回弹修复（`lastSyncedClientIdRef` + `-webkit-user-select: text`）、同心三环声核歌词按钮（V0.6.8）、统一液体容器与托盘液体开关（V0.6.7）、方案 A 封面角标（V0.6.6）。
+- **暂缓决策**：因网易云未开放个人开发者 API、第三方扫码接口触发服务端风控且 SMTC 伴侣模式功能受限，暂不接入网易云，保持 Cymic 专注官方开放生态。
+
+### 当前状态
+- Rust `cargo check`（2.12s，0 errors / 0 warnings）、前端 `tsc && vite build`（3.36s，0 errors）及全仓残留检索均验证通过。
+
+---
+
+## 2026-12-18 — V0.7.0 网易云音乐第 1 期：多音源底座 + Rust `ncmapi` 扫码登录 + 个人歌单直连
+
+### 做了什么
+- **全站文本输入框排查**：审计全项目全部 5 个 `<input>`（队列/歌单 BYOK 输入框、歌单内搜索、新建歌单名称与简介），确认仅 `clientIdInput` 存在 V0.6.9 已修复的回弹问题，其余 3 个输入框均无回弹且全站无默认 `autoFocus` 光标闪烁。
+- **Rust 后端接入 `ncmapi` v1.10.6 + `qrcode` v0.14（[Cargo.toml](src-tauri/Cargo.toml) + [netease.rs](src-tauri/src/netease.rs) + [lib.rs](src-tauri/src/lib.rs)）**：
+  - 新增 `NeteaseClient`（懒初始化 `NcmClient`，零冷启动耗时），基于 `eapi` 新端协议持久化 Cookie（`netease_cookies.json`）、设备指纹（`netease_device.id`，防 `8821` 风控校验）与用户档案缓存（`netease_profile.json`）至 `%APPDATA%\dev.levi.cymic\`。
+  - 纯 Rust 生成高锐度单色矢量二维码 SVG（零外部图床请求）。
+  - 注册 5 个 Tauri 命令：`netease_status`、`netease_qr_start`、`netease_qr_poll`、`netease_disconnect`、`netease_get_playlists`。
+- **前端多音源切换与网易云扫码登录卡片（[media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [App.tsx](src/App.tsx) + [i18n/index.ts](src/i18n/index.ts) + [global.css](src/styles/global.css)）**：
+  - 托盘右键菜单（高度 `288px → 324px`）与「个人歌单」顶栏同步新增 `Spotify / 网易云` 双源切换胶囊（持久化至 `localStorage`，切换带 380ms 交叉溶解动效）。
+  - 切至网易云且未登录时自动拉取二维码并每 `1.8s` 轮询状态（等待扫码 / 手机已扫码显示头像昵称 / 过期点击刷新 / 确认后自动加载个人歌单并持久化登录态）；面板关闭即停轮询。
+  - 登录后直接复用现有网格/列表 UI 展示真实网易云个人歌单，支持右上角一键断开；原有 Spotify 流程 100% 不受影响。
+
+### 当前状态
+- Rust `cargo check`（0 errors, 0 warnings）与前端 `tsc && vite build` 均验证通过。
+- 本次改动包含 Rust 后端新依赖与新命令，运行中若处于 `npm run tauri dev` 会自动触发重编并重启桌面端。
+
+### 下一步（网易云第 2 期）
+1. 网易云歌单详情曲目加载 + Cymic 内置 `<audio>` 播放引擎（自动续签音源 URL、完整本地队列、顺序/随机/单曲循环、进度拖拽、独立音量、红心收藏、加入/新建歌单）+ 无缝驱动现有频谱。
+2. 第 3 期：网易云歌手主页、专辑页及官方精准歌词（含双语翻译）。
+
+---
+
+## 2026-12-18 — V0.6.9 修复 Client ID 输入框清空回弹 Bug
+
+### 做了什么
+- **修复 Client ID 输入框无法全选删除/删不完（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：原先 `useEffect` 同时依赖 `[byokStatus.client_id, clientIdInput]`，当用户全选删除或删到最后一个字使 `clientIdInput === ""` 时，立即触发回填旧 `byokStatus.client_id`。
+  - 修复：改为通过 `lastSyncedClientIdRef` 仅在后端 `byokStatus.client_id` 首次到达或真实变化时单次同步，不再监听 `clientIdInput`；同步为 `.byok-input` 与 `.playlist-search-input` 补齐 `-webkit-user-select: text`。
+  - 核实全站 5 个 `<input>` 均无 `autoFocus`，默认状态下无光标闪烁。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载或 `Ctrl+R` 刷新即生效）。
+
+---
+
+## 2026-12-18 — V0.6.8 定稿歌词风格切换按钮「同心三环声核」（全三态等距内边距几何补偿）
+
+### 做了什么
+- **歌词风格切换按钮正式定型（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 移除临时对比的 3 个原型（`LyricMinimalIcon` / `.lyric-btn-showcase` / `.lyric-dots-btn`），替换为单一正式组件 `LyricConcentricIcon`（`5 · 同心三环声核`，`16px` 渲染）。
+  - **严格等距内边距补偿**：针对点亮加粗后外环吃掉中环间距的问题，三态（流光 / 涟漪 / 静谧）均锁死外轮廓直径（`22.15` 单位）并按当前加粗层动态微调中环/外环半径，保证**核点↔中环**与**中环↔外环**两条径向间隙在 3 种状态下恒定相等（均为 `2.6875` 单位 ≈ `1.8px` 实屏呼吸缝），配合 `240ms` 半径与线宽平滑过渡。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载或 `Ctrl+R` 刷新即生效）。
+- 此前登记的所有功能与视觉待办已全部清零。
+
+### 后续可选收尾（等用户确认后再执行）
+1. 清理 `target/` 构建缓存、可选中文字体子集化瘦身、打发布版 `.exe`/`.msi` 安装包并推送至 GitHub。
+
+---
+
+## 2026-12-18 — V0.6.7 全局统一液体容器（大小卡片 + 右侧面板 + 按钮点击触发）与托盘液体开关
+
+### 做了什么
+- **涟漪触发区域与统一液体容器升级（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts) + [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [WaterRefractFilter.tsx](src/components/WaterRefractFilter.tsx)）**：
+  - 将液体涟漪与前景折射从「仅小卡片空白区」扩展为**小卡片 + 大卡片 + 大卡片右侧面板的统一整体容器**（实时以当前展开的 `.island-shell` 尺寸为准：`412×214` / `412×468` / `300×494` / `628×494`），左右侧卡片跨缝连续传导无断层。
+  - 通过 `.island-shell` 捕获阶段事件（`onPointerDownCapture` / `onPointerUpCapture`）与窗口拖拽解耦：点击**除主封面（小卡 `.expanded-cover-wrap`、大卡 `.poster-hero` 及大卡返回缩小按钮）之外的任意区域或按钮**均触发涟漪，窗口拖动与进度条/滚动条拖拽（位移 `>= 6px`）不误触。
+  - `ShallowWaterEngine` 改为基于实时容器宽高（`viewW × viewH`）动态锁定水滴物理半径（`~14.5px`）与波速（`~220 px/s`），并与 `WaterRefractFilter` 同步；背景 WebGL2 画布分辨率提升至 `640×512`，大卡展开侧栏时水波高光依然锐利。
+- **系统托盘右键菜单新增「液体效果」开关（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [App.tsx](src/App.tsx) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - 在「仅锁定 Spotify」下方新增「液体效果 / Liquid Ripple」胶囊开关（持久化至 `localStorage` `cymic_liquid_effect_v1`，默认开启），同步调整托盘卡片高度（`252px` → `288px`）。
+  - 关闭时立即清空水波 FBO 并移除前景 SVG 滤镜，零额外 GPU 开销。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载或 `Ctrl+R` 刷新即生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.6 定稿方案 A：回退并锁定「噪点自适应微磨砂护盾 + 纯粹开放双纹声核 C」
+
+### 做了什么
+- **封面角标回退并定稿方案 A（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 移除方案 B 的开口贯通实心圆镂空遮罩，恢复纯粹开放的「4 · 双纹声核 C」矢量线条。
+  - `pickAdaptiveCornerInk` 恢复高噪点判定短路：遇到脏标、碎裂高对比文字等杂乱角（`stdDev >= 0.21 || lumaRange >= 0.48 || bestMonoP15 < 205`）时，自动启用 `shield: true` 浮现克制的黑曜石微磨砂圆托（`rgba(10,10,15,0.72)` + `blur(8px)`）+ 纯白角标；干净纯色或平滑渐变角则保持无底托与多色最坏像素高对比自适应。
+  - 大卡片左上角（`15px` 护盾 / `18px` 裸标）与小卡片左下角（`11px` 护盾 / `13px` 裸标）恢复动态尺寸与 `is-shielded` 状态绑定。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载或 `Ctrl+R` 刷新即生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.5 试装方案 B：开口贯通镂空「双纹声核 C」徽章（零右侧实心块 + 全量多色高对比自适应）
+
+### 做了什么
+- **封面角标切换至方案 B「开口贯通镂空 C 徽章」（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 将大卡片左上角（`19px`）与小卡片左下角（`14px`）的 Cymic Logo 换为实心圆镂空「双纹声核 C」+ **右侧开口贯通切穿**（彻底去掉此前残留的右侧弯月实心块），自成抗噪单层矢量徽章，不再额外加磨砂圆托。
+  - `pickAdaptiveCornerInk` 在任意场景下均完整执行多色最坏像素高对比求解器，为镂空 C 徽章精准匹配最佳高对比色与反向微光晕；大卡片右上角的固定/缩放线条按钮仍保留噪点自适应磨砂圆托。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载后按 `Ctrl+R` 刷新或切歌即可对比方案 A 与方案 B 实装观感）。
+
+### 待办（用户已登记，后续推进）
+1. 对比方案 A / B 并定稿最终封面角标形态。
+2. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.4 方案 A 噪点自适应黑曜石微磨砂护盾（精准镇压脏标与高噪点杂乱文字）
+
+### 做了什么
+- **封面角标与右上按钮升级为方案 A「噪点自适应微磨砂托底」（[media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 在 `64×64` 封面精确像素落点采样中新增高噪点杂乱判定：当局部亮度标准差 `stdDev >= 0.21`、动态范围 `p90 - p10 >= 0.48` 或黑白最坏对比度 `< 205`（如 `PARENTAL ADVISORY` 脏标、碎裂黑白字、强对比条纹）时，自动启用 `shield: true`。
+  - **高噪点角**：平滑浮现一层极克制的黑曜石微磨砂圆托（`rgba(10,10,15,0.72)` + `blur(8px)`）+ 纯白「双纹声核 C」（大卡片右上固定/缩放按钮与小卡片左下角标同步生效），100% 隔绝斑马纹干扰。
+  - **干净纯色 / 平滑渐变角**：`shield: false`，继续保持零底托的纯粹开放「双纹声核 C」+ 精准多色自适应对比。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载后按 `Ctrl+R` 刷新或切歌即可生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.3 去除镂空圆右侧实心块、回归纯粹开放「双纹声核 C」与精准多色高对比自适应算法
+
+### 做了什么
+- **去除实心圆镂空在 C 字开口处残留的“一小坨”实心块（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 根因：由于「4 · 双纹声核 C」右侧天然敞开，在实心圆里镂空必然在右侧留下多余的弯月实心块。
+  - 修复：移除外层实心圆遮罩，回归纯粹开放的双纹声核 C 线条（与桌面图标、系统托盘标、托盘卡片头 100% 视觉统一）。
+- **升级为 `64×64` 精确像素落点采样 + 多色最坏像素高对比求解器（[media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 精确锁定每个角标在封面上的实际像素区域（左上 `18×18px` Logo、右上固定/缩放按钮、小卡片左下角标），不再用粗放 `84×84px` 平均亮度误判。
+  - 扩展候选色池（纯白、深黑曜石、冰青、香槟金、珊瑚橙、电光蓝紫 + 实时计算的局部互补高对比色），按区域内全部像素的 **15% 分位最坏情况感知色差（Redmean ΔE + 亮度差）** 打分：纯暗/纯亮干净封面仍克制选用黑白；遇到黑白混杂字（如 *DEJA VU*、*Stronger*）或红白条纹（如 *Life Is Cool*）时，自动匹配对局部所有像素都具备高对比度的专属色并配反向微光晕，以 `360ms` 平滑过渡。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载后切歌或 `Ctrl+R` 刷新即可生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.2 封面角标全面换装 Cymic 镂空「双纹声核 C」圆章
+
+### 做了什么
+- **封面角标统一为 Cymic 官方镂空圆章（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将大卡片左上角与小卡片左下角的 Spotify 图标统一替换为 Cymic 自己的「4 · 双纹声核 C」SVG `<mask>` 真透明镂空圆章（同步略微放大圆章比例与线条粗细，确保 `13px / 18px` 下依然锐利醒目），保留四角亮度自适应黑白变色。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（热重载即生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.1 封面角标升级为自适应半透明镂空圆章（Spotify / Apple / Cymic 统一）
+
+### 做了什么
+- **封面角标改用真 SVG `<mask>` 半透明镂空圆章（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将大卡片左上角与小卡片左下角的 `MonochromePlatformLogo` 统一升级为实心圆 + 内部完全透明镂空设计：
+    - Spotify：官方同款实心圆镂空 3 道弧波；
+    - Apple Music：实心圆镂空双音符；
+    - 通用 / 本地播放器：实心圆镂空 Cymic 官方「4 · 双纹声核 C」。
+  - 结合 V0.6.0 封面四角实时亮度采样，暗角呈半透明白圆镂空、亮/纯白角（如 DMX）自动切为半透明深黑曜石圆镂空，在高噪点纹理封面上同样一眼清晰且透出底层封面原色。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（纯前端改动，热重载即生效）。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.6.0 正式更名 Cymic、定稿「4 · 双纹声核 C」全套图标与封面四角自适应对比度变色
+
+### 做了什么
+- **全仓正式更名为 Cymic 并启用「4 · 双纹声核 C」品牌图标（[tauri.conf.json](src-tauri/tauri.conf.json) + [Cargo.toml](src-tauri/Cargo.toml) + [lib.rs](src-tauri/src/lib.rs) + [main.rs](src-tauri/src/main.rs) + [package.json](package.json) + [index.html](index.html) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)）**：
+  - 使用 4 倍超采样 + Lanczos 下采样生成全新高精矢量风图标：`icon.png`（`512×512`）、多尺寸 Windows `icon.ico`（`16/24/32/48/64/128/256px`）与透明底系统托盘专用 `tray-icon.png`（`64×64`），同步将 `TrayMenuCard` 顶栏替换为 `双纹声核 C` SVG 标 + `CYMIC` 标识。
+  - 更新应用 `productName`（`Cymic`）、`identifier`（`dev.levi.cymic`）、窗口标题、托盘提示、OAuth 授权回执页与 User-Agent；并在 [lib.rs](src-tauri/src/lib.rs) 加入 `dev.levi.pulse-island → dev.levi.cymic` 的 `spotify_byok.json` 一次性自动无感迁移，保留已有 Spotify Client ID 与登录态。
+- **封面四角区域亮度采样与自适应对比度变色（[media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 在 `extractPaletteFromImage` 已有的 `32×32` 画布中顺带采样左上、右上、左下三个边角区域感知亮度（`luma > 0.56` 判定亮底，耗时 `~0.005ms`）。
+  - 当大卡片左上平台标、右上固定/缩放按钮或小卡片左下角标下方落入浅色/纯白封面区域（如 DMX 封面）时，自动从半透明白平滑切换为**半透明深黑曜石墨色**并反向配浅微光晕，确保暗/亮封面均清晰可辨。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过；因修改了 `Cargo.toml` crate 名与 `tauri.conf.json` 图标/标识，需重启一次 `npm run tauri dev` 加载全新 `cymic.exe` 与托盘图标。
+
+### 待办（用户已登记，后续推进）
+1. 确认封面角标（平台 Logo / Cymic 标）是否进一步采用「Spotify 式镂空圆章 + 自适应变色」。
+2. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.5.31 系统托盘右键菜单黑曜石卡片化定制（零原生灰框、实时专辑微光与弹簧弹出）
+
+### 做了什么
+- **替换 Windows 原生系统托盘右键菜单为黑曜石悬浮卡片（[lib.rs](src-tauri/src/lib.rs) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [App.tsx](src/App.tsx) + [global.css](src/styles/global.css) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - 移除原生系统灰框菜单，改由现有全工作区透明叠加层 0ms 零额外进程渲染 `TrayMenuCard`（`224px` 宽、`18px` 圆角、黑曜石哑光底座 + 实时专辑主色微光晕 + 细颗粒质感 + 弹簧上浮入场动效）。
+  - 托盘交互升级：**左键单击**一键显示/隐藏灵动岛（隐藏时 React 卸载岛体 0% GPU 占用、保持右键托盘卡片随时可唤起）；**右键单击**在托盘图标正上方精准定位弹出，支持点空白处 / `Esc` / 失焦自动收起。
+  - 卡片内置：状态呼吸灯 + 品牌头、显示/隐藏灵动岛开关、重置至顶部居中、仅锁定 Spotify 胶囊开关、内联三段式语言切换器（`自动 / 中 / EN`，取消原生级联二级菜单）、退出应用。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过。
+- 软件更名（单单词组合词/生造词）已整理候选清单待用户选定，定名后同步设计品牌 Logo 与全仓更名。
+
+### 待办（用户已登记，后续推进）
+1. 选定最终单单词品牌名 + 设计全新品牌 Logo/Icon 并完成全仓替换。
+2. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+
+---
+
+## 2026-12-18 — V0.5.30 全链路冷启动提速优化（CJK 字体按需加载、水波与 TLS 惰性初始化、Release 瘦身）
+
+### 做了什么
+- **中文字体 CJK `unicode-range` 按需加载（[global.css](src/styles/global.css)）**：
+  - 为 `Resource Han Rounded CN` 各字重补齐 CJK 字符区间，纯英文首屏 0ms 跳过 15.2MB 中文字体解析，遇到中文字符时即时加载生效。
+- **水波引擎与法线贴图首次展开小卡片时惰性初始化（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [WaterRefractFilter.tsx](src/components/WaterRefractFilter.tsx)）**：
+  - 胶囊冷启动首帧不再编译 `ShallowWaterEngine` 浮点 FBO 与同步烘焙 `256×256` SVG 折射法线 PNG，改为首次进入小卡片态（`waterEnabled === true`）再一次性初始化。
+- **Rust `setup()` 首屏解阻塞（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs)）**：
+  - `SpotifyByokClient` 改为首次 API 请求时惰性构建 `reqwest/rustls` 客户端（避免窗口渲染前同步加载 TLS 根证书库阻塞 80–150ms）。
+  - 调整 `setup()` 顺序先就位主窗口，再将后台静默拉起 `Spotify.exe` 延后 `650ms`，避免冷启动争抢 CPU 与磁盘 I/O。
+- **Release 编译配置优化（[Cargo.toml](src-tauri/Cargo.toml)）**：
+  - 新增 `[profile.release]`（`lto = "thin"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`, `panic = "abort"`），正式打包体积可缩约 35%–45% 且冷读入内存更快。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.29 修复续队 / 跨首跳转后随机播放按钮被自动点灭的 Bug
+
+### 做了什么
+- **保持托管 `uris` 续队期间的随机播放状态不熄灭（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - **根因**：Spotify 服务端在收到 `PUT /play { uris: [...] }` 临时曲目列表时会强制将 `shuffle_state` 重置为 `false`（且 `context_uri` 为 `null`），随后 `syncSpotifyExtra` 轮询同步把插件界面的随机按钮点灭。
+  - **修复**：
+    1. 新增 `managedShuffleRef` 逻辑随机态：在随机模式下触发跨首跳转或队尾续接时锁定逻辑随机态；轮询检测到 `context_uri === null` 时保持界面随机按钮常亮，不让 Spotify 的 `uris` 默认态反向覆盖。
+    2. 在托管 `uris` 会话中手动点击随机按钮也能顺畅开关，不再被 Spotify 的 `uris` 限制报错回弹。
+    3. 切回原生歌单上下文（`play_context`）且逻辑随机为开启时，Rust 端自动同步调用 `set_shuffle(true)` 恢复 Spotify 原生随机状态，两端状态严丝合缝。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.28 顺序播放队列按新添加在前排序、根治歌单续接 `/tracks` 403 空池与空队列上下曲循环续播
+
+### 做了什么
+- **根治队列尾断播、点上下曲反复重播当前歌的真正元凶（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - **根因**：此前 `get_context_cloud_uris` 错调了 Spotify 2026 开发模式已受限的 `/playlists/{id}/tracks` 接口，导致每次静默返回空列表（0 首），方案 B+ 续接与空队点下一首全部落空，最终只剩 1 首歌反复重播。
+  - **修复**：改为直接复用已验证可用的 `get_playlist_detail`（走 `/items` 并兼容 `/tracks` 回退、并发分页、已按 `added_at` 倒序排好「新添加在前」）与 `get_album_detail`，并在打开歌单详情时自动预热 `context_tracks_cache`（0ms 命中）；同时将 `last_context_uri` 持久化至 `spotify_byok.json`，重启也不丢歌单记忆。
+- **顺序播放严格按「新添加的歌曲在前」排序（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 关闭随机播放并点播歌单（或其中任意曲目）时，不再直接交给 Spotify 服务端默认的正序（最老在前）上下文，而是按 `added_at` 倒序从目标曲目起一口气装入最多 **75 首**（到歌单末尾自动无缝循环接回最新曲目），队列展示与歌单列表顺序 100% 一致。
+- **队列末尾自动无痕续播 + 空队上/下一首均可用（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 在不触碰 Spotify 持久用户插队区的前提下：播至 75 首批次最后一首尾声（剩余 `≤1.6s`）自动同歌单无缝衔接下一批 75 首；空队列状态下点击「下一首」或（播放前 5 秒内）点击「上一首」均在当前同歌单内准确前后切歌并补满队列，不再原地重播当前曲目。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过；本轮涉及 Rust 后端改动（`spotify_byok.rs`、`lib.rs`），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.27 彻底根治跨歌单污染与新开歌单卡旧队列 Bug（删除 `/me/player/queue` 写入与红心曲库跨源回退）
+
+### 做了什么
+- **根治点击下一首跨歌单、新开指定歌单仍残留旧队列 Bug（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - **根因**：V0.5.26 在空队时通过 `POST /v1/me/player/queue` 静默插队 6 首并回退读取了「红心喜欢曲库」，而 Spotify 的用户插队区（User Queue）在开启全新歌单时**不会被 `PUT /play` 清空**，导致那 6 首异源曲目永久置顶卡在新歌单前面。
+  - **修复**：
+    1. 彻底移除 `POST /v1/me/player/queue` 自动插队逻辑（含前端空队监听 `useEffect` 与后端 `add_to_queue_uri`），永不再污染 Spotify 持久用户队列。
+    2. 彻底移除 `get_fallback_library_uris`（红心曲库 / 歌手热曲跨源兜底），方案 B+ 尾部续接与空队点击下一首**严格只从当前同一歌单/专辑取曲**（并将单歌单拉取范围从 200 首扩至 500 首），绝不跨歌单乱播。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过；涉及 Rust 后端改动（`spotify_byok.rs`），需重启 `npm run tauri dev` 生效，并在 Spotify 桌面端右侧队列面板点击一次「清除队列」清掉上轮残留的 6 首用户插队曲目。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.26 迷你频谱色谱排序与占比平滑分配、方案 B+ 自动续队（根治队列末尾断播）
+
+### 做了什么
+- **迷你频谱按色谱顺序 + 封面占比分配至 7 柱并平滑衔接（[media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 双重点色封面自动按标准光学色谱（红 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫，色相角升序）排布左右端点色，同时计算两色在封面中的面积占比 `split`（钳位在 `0.22–0.78`）。
+  - `MiniSpectrum` 按占比将两色分配到 7 根柱体上，在交界点 `split` 处以平滑 `smoothstep` S 曲线（约 2–3 柱过渡带）做直线 RGB 渐溶，衔接柔和自然；卡片背景仍锚定封面第一主色不变。
+- **根治方案 B 播到队列最后一首断播 / 显示「暂无待播曲目」（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - **根因**：Spotify 服务端对 `PUT /play { uris: [...] }` 临时曲目列表不触发原生「自动播放」，且此前仅发送 20 首以内可见队列（点到队列最后一首时只剩 1 首），播完即空队列断播。
+  - **修复（方案 B+ 队列尾部自动续接 + 空队兜底）**：
+    1. Rust 端记忆最近活动歌单/专辑 `last_context_uri` 并缓存其云端曲目列表（0ms 命中），将 `play_uris` 上限从 25 扩至 **75 首**：跨首点击队列中任意曲目（哪怕是最后第 20 首）时，先原序放入可见队列剩余曲目，再自动从同歌单续接至最多 75 首（顺序播放按原序循环续接，随机播放随机抽样续接）。
+    2. 新增 `spotify_replenish_queue` 空队自动续播守护（含实时队列二次校验防重复）：若播放中检测到队列见底，自动向 Spotify 队列静默补充 6 首后续曲目（优先同歌单，其次红心曲库/歌手热曲）；在空队状态下点击「下一首」也立即启动新一批曲目续播，永不断播。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过；本轮涉及 Rust 后端改动（`spotify_byok.rs`、`lib.rs`），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.25 播放队列切歌切为方案 B（第 1 首单次 `/next` 保上下文，跨首单次 `uris` 瞬间无缝保序）
+
+### 做了什么
+- **队列跨首切歌改为方案 B（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 彻底移除 V0.5.23 的多步循环 `/next` 与临时静音逻辑，告别逐首翻页延迟：
+    - 点击队列第 1 首（`index === 0`）：直接发单次 `POST /v1/me/player/next` 瞬间到位，完整保留整张歌单上下文与原队列顺序（且兼容本地文件）。
+    - 跨多首点击（`index >= 1`）：直接发单次 `PUT /v1/me/player/play` 传入当前队列从目标曲目起的有序 `uris` 切片——**瞬间一步无缝落位、100% 保持后续可见队列原顺序不重洗牌**，播完剩余队列后由 Spotify 桌面端已开启的自动播放顺滑续接。
+  - 针对无法通过 `uris` 远程直跳的本地导入曲目补上明确中文提示，防止静默误跳。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错零警告通过；涉及 Rust 后端改动（`spotify_byok.rs`），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.24 方案 2+3 封面取色根因修复与纯双端点线性 RGB 渐变
+
+### 做了什么
+- **根治 *The Fame* 等低饱和/黑白系封面取色跑出霓虹紫粉的 3 个 Bug（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  1. **全图面积占比分母**：聚类面积改按全图内部像素 `totalInterior`（784 像素）计算而非仅彩色像素，且副色须真实占全图 `≥12%` 且彩度 `≥0.20`，彻底杜绝暗色/黑白封面上小块肤色或高光杂点冒充第二主色。
+  2. **取消低饱和度硬拉高**：移除 `Math.max(0.28, s * 1.1)` 人工提鲜，忠实保留灰蓝、冷银、暗金等克制饱和度；低彩度/黑白封面（彩度像素 `<12%`）直接走端到端白到深石墨渐变（`#eef1f6 → #4a5160`）。
+  3. **纯双端点线性 RGB 渐变**：彻底放弃 HSL 绕色相环插值，`MiniSpectrum` 直接在左端点 `palette[0]` 与右端点 `palette[2]` 之间做直线 RGB 插值，冷蓝与暖色之间自然过渡为清透中性过渡带，绝不无中生有造出假紫/玫红。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过（按 `Ctrl+R` 刷新即可生效）。
+- 播放队列跳多首切歌的 Spotify Web API 三难权衡（方案 A `context_uri` 一步到位但随机态会重洗牌 vs 方案 B `uris` 一步到位且保当前 20 首队列顺序 vs 混合策略）已查证官方 API 文档并呈交用户拍板。
+
+### 待办（用户已登记，后续推进）
+1. 确认播放队列跨首切歌策略（A / B / 混合），替换当前的循环 `/next` 步进。
+2. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+3. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+4. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.23 修复播放队列切歌打乱后续顺序 Bug（实时队列步进跳转 + 静音防爆音守护）
+
+### 做了什么
+- **根治队列切歌（非下一首）打乱后续队列顺序 Bug（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - **根因**：此前点击播放队列中的歌曲时调用了 `PUT /v1/me/player/play` 并传入 `context_uri + offset`，Spotify 服务端会把每次带 `context_uri` 的 `/play` 请求当作全新会话，**强制重新洗牌（Re-shuffle）整张歌单**（或重置自定义排序/插队曲目），导致后续队列顺序全部被打乱。
+  - **修复**：
+    - Rust 端 `play_queue_track_preserving_context` 改为先查询实时 `/v1/me/player/queue` 精确定位目标曲目的实时序号 `live_idx`（兼容重名曲目、自动切歌位移及队列中的本地导入曲目），直接通过 `POST /v1/me/player/next` 连续步进 `live_idx + 1` 次，**完全不触发上下文重建与重洗牌**，后续队列 100% 保持原顺序续接。
+    - 跨多首跳转（`steps >= 2`）时启用 RAII `LocalMuteGuard`（调用本机 WASAPI 临时静音 Spotify 进程 1ms，到达目标曲目后自动恢复，且前端同步挂起音量图标轮询防闪烁），确保跳过中间曲目零杂音残留。
+    - 前端 `skipGuardRef` 升级为 `targetTitle` 目标锁，屏蔽跨首步进期间 SMTC 短暂上报的中间曲目标题，UI 一步直达目标曲目；同时在当前播放歌单内点选已在队列前 20 首的曲目时，也自动复用此无损步进链路。
+
+### 当前状态
+- 前端 `tsc && vite build` 与 Rust `cargo check` 均零报错通过；本轮涉及 Rust 后端改动（`spotify_byok.rs`、`lib.rs`），需重启 `npm run tauri dev` 生效。
+- 迷你频谱是否改为严格按标准色谱顺序（红→橙→黄→绿→青→蓝→紫）从左到右排列，已向用户如实说明现状并待确认。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.22 180Hz 真实水波增速扩程、前景元素同步光学折射、≤3 重点色精简梯度与大卡片封面无痕渐溶
+
+### 做了什么
+- **浅水波物理步频提至 180Hz、全卡扩散并直达四壁（[FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 根因：此前 `48Hz` 步频的实测波速仅 `58.6 px/s`（慢动作感），且 `0.9885` 阻尼导致波峰走到一半就消散，叠加 `DynamicIsland.tsx` 里硬编码的 `strength: -0.5` 覆盖了新冲量。
+  - 修复：提升至 **180Hz** 固定步进（`K = 1.92`、阻尼 `0.9966`、冲量 `-0.82`），真实波速达 **`220 px/s`**，单击即疾速扩散至四边边界、自然反弹干涉并平稳消散。
+- **前景 UI 元素同频光学折射（[WaterRefractFilter.tsx](src/components/WaterRefractFilter.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 新增零闪烁 120fps SVG `<feDisplacementMap>` 前景折射层（启动一次烘焙静态毛细波法线贴图 + 5 波线性叠加 + 严格锁定 `220 px/s` 物理波速，与底层 WebGL2 水波波峰逐像素同频），包裹 `.island-refract-stage`（`14px` 四边超采样出血防边缘吸附）。
+  - 水波掠过封面、歌名、歌手、频谱柱、进度条与按钮时，真实产生液面光学折射扭曲，波圈平稳扫出最远角后自动清空 `filter` 回归 0% 开销。
+- **迷你频谱与取色严格收敛至「不超过 3 个重点色」（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 提高副色面积门槛（第 2 色 `≥14%`、第 3 色 `≥11%`），彻底杜绝杂色凑数：
+    - 黑白/低彩度封面：端到端纯黑白/深石墨渐变（`#f2f4f8 → #98a0ae → #434956`）；
+    - 单主色封面：同色系由亮到深端到端渐变；
+    - 双主色封面：两主色经最短色相弧自然端到端渐变；
+    - 三重点色封面：按最短色相顺序顺滑排列，不来回跳色；
+  - `MiniSpectrum` 改用最短色相弧 HSL 插值（黑白封面走线性灰度插值），7 根柱体色带干净统一。
+- **大卡片封面与控件交界无痕平滑渐溶（[global.css](src/styles/global.css)）**：
+  - 将 `.poster-hero-img` 底部生硬的 2 节点线性遮罩（`68% → 100%`）替换为 **12 节点 $C^1$ 平滑余弦渐隐曲线**（从 `40%` 起柔缓过渡至 `100%`），并让 `.poster-deck` 上移 `18px` 轻叠在透明尾端之上，即使面对纯白/浅灰底封面（如 *Closer*）也零马赫带横缝。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过；含 WebGL2 着色器与取色逻辑更新，请按 `Ctrl+R` 刷新（或重启 `npm run tauri dev`）生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.21 胶囊超长文本柔滑渐隐、浅水波光学增亮与 36 桶主色聚类取色
+
+### 做了什么
+- **胶囊超长歌名/歌手名统一为卡片同款处理逻辑（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 将横胶囊的 `.compact-title` 与 `.compact-sub` 从生硬省略号（`...`）切换为 `HoverGlideText`：超长歌名自动微缩一档字号（`12.5px → 11.5px`）、右侧柔和渐隐遮罩、鼠标移上文本区平滑滚动展开全文（因仅封面区触发展开小卡片，文本悬停滚动互不冲突）。
+  - 同时为 `HoverGlideText` 补充 `ResizeObserver`，确保形态切换后宽度变化瞬间重测溢出像素。
+- **修复方向 B 透明水体涟漪视觉偏暗（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts)）**：
+  - 根因：除黑曜石底色偏暗外，此前法线增益过保守（`slope * 5.2` 仅产生约 `3°–8°` 倾角），导致菲涅尔边缘光趋近于 0、高光增亮不足 `6/255`。
+  - 优化：将水滴初始冲量适度提升至 `-0.72`（阻尼 `0.9885`），片元着色器将水面折射法线放大至 `slope * 25.0`（约 `15°–35°` 玻璃水波曲率），加入双掠射棚灯高光（冷白主光 + 专辑微染背光，严格扣除平水面基线）与环周菲涅尔边缘光，并把斯涅尔折射位移提升至 `0.88`，在保持静止区 `0.0000` 零灰底的同时，让波纹在暗色黑曜石上清晰透亮。
+- **升级专辑封面取色算法（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 替换旧版 144 点单像素饱和度排序，改为 `32×32` 去边缘 `2px`（784 像素）**36 桶色相面积聚类**，按 `邻域面积^0.62 × 饱和度 × 明度钟形权重` 评选主色与 `≥32°` 分离的副色，并对单色系封面自动生成协调邻近色、对低彩度黑白封面自动切入银灰黑曜石三色组；输出统一校准至感知明度 `44%–72%`，同时略微放宽背景 `calmColor()` 色相保真度（`0.64 → 0.78`）。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过；涉及 WebGL2 着色器与取色缓存，请按 `Ctrl+R` 刷新（或重启 `npm run tauri dev`）生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.20 定型方向 B 浅水波引擎：修水泥灰底与椭圆拉伸，切透明水体折射光学
+
+### 做了什么
+- **移除方向 A 对比分支，定型方向 B（[FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 彻底清理 Navier-Stokes 丝绸流体着色器、鼠标悬停拖尾与右键 A/B 切换逻辑，重命名为轻量单一的 `ShallowWaterEngine`。
+- **修复涟漪扩散呈椭圆形（[FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts)）**：
+  - 将高度场改为 `256×256` 正方形 `RGBA16F` 双缓冲（原生 WebGL2 `gl.LINEAR` 过滤），并在 `WATER_STEP_FRAG` 中按 `u_aspect` 传入等物理步长（`dx = u_stepPhys / u_aspect`，`dy = u_stepPhys`，且双轴步长恒 `>= 1` texel）。无论小卡片（`412×214`）还是展开抽屉（`412×468`），波前均呈严格正圆扩散并保持真实四壁反射与波峰干涉。
+- **修复点击后背景发灰成水泥色，改纯透明水体 + 光学折射（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 根因：此前高光项 `pow(dot(N, H2), 22.0)` 在平水面（`slope = 0`）仍输出约 `0.052` 常数灰底，叠加在黑曜石背景上整张卡瞬间变水泥灰。
+  - 修复：引入严格坡度掩码 `waveMask = smoothstep(0.0025, 0.035, slopeMag)` 并扣除平水面基线高光，保证平静区域增加精确 `0.0000` 灰雾；波纹处按斯涅尔定律对底层专辑黑曜石流光做等比折射与轻微光学色散，仅在隆起波峰叠加清透白菲涅尔高光。
+
+### 当前状态
+- 前端 `tsc && vite build` 零报错通过；因改动了 WebGL2 着色器源码，热重载后需按 `Ctrl+R` 刷新或重启 `npm run tauri dev` 让着色器重新编译生效。
+- 专辑封面取色算法改造方案已评估完毕，待用户确认后落地。
+
+### 待办（用户已登记，后续推进）
+1. 专辑封面取色算法升级（36 桶主色面积聚类 + 黑白封面感知 + 感知明度归一化，待用户确认）。
+2. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+3. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+4. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.19 WebGL2 真实双液态物理引擎（方向 B 浅水波方程 + 方向 A 丝绸流体对比）
+
+### 做了什么
+- **WebGL2 Ping-Pong `RGBA16F` 双液态物理内核（[FluidPhysicsEngine.ts](src/components/FluidPhysicsEngine.ts) + [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 借鉴两个 MIT 协议开源标杆算法（`evanw/webgl-water` 与 `PavelDoGreat/WebGL-Fluid-Simulation`），零外部 npm 依赖，直接在现有 WebGL2 上下文中内置两套真 GPU 偏微分方程求解器，平息后自动 0fps 休眠：
+    - **方向 B（默认 · 真实水面波纹 `water`）**：2D 八邻域各向同性浅水波高度场 PDE（`240×128` 浮点双缓冲），支持真实四壁边界反射折返、多点击波峰波谷干涉交织、斯涅尔定律底层专辑流光折射、双光源菲涅尔镜面高光与波峰焦散微光。
+    - **方向 A（如丝如缕 · 液态丝绸 `silk`）**：2D 不可压缩 Navier-Stokes 黏性流体 + 涡度约束（Vorticity Confinement）+ 10 轮压力 Jacobi 投影 + 染料平流（`320×176`），左键点击绽放四瓣旋涡丝缕，鼠标轻划小卡片空白区拖出柔和丝绸尾迹，并随专辑色调自然消融回黑曜石底色。
+- **零侵入 A/B 实时对比切换（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 仅在小卡片生效（大卡片保持关闭）：**左键点击空白处**触发水滴/旋涡，**右键点击空白处**一键在「方向 B · 真实水面波纹」与「方向 A · 如丝如缕液态丝绸」间实时切换对比（偏好写入 `localStorage`）；移除了旧版预烘焙同心圆 SVG 滤镜与 `LiquidRipple.tsx`。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.18s）零报错通过，纯前端改动，热重载即可直接体验与 A/B 对比。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.18 表单搜索统一淡入淡出收展、横胶囊 7 柱迷你频谱与大卡片顶底吸附偏移修复
+
+### 做了什么
+- **新建歌单与歌单搜索栏统一淡入淡出展开收起（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 将两个内联输入区包裹在 `.inline-dissolve-collapse` 中，使用与全站一致的 `PANEL_DISSOLVE_TRANSITION`（`0.38s`, `cubic-bezier(0.32, 0.08, 0.24, 1)`）同步执行 `opacity` 与 `height: 0 ↔ auto` 柔缓展开/收起，下方列表不再硬跳。
+- **横胶囊迷你频谱扩展为 7 柱（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - `MiniSpectrum` 新增 `bars={7}` 模式，将全量 32 个乐音频段均分为 7 段（宽 `36px` × 高 `22px`），连续三色横向平滑渐变，纯平 120fps GPU `scaleY` 直驱；侧边 `54×78` 竖胶囊保持 5 柱不变。
+- **修复大卡片展开右侧卡片时在顶/底吸附向右偏移 `164px` Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 根因：`computeMagneticSnap` 此前记录了 628px 整体中心（`finalLeft + 314`），但 `computeRestRect` 按 300px 海报主卡中心回算（`cx - 150`），导致顶/底吸附时净偏 `+164px`。
+  - 修复：大卡片展开侧栏时（非右对齐）将 `cx` 锚定到海报主卡中心（`finalLeft + 150`），顶底吸附松手原地直吸、零右偏，后续收放侧栏时主卡位置也严丝合缝。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.16s）零报错通过，纯前端改动，热重载即可直接体验。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.17 输入框去默认光标、迷你频谱纯平 120fps 重构与轻盈回弹手感调校
+
+### 做了什么
+- **移除所有输入框默认聚焦与闪烁光标（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 去除歌单内搜索栏与新建歌单名称输入框的 `autoFocus`，强制需鼠标点击框体后才进入输入态。
+- **迷你频谱去 3D 立体反光 + 去中段水平分割线 + 加高 + 恢复原生 120fps（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：原纵向三段渐变（白高光顶 `0%` → `48%` 暗色过渡）制造出圆柱 3D 光泽与中段水平分界线；同时 `22ms` 限帧 + JS 平滑 + CSS `height` 55ms 过渡三重叠加导致帧率下降与布局重排。
+  - 修复：改为纯平面 2D 横向连续 RGB 插值色（无纵深高光、零中段分割线）；高度由 `16px` 增至 `22px`（竖胶囊 `15px → 18px`）；全面改用无回流的 GPU `transform: scaleY(...)` 按显示器原生刷新率（60/120/144fps）直驱，振幅顺滑干脆。
+- **优化拖动跟手度与轻盈回弹手感（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - `will-change` 收敛为纯 `transform`、收紧阴影栅格开销并将拖动起手阈值由 `4px` 降至 `3px`；
+  - 回弹弹簧由沉重参数（`stiffness: 148, mass: 1.06`）调轻为灵动敏捷参数（`stiffness: 255, damping: 24, mass: 0.68`），跟手轻快、回弹利落柔和。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.25s）零报错通过，纯前端改动，热重载即可直接体验。
+- 待用户确认：横胶囊迷你频谱是否由 5 柱（`24px`）扩至 7 柱（`36px`）以让三色渐变与频段层次更细腻。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.16 迷你频谱全频段连续渐变重构 + 全工作区单坐标系彻底根治 1 帧大重影与 120Hz 柔和磁吸回弹
+
+### 做了什么
+- **胶囊极简频谱全频段覆盖 + 平滑色彩渐变重构（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 根因核查：原 5 柱仅单点抽样 `[2, 6, 12, 18, 25]`，遗漏了 `0–1` 超低音底鼓与 `26–31` 高频泛音，且颜色用 `idx < 2 / < 4` 硬切三段，过渡割裂。
+  - 修复：改为将全部 32 个对数乐音频段（`55Hz–11.5kHz`）完整聚合成 5 个连续频带（超低音 / 暖中低 / 核心人声 / 中高频存在感 / 空气高音）并加听感增益补偿，5 柱颜色改用连续 RGB 样条插值 + 柱体纵/横渐变微光，融为一整条流畅色带。
+- **架构级根治边缘吸附 1 帧大重影（[lib.rs](src-tauri/src/lib.rs) + [App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：Windows 上 Win32 `SetWindowPos`（DWM 进程）与 WebView2 DOM 重排（Chromium GPU 进程）天生异步，只要同时移动 OS 窗口并切换内部 Flex 对齐，就必然产生 1 帧整岛错位大重影。
+  - 根治：将透明穿透叠加窗改为**覆盖当前显示器完整工作区（绝不遮挡任务栏，岛外 100% 穿透）**，删除约 380 行跨进程换锚补丁代码；岛体的拖动、边缘阻力、吸附回弹与形态缩放全部在同一 WebView2 GPU 坐标系内通过 `MotionValue` 完成，**全程零 `SetWindowPos`，从物理机制上 100% 杜绝 1 帧重影**。
+- **120–240fps 柔和弹性回弹动画（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 推到边缘时加入 `0.28x` 阻尼橡皮筋阻力，松手后以柔和的长弹簧（`stiffness: 148, damping: 21, mass: 1.06`，约 `460ms`）在显示器原生刷新率下顺滑回弹至统一 `10px` 边距（含四角与大卡片展开侧栏，零闪屏零跳位）。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.24s）与后端 `cargo check`（2.46s）均零报错零警告通过。
+- 本轮重构了 Rust 窗口工作区初始化与热区命令（[lib.rs](src-tauri/src/lib.rs)），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.15 输入框去白描边、全页面前进后退统一交叉溶解与消除回弹闪烁/大卡片左右跳位
+
+### 做了什么
+- **移除新建歌单与歌单搜索输入框白色描边（[global.css](src/styles/global.css)）**：
+  - 彻底清除 `.byok-input` 与 `.playlist-search-input` / `.playlist-search-bar` 的 `border`、`outline` 与 `box-shadow`，聚焦时改以柔和的暗玻璃微提亮反馈，与整套无描边黑曜石风格统一。
+- **全页面前进后退与展开统一为 `0.38s` 交叉溶解（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将个人歌单列表 ↔ 歌单详情的前进/后退、歌手主页 ↔ 专辑主页跳转与加载完成、以及新建歌单表单与歌单搜索栏显隐，全部接入与菜单切换一致的 `PANEL_DISSOLVE_TRANSITION`（`0.38s`, `cubic-bezier(0.32, 0.08, 0.24, 1)`）柔和淡入淡出动效。
+- **根治边缘用力拖出回弹后的闪烁与大卡片+侧栏左右位移 Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **消除闪烁**：撤除此前换锚时故意隐藏 `81ms` 的 `reanchoring`（`opacity: 0`）遮蔽，改用 `flushSync` 同步提交新对齐锚点与 OS 窗口坐标。
+  - **消除大卡片展开侧栏时的左移再右移（右侧相反）Bug**：根因在于跨边换锚时 `dims.offsetX` 由 `164 → 0`，被外层 `motion.div` 的 `SPRING_TRANSITION` 拖成 350ms 弹簧回弹，同时 `set_island_bounds` 竞态触发了 `clamp_island_in_monitor`。现改用 `instantShellSwap` 在换锚瞬间将 `motion.div` 过渡置 `duration: 0` 并阻断竞态 `set_island_bounds`，实现 0px 错位、零闪烁、零左右摇摆。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.26s）零报错通过，本轮纯前端改动，热重载即可直接体验。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.14 歌单内 0ms 瞬时搜索、回归 1.0 纯不透明黑曜石流光与全向边缘吸附平滑回弹修复
+
+### 做了什么
+- **歌单详情页新增 0ms 瞬时站内搜索（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [i18n/index.ts](src/i18n/index.ts) + [global.css](src/styles/global.css)）**：
+  - 在歌单详情顶栏播放按钮左侧新增极简搜索图标，展开后支持按歌名、歌手、专辑对已加载的全量歌单曲目进行 0ms 本地瞬时筛选（零额外 API 请求，输入时锁定展开不误收，按 `Esc` 或切换歌单自动清空重置），点播筛选结果仍完整保留整张歌单播放上下文。
+- **切回 `1.0` 纯不透明黑曜石流光材质（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [global.css](src/styles/global.css)）**：
+  - WebGL2 切回 `alpha: false`、`outColor = vec4(col, 1.0)` 纯不透明黑曜石底，外壳同步恢复 `#08080b`，零背后杂字穿透；同时保留大卡片底部与右侧栏统一的专辑流光配色。
+- **彻底修复边缘吸附偶发 0 帧瞬移不回弹 Bug（[lib.rs](src-tauri/src/lib.rs)）**：
+  - 根因：此前跨锚点吸附（如 `top → bottom`、`top → top-left`、`free → left`）时因 `align_changed == true`，直接跳过了磁吸缓动循环，走前端 `commit_island_reanchor` 0 帧瞬移到位。
+  - 修复：将 `snap_island_to_edge` 改为两阶段异步执行——**阶段 1** 一律先在原有 `old_align` 下沿反向向量做 14 步（~154ms）三次缓出磁吸回弹动画滑到准确 `10px` 边距；**阶段 2** 落地静止后如锚点变化再原地静默提交新对齐锚点，全方向/全边角均有丝滑物理回弹。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.94s）与后端 `cargo check`（2.47s）均零报错零警告通过。
+- 本轮改动了 Rust 后端（`lib.rs` 两阶段全向平滑回弹），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.13 玻璃透明度 0.99 试测与无损保留 Spotify 完整歌单上下文
+
+### 做了什么
+- **熏黑玻璃透明度调至 `0.99` + 热更新 Uniform 化（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 将 `glassAlpha` 抽为 WebGL2 实时 Uniform `u_alpha` 并设为 `0.99`（后续微调无需重启即可热重载即时生效；如效果一般可一键回退纯不透明）。
+- **无损保留 Spotify 歌单 / 专辑播放上下文（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [media.ts](src/types/media.ts)）**：
+  - `get_extra_state` 读取并缓存当前完整播放上下文 `context.uri`（歌单 / 专辑）。
+  - 在播放队列点播与冷启动恢复播放时，优先以 `context_uri + offset.uri` 跳转，彻底避免此前发 `uris` 数组将大歌单截断为 ≤20 首的临时队列；若无上下文或目标曲目属于临时插队，则自动无感回退原有 `uris` 播放链路，零破坏现有功能。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.75s）与后端 `cargo check`（3.14s）均零报错零警告通过。
+- 本轮改动了 Rust 后端（`spotify_byok.rs` 与 `lib.rs` 上下文保留命令），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.12 深熏黑玻璃透明度校准、阴影去裁切、涟漪超采样防边缘吸附、大卡片全区拖动与专辑玻璃统一
+
+### 做了什么
+- **全局根治封面拖拽图片文件（[App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 在 `window` 捕获阶段全局拦截 `dragstart`，叠加全局 `img { pointer-events: none; -webkit-user-drag: none; }` 与封面 `draggable={false}`，彻底屏蔽原生拖出图片文件。
+- **大卡片封面短按返回 + 按住拖动（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将 `.poster-hero` 纳入统一指针手势判定：移动 `<4px` 松手仍快速返回小卡片，按住移动 `≥4px` 直接以 240Hz 原生拖动整张大卡片。
+- **校准深熏黑玻璃透明度（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 将唯一 WebGL2 玻璃层 `glassAlpha` 由 `0.72` 调深至 `0.91`（压深黑曜石底色），在纯白/彩色背景下仅隐约透出底层色调光影，抑制背后杂乱文字穿透。
+- **消除三形态单色背景阴影裁切灰块（[global.css](src/styles/global.css)）**：
+  - 原 `52px` 外扩阴影超出透明窗口 `10px` 边距被硬裁成灰色方框；现收紧为 `0 3px 9px -2px rgba(0,0,0,0.42), 0 1px 3px rgba(0,0,0,0.24)`，完全收在 `10px` 透明留白内，纯白背景零色块残留。
+- **修复涟漪触碰边缘吸附与白缝撕裂（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 给 `.island-refract-stage` 加 `12px` 四边超采样出血（`inset: -12px; padding: 12px;`）并加大水波扩散半径（`maxCorner * 1.85`），外层 `.island-shell` 刚性裁切圆角；折射采样不再拉进容器外透明像素，波圈保持完整几何弧度平滑离场。
+- **精简各页面刷新按钮（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 移除歌词、播放队列、个人歌单、添加到歌单顶栏的常驻刷新按钮（歌词空白/失败时在居中提示下方保留轻量重试图标），仅在「播放设备」页保留手动刷新扫描。
+- **大卡片底部播放区 & 右侧展开卡片统一为专辑配色 + 深熏黑玻璃（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 移除 `.island-poster` 纯黑死底与 `.poster-side-panel` 藏青硬底，改用 CSS `mask-image` 让专辑封面与歌手头图底部柔和溶入底层专辑色 WebGL2 深熏黑玻璃（侧栏仅叠一层极淡 `rgba(6,6,10,0.22)` 保证长列表高对比可读），整张大卡片浑然一体。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.28s）零报错通过，本轮纯前端改动，热重载即可直接体验。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.11 240Hz 原生拖动、无重影锚点解耦、真单层稳定半透明、反向封面展开与 5 圈物理同心涟漪
+
+### 做了什么
+- **240Hz Rust 原生实时窗口拖动（[lib.rs](src-tauri/src/lib.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 废弃原先每帧异步 `import` + JS IPC 调 `move_island_window` 的低帧拖动方式，改用 Rust `start_island_native_drag` 原生 4ms（~240Hz）轮询 Win32 `GetCursorPos` 直驱窗口位置，彻底消除拖动掉帧滞后。
+- **彻底修复边缘 ↔ 屏幕中央拖动时的闪烁与重影（[lib.rs](src-tauri/src/lib.rs) + [App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 解耦 `dockEdge`（语义吸附边）与 `layoutAlign`（`980×540` 透明窗内 Flex 对齐锚点）：从任意边缘拖回屏幕中央（`free`）时保持原有 `layoutAlign` 不变，不再触发 300px OS 窗口瞬移与重影；跨边换锚时通过 `commit_island_reanchor` 原子掩蔽同步提交，零双影闪烁。
+- **彻底修复半透明时灵时不灵 Bug（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：`.island-shell`（0.74）+ `<canvas>` 内联背景（0.78）+ WebGL2（0.82）三层叠加合成达 `99%` 不透明，且 WebGL2 缺 `preserveDrawingBuffer: true` 导致休眠停帧时缓冲被清掉。
+  - 修复：移除外层重复底色，`.island-shell` 设为 `transparent`，WebGL2 启用 `preserveDrawingBuffer: true` 并作为唯一 `0.72` 熏黑玻璃层，全状态半透明 100% 稳定一致。
+- **胶囊反向交互 + 禁用图片原生拖出（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 胶囊态下**仅悬停专辑封面**触发自动展开小卡片，其余整条胶囊（歌名、歌手、背景内边距、频谱）均保持胶囊态供自由拖动；
+  - 全局 `img` 禁用 `-webkit-user-drag: none` 并给封面补 `draggable={false}` 与 `onDragStart` 拦截，根治按下拖出图片文件变红禁止图标 Bug。
+- **单次点击 5 圈物理同心水波扩散（[LiquidRipple.tsx](src/components/LiquidRipple.tsx)）**：
+  - 单击即生成 5 圈振幅自然递减的同心水波列（`3100ms` 缓慢柔展扩散），仍支持最多 5 次点击波列同时叠加干涉。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.59s）与后端 `cargo check`（2.82s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（240Hz 原生拖动与无重影原子锚点提交），需重启 `npm run tauri dev` 生效。
+- 待用户拍板：1）除「播放设备」外是否移除其余菜单页右上角刷新按钮；2）大卡片底部播放区与右侧展开面板是否统一改用专辑配色 + 熏黑半透明玻璃。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.10 多波叠加轻柔水波涟漪、方案 A 熏黑半透玻璃、9 锚点角落吸附与胶囊封面拖动区
+
+### 做了什么
+- **5 波并发叠加轻柔水波折射涟漪（[LiquidRipple.tsx](src/components/LiquidRipple.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 改为支持最多 5 组水波同时独立传播与线性叠加（SVG `<feComposite operator="arithmetic">` 法线叠加 + `<feColorMatrix>` 每波独立衰减），快速连点不再中断前一波，而是自然叠加出层层密集的同心水波。
+  - 放慢单波扩散时长至 `2600ms`（匀速柔缓向外舒展），降低空间频率与折射幅度（`scale: 22 → 9.5`）并柔化表层纯透明菲涅尔微光，彻底消除震动/喇叭脉冲感。
+- **方案 A · 熏黑半透明玻璃材质试装（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [global.css](src/styles/global.css)）**：
+  - WebGL2 切为 `alpha: true` 预乘透明输出（`~77%–84%` 不透明度），外壳与海报侧栏底座同步微透化，桌面底层明暗色彩可隐约透出（如视觉不满意可一键回退纯黑曜石不透明）。
+- **修复歌手名 / 专辑名右侧空白区误触跳转 Bug（[global.css](src/styles/global.css)）**：
+  - `.expanded-meta-grid` 与 `.poster-text-stack` 改为 `align-items: flex-start`，所有歌手/专辑链接改为 `width: fit-content; max-width: 100%`，点击文字右侧空白处不再误触发跳转，照常响应点击涟漪与拖动。
+- **胶囊态封面静默拖动区 · 方式 A（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 胶囊（含横胶囊与侧边竖胶囊）的专辑封面设为静默拖动区（`data-pill-drag-zone="true"`，零新增 UI）：鼠标悬停在封面上不会自动展开小卡片，按住封面即可直接拖走胶囊；移至歌名或频谱区照常展开。
+- **9 锚点角落吸附彻底消除底边/顶边左右 56px 间隙（[lib.rs](src-tauri/src/lib.rs) + [media.ts](src/types/media.ts) + [App.tsx](src/App.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 新增 `top-left` / `top-right` / `bottom-left` / `bottom-right` 四个角落锚点；在小卡片态拖到左下角或右下角时自动贴角锁定，收回为 `300px` 胶囊后紧贴左右 `10px` 边距，彻底消灭此前的 `56px` 间隙。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.88s）与后端 `cargo check`（2.12s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（9 锚点角落磁吸与热区计算），需重启 `npm run tauri dev` 生效。
+
+### 待办（用户已登记，后续推进）
+1. 歌词样式切换按钮最终方案定型（替换当前 3 个对比原型）。
+2. 系统托盘右键菜单卡片化定制（配色、材质、动效等与灵动岛统一）。
+3. 重新设计软件名称与品牌 Icon。
+
+---
+
+## 2026-12-18 — V0.5.9 透明流体光学折射涟漪与小卡片歌名/歌手/专辑三行独立排版
+
+### 做了什么
+- **小卡片透明流体折射涟漪（[LiquidRipple.tsx](src/components/LiquidRipple.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 废弃原单环彩色 CSS 扫描波，改用启动一次烘焙的有机多波峰毛细水波法线贴图 + SVG `<feDisplacementMap>` 实时光学折射管线（`1480ms` 水动力学衰减扩散，主波峰 + 波谷 + 尾随次级涟漪，带细微角向有机扰动非死板正圆）。
+  - 波峰划过背景色、专辑封面、歌名/歌手文字、频谱与按钮时，真实产生液面像素折射与微凸形变；表层叠加纯透明菲涅尔定向微光（零色染），动画落定后自动撤销 `filter` 回归 0 帧零开销。
+- **小卡片歌名 / 歌手 / 专辑三行独立排版（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 利用左侧 `56×56` 封面的既有纵向高度，将小卡片头部文字改为三行垂直叠排（歌名 `14.5px` / 歌手 `11.5px` / 专辑 `10.5px`），三行均独立占满宽度并接入 `HoverGlideText`（悬停柔滑滚显 + 点击直达歌手/专辑主页），消除超长歌手与专辑同行互相挤压省略的问题，且未增加小卡片总高度。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.13s）零报错通过，热重载即可直接体验（无需重编 Rust）。
+- 待用户拍板：半透明玻璃方案（熏黑半透 vs DXGI 真磨砂）与底边角对齐 + 胶囊无丑抓手拖动方案。
+
+---
+
+## 2026-12-18 — V0.5.8 侧边竖胶囊形态（方案 A）、四边锚点架构彻底修复底边上漂与独显优先渲染
+
+### 做了什么
+- **左右侧边吸附形态 · 方案 A（`54×78` 竖向极简微岛，[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 吸附到屏幕左侧或右侧 `10px` 边距时，收回态自动变为竖向极简微岛（`54×78`，圆角 `20px`）：上方 `36×36` 专辑封面 + 下方 5 柱微光频谱，无文字不挡视野。
+  - 鼠标悬停时直接向屏幕内侧丝滑展开为标准小卡片 / 大卡片；在右侧吸附态展开大卡片侧栏（歌词/队列/歌单等）时自动采用 `row-reverse` 向左内展开，海报主卡固定贴右侧不跑位。
+- **四边锚点架构根治底边吸附悬空与上漂 Bug（[lib.rs](src-tauri/src/lib.rs) + [App.tsx](src/App.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：原 `.tauri-overlay-root` 固定顶部对齐，导致底边收起胶囊时向上缩、展开大卡片时窗口被永久顶高无法回落。
+  - 改造：引入 `dockEdge: "top" | "bottom" | "left" | "right" | "free"`，前端按吸附边动态切换 Flex 锚点（`dock-bottom` 贴底向上生长、`dock-left` 贴左向右生长、`dock-right` 贴右向左生长），Rust `island_inner_offset` 统一驱动磁吸、夹紧与鼠标穿透热区（同时将最小命中宽度下限由 `100px` 降至 `44px` 精确贴合 `54×78` 竖胶囊）。
+  - 底边角落优先识别为 `bottom`（距离容差 `12px`），贴任务栏展开大卡片、切回小卡片、收回胶囊全程死死钉在任务栏上方 `10px`，零上漂。
+- **GPU 独显优先调度（次选核显 / CPU 降级，[main.rs](src-tauri/src/main.rs) + [tauri.conf.json](src-tauri/tauri.conf.json) + [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 进程级导出 `NvOptimusEnablement = 1` 与 `AmdPowerXpressRequestHighPerformance = 1`，请求 NVIDIA/AMD 独显优先接管；
+  - WebView2 窗口追加 `additionalBrowserArgs: "--force-high-performance-gpu"`，无独显或 Eco 屏蔽独显时由 Chromium 自动无缝回退至核显/软件渲染；
+  - WebGL2 背景切换 `powerPreference: "high-performance"` 并恢复播放态 60fps 丝滑流动，同时完整保留暂停态 0fps 自动休眠（不空转风扇）。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.32s）与后端 `cargo check`（2.75s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（`main.rs`、`lib.rs`、`tauri.conf.json`），需重启 `npm run tauri dev` 生效。
+
+---
+
+## 2026-12-18 — V0.5.7 自由拖动与四边磁吸、小卡片点击涟漪与全链路低功耗休眠优化
+
+### 做了什么
+- **全形态自由拖动 + 四边统一 `10px` 磁吸（[lib.rs](src-tauri/src/lib.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 胶囊、小卡片、大卡片任意非交互区域按住移动 `≥5px` 即可自由拖动至屏幕任意位置（拖动期间自动锁定穿透防丢手，兼容高分屏 DPI 与多显示器）。
+  - 松手或自动收回胶囊时，靠近屏幕顶/底/左/右边缘自动以三次缓动磁吸至统一 `10px` 边距（自动避开任务栏），位置自动持久化，并在系统托盘新增「重置位置到顶部居中」。
+  - 在屏幕底边或侧边展开卡片时，自动夹紧保持完整可见不截断。
+- **小卡片空白区点击水波涟漪（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 仅在小卡片生效（大卡片不启用），点击任意非按钮/非链接区域泛起取自当前主题色与柔和白高光混合的同心清透涟漪（`1180ms` 扩散并缓缓归于平静）。
+- **深度低功耗资源瘦身（省电降噪、平衡模式也丝滑）**：
+  - [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)：WebGL2 背景降为 `480×380` + 锁定 **30fps**（砍掉 75%+ iGPU 着色器负载），暂停收敛后**自动休眠至 0fps**；
+  - [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx) 与 `SmoothProgressBar`：暂停落定后全部自动停帧（**0% GPU 空转**），迷你频谱播放态降频至 30fps；
+  - [audio_fft.rs](src-tauri/src/audio_fft.rs)：静音/暂停超过 ~0.45s 自动跳过 2048-FFT 与 IPC 推送并降频休眠（0% CPU/IPC 空转）。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.90s）与后端 `cargo check`（2.66s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（窗口自由拖动、四边磁吸、托盘重置位置与音频静音休眠），需重启 `npm run tauri dev` 生效。
+
+---
+
+## 2026-12-18 — V0.5.6 全站去绿纯白黑曜石统一、双层锚点多语言（中/英 + 动态 API 语言）与 120fps 形态双向流体变换
+
+### 做了什么
+- **全站去 Spotify 绿 · 方案 A（[global.css](src/styles/global.css)）**：将随机/重复按钮及底点、收藏实心、在线设备微光点、大卡片歌单右下角播放圆钮、歌词偏移数值与授权确认钮全部统一为纯粹的黑曜石高对比纯白（`#ffffff` + 柔和白晕），彻底消除第三方品牌色突兀感。
+- **双层锚点多语言适配（[src/i18n/index.ts](src/i18n/index.ts) + [lib.rs](src-tauri/src/lib.rs) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 第一锚点：自动检测操作系统语言（`navigator.language`，中文系统默认 `zh-CN`，其余自动切换 `en`）；
+  - 第二锚点：系统托盘右键菜单新增「语言 / Language」子菜单（跟随系统 / 简体中文 / English），偏好持久化至 `localStorage`；
+  - 后端 [spotify_byok.rs](src-tauri/src/spotify_byok.rs) 同步支持动态切换 `Accept-Language` 请求头（`zh-CN,zh-HK` ↔ `en-US`）并在切换语言时自动清空元数据缓存重新拉取对应语种。
+- **120fps 双向形态流体变换优化（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 修复此前形变期间 WebGL2 画布每帧重建 GPU Backbuffer 造成的管线卡顿，改为一次分配固定高清 `640×520` 缓冲（保留 IGN 三角抖动零色带）；
+  - 弹簧参数微调至 `stiffness: 295, damping: 32, mass: 0.92`（无过冲回弹的丝绒开合感）；
+  - 为小胶囊 ↔ 小卡片 ↔ 大卡片统一加入双向光学缩放 + 错峰入/出场编排（快速干净出场 `130ms` + 错峰柔和绽放入场 `310ms`），并锁定出场层最小宽度防止收起时内容被挤压折行。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.77s）与后端 `cargo check`（2.33s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（系统托盘语言菜单与动态 `Accept-Language`），重启 `npm run tauri dev` 后可右键托盘测试语言切换。
+
+---
+
+## 2026-12-17 — V0.5.5 固定图钉实心白化、歌词切换静默化与 3 套无字极简几何原型
+
+### 做了什么
+- **图钉固定态改为纯白实心（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：大卡片与小卡片的固定按钮移除带斜线的 `<PinOff />`，钉住时保持 `<Pin />` 并切换为纯白实心（`fill="currentColor"`）。
+- **静默切换歌词动效**：移除切换歌词动效时弹出的底部 Toast 提示。
+- **歌词切换按钮 3 套零文字极简几何原型并排预览（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：围绕用户原版“三段选一”逻辑，上线 `粗胶囊三杠`、`三连变形圆点（iOS 分页器风）`、`左对齐厚阶梯三杠` 供实机挑一留用。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.99s）零报错通过（纯前端改动，HMR 热更新生效）。
+
+---
+
+## 2026-12-17 — V0.5.4 进度条真圆角弹头化、修复 FLIP 瞬杀歌词明暗过渡 Bug 与歌词切换按钮 3 方案同屏预览
+
+### 做了什么
+- **进度条去笔尖 + 真实圆角弹头两端（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 移除 `.progress-tip-glow` 柔光笔尖；
+  - 将填充条动画由 `scaleX`（会横向压扁 `border-radius` 导致两端变直角）改为 `overflow: hidden; border-radius: 999px` 容器内的 GPU `translate3d`，轨道与实线两端在任意进度下均保持 100% 不变形的清晰圆角弹头（轨道厚 `4.5px` → 悬停 `6px`）。
+- **修复歌词样式 1 & 3 切行高亮生硬跳变 Bug（[global.css](src/styles/global.css)）**：
+  - 根因：V0.5.3 全量切入 FLIP 时，`useLayoutEffect` 对 `.lyric-row` 临时设置了 `transition: none` + `offsetHeight`，顺带把挂在 `.lyric-row` 上的 `opacity` 过渡直接 0ms 瞬切掉了！
+  - 修复：将 `opacity` 过渡与缩放/扫光全部解耦迁移到内层 `.lyric-line-text`，外层 `.lyric-row` 专责 FLIP 位移，三套歌词全部恢复 `580ms–720ms` 极柔和明暗过渡 + 120fps GPU 滑动。
+- **歌词切换按钮 3 套替代样式同屏预览**：在「歌词」右侧并排展示 `微胶囊（图标+2字）` / `饱满语义单图标` / `Apple 微标方章`，三者联动切换，选定后保留唯一最终样式。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.13s）零报错通过（纯前端改动，HMR 热更新生效）。
+
+---
+
+## 2026-12-17 — V0.5.3 120fps GPU 进度条流光材质、修复歌词 1/3 滚动掉帧（全三套统一 GPU FLIP + 滚动条零回流）与断开连接钮迁至曲库页
+
+### 做了什么
+- **彻底修复歌词样式 1（流光）与样式 3（静谧）自然滚动掉帧（[SmoothScrollArea.tsx](src/components/SmoothScrollArea.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因 1：`SmoothScrollArea` 的 `onScroll` 此前每帧同步读取 `clientHeight / scrollHeight / rail.clientHeight` 造成布局抖动；现改为仅在 `ResizeObserver / MutationObserver` 缓存尺寸，且滚动条隐藏期间 `onScroll` 直接零读写返回。
+  - 根因 2：样式 1 与 3 之前通过主线程每帧修改整数 `scrollTop` 推进，现与样式 2 统一升级为 **120fps GPU 合成 FLIP（`translate3d` 亚像素无级推进）**，全三套歌词均满帧丝滑。
+- **播放进度条 120fps GPU 丝滑延伸 + 柔和流光材质（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 进度条从原先 `10Hz` 改 `width` 升级为独立 `rAF` 驱动 GPU `scaleX` + `translate3d`，向右延伸达到显示器原生 120Hz 亚像素无级流淌；同时主时钟刷新放宽至 `250ms` 进一步省掉 React 重渲染。
+  - 材质升级为细窄暗凹槽轨道（`3.5px → 5.5px`）+ 左半亮银白向右渐变纯白填充 + 前端柔和微光笔尖（`.progress-tip-glow`）。
+- **迁移断开连接按钮至曲库页（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：将队列页右上角的 `<Unlink />` 移至个人歌单（曲库）页刷新按钮右侧，并在曲库页未连接时同步支持直接填入 Client ID 授权。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.35s）零报错通过（纯前端改动，HMR 热更新直接生效）。
+
+---
+
+## 2026-12-17 — V0.5.2 根治 WebGL2 暗部梯田色带（IGN 三角抖动 + 原生分辨率）、全局 120fps 自研悬浮滚动条与解除 60Hz React 全树重渲染
+
+### 做了什么
+- **根治背景渐变「梯田式块状色带」（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 取消原先写死的 `220×140` 低分拉伸，改为按容器实际尺寸 × DPR（最高 `1.5×`）原生像素渲染；
+  - 在 GLSL 片元着色器输出前加入逐通道 **Interleaved Gradient Noise（IGN）三角概率分布抖动**（`±0.92/255`），无需迁移 WebGPU 即可将 8-bit 暗部色带彻底抹平为丝绸级渐变。
+- **解除 60Hz 频谱引发的全树 React 重渲染（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx) + [App.tsx](src/App.tsx)）**：
+  - 频谱数据改用 `spectrumRef` 直接在 `rAF` 内部读取（不再每秒 60 次 `setSpectrum` 触发整个 2200 行 `DynamicIsland` 重渲染），彻底根治拖动滚动条时的掉帧卡顿与播放队列闪烁。
+- **全局自研 120fps 自动隐藏悬浮滚动条（[SmoothScrollArea.tsx](src/components/SmoothScrollArea.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 统一接管歌词、播放队列、个人歌单、播放设备、添加到歌单、歌手主页、专辑页全部 7 个滚动区域，隐藏浏览器原生滚动条；
+  - 静止时完全隐藏；滚轮输入或悬停滑轨时 `420ms` 缓慢亮起，静止 `1.15s` 后 `780ms` 缓慢熄灭；
+  - 内置 `14px` 宽隐形热区，悬停或拖拽时滑块平滑从 `3px` 加宽至 `6.5px`；
+  - 采用 `setPointerCapture` 直写 `scrollTop` + `translate3d`（拖动期间零 React 重渲染），顺滑满帧无闪烁。
+- **歌词手动拖动与自动复位精调（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 按住滚动条拖动期间完全锁止自动追随，不再抢回；
+  - 滚轮停止或松开滚动条后，固定 **`2.2s`** 后由临界阻尼弹簧主动平滑复位至当前歌词（不再拖到 5 秒等下一句切换）。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.96s）零报错通过（纯前端改动，HMR 热更新直接生效）。
+
+---
+
+## 2026-12-17 — V0.5.1 全链路速度优化（歌手 3 路并发 + 缓存 + 0ms 队列移出）、专辑页点击歌手返回、三横线歌词图标与移除冗余光盘图标
+
+### 做了什么
+- **歌手/专辑页 3–4 倍提速（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - `get_artist_detail` 跳过 2026 必挂的 `/top-tracks` 403 往返，通过 `tokio::spawn` **3 路并发**同时拉取歌手资料、热门曲目与专辑列表；热门曲目小封面改用 Spotify 64px 缩略图。
+  - 前端新增 `artistCacheRef` 与 `albumCacheRef` 内存缓存，复开 **0ms 秒开**。
+- **切歌提速与封面零丢帧（[smtc.rs](src-tauri/src/smtc.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - SMTC 轮询间隔从 `160ms` 提速至 `80ms`，且当 Spotify 先写歌名、晚写缩略图时自动重试拉取封面。
+  - 前端 `applyPayload` 取消 `await extractPaletteFromImage` 阻塞，歌名与封面 **0ms 立刻上屏**，后台异步取色；并提前预加载队列前 2 首封面。
+- **彻底解决队列顶部滞留 1 秒 + 提升移出帧率（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 任意方式切歌瞬间，前端 **0ms 立刻弹出队列头部匹配曲目**；云端 `/me/player/queue` 刷新回包时自动过滤滞后返回的“当前在播曲目”，杜绝顶部滞留与闪回；移出动画改为纯 GPU `opacity + y` 高帧率弹簧。
+- **专辑页返回歌手页交互（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：将专辑标题下方的歌手名改为可点击的 `‹ 歌手名` 返回入口（悬停高亮 + 左箭头微动），既不挤占右上角 `×`，也不破坏专辑封面视觉语义，点击直接从缓存 0ms 回到歌手主页。
+- **歌词样式按钮重塑**：移至「歌词」二字右侧，改为**三条等长横线**图标（选第 1/2/3 种动效即高亮对应第 1/2/3 条横线）。
+- **移除专辑页年份左侧无意义小图标**：删除装饰性 `<Disc3 />` 图标与多余引用，信息区更干净。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.86s）与后端 `cargo check`（10.08s）均零报错零警告通过。
+- 本轮修改了 Rust 后端（`spotify_byok.rs`、`smtc.rs`），`tauri dev` 会自动触发重编译或重启后生效。
+
+---
+
+## 2026-12-17 — V0.5.0 歌词三套动效定型（流光 / 涟漪 / 静谧）+ 单图标循环切换与分层微辉光
+
+### 做了什么
+- **单图标循环切换 + 本地持久化（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：移除临时 `A / B / C` 字母槽，改为刷新键左侧单枚动态几何图标（`LyricMotionIcon`），点击循环切换 `流光 (beam)` → `涟漪 (wave)` → `静谧 (calm)` 并闪现 1.5s 轻提示，偏好自动存 `localStorage`。
+- **拉大「流光」与「静谧」的真实观感差异（[global.css](src/styles/global.css)）**：
+  - **流光（`beam`）**：收紧渐变过渡带（`42%–55%`）并拉大暗亮反差（`0.34 → 1.00`）+ 放慢至 `640ms`，自上而下的聚光灯洗亮肉眼可清晰捕捉；叠加以 `filter: drop-shadow` 实现的轻柔白辉光（避免 `text-shadow` 破坏 `background-clip: text`）。
+  - **涟漪（`wave`）**：零下坠 FLIP 液态逐行跟随 + 柔和白辉光。
+  - **静谧（`calm`）**：更舒缓的弹簧推进 + 无辉光纯粹印刷高对比。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.10s）零报错通过（纯前端改动，HMR 热更新生效）。
+
+---
+
+## 2026-12-17 — V0.5.0-rc1 歌词动效 A/B/C 三方案实时对比调试版（物理临界阻尼弹簧滚动）
+
+### 做了什么
+- **替换浏览器原生 `scrollTo` 为自定义物理弹簧引擎（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 采用临界阻尼弹簧（Critically-Damped Spring）逐帧驱动 `scrollTop`，彻底消除原生滚动的急刹与顿挫；手动滚轮浏览自动暂停追随 3 秒，点击任意歌词立即恢复追随。
+  - 固定行字号与字重（改用 `transform: scale` 左对齐微抬），彻底消除切行时的布局重排跳动。
+- **内置三套完整动效方案 + 临时标题栏 `A / B / C` 切换器（[global.css](src/styles/global.css)）**：
+  - **方案 A（物理弹簧 + 自上而下聚光灯纵扫）**：进入当前行时，纯白柔光用 `520ms` 自上而下扫过文字点亮 + 距离阶梯透明度 + `scale(1.055)`。
+  - **方案 B（Apple Music 液态波浪逐行跟随）**：改用同步 **FLIP（First–Last–Invert–Play）**在绘制前精确抵消滚动差值，每行严格从上一帧原位单向丝滑上浮（递增 `32ms` 波浪延迟，彻底消除旧版下坠顿挫），`scale(1.065)` 独立拆到内层文本避免位移冲突。
+  - **方案 C（黑曜石极简焦点）**：更沉稳的临界阻尼滚动 + `640ms` 慢呼吸明暗过渡 + 极克制微抬 `scale(1.035)`。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.09s）零报错通过（纯前端改动，HMR 热更新生效）。待用户逐一体验后选定最终方案，再移除临时 `A / B / C` 切换按钮。
+
+---
+
+## 2026-12-17 — V0.4.9 恢复镜面微针实心厚重质感 & 修复歌手主页专辑名/年份被裁剪隐藏
+
+### 做了什么
+- **恢复镜面微针（`needles`）实心质感（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：移除针芯纵向深浅渐变与双层半透明外罩，改回均匀厚实的实心微针填充，仅在强峰值（`val > 0.24`）时在背后保留极轻单层微晕，消除“半透明空心管”感。
+- **修复歌手主页专辑列表缺少专辑名与发售年份（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：之前歌手页 `.release-cover` 缺少 `.release-cover-wrap` 包裹且设置了 `height: 100%`，把下方的 `.release-name` 与 `.release-year` 挤出卡片边界；补齐 `.release-cover-wrap` 并将 `.release-card` 设为纵向 Flex 后，专辑名与发售年份正常完整展示。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.03s）零报错通过（纯前端改动，HMR 热更新生效）。
+
+---
+
+## 2026-12-17 — V0.4.8 三套主频谱分层克制微辉光（零 `shadowBlur` 120Hz 立体光效）
+
+### 做了什么
+- **分层克制微辉光（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：全程采用轻量 `lighter` 径向/双层叠加（禁用高开销 `ctx.shadowBlur`），保持 120Hz 满帧与刀锋边缘：
+  1. `caps`（重力峰值帽）：柱身保持锐利并在顶沿新增 `1px` 高光亮边，白色峰值帽叠加随 `capAlpha` 高度联动的紧致径向微辉光（跃起微亮、落地熄灭）。
+  2. `matrix`（Hi-Fi 点阵）：顶格白色块叠加紧致 VFD 荧光晕并同步接入平滑 `capAlpha`，最高 2 格有效像素附带微弱荧光外溢。
+  3. `needles`（镜面微针）：按振幅门控叠加双层窄光刃微辉光，针芯采用中亮边柔的纵向高光渐变。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.98s）零报错通过（纯前端改动，HMR 热更新生效）。
+
+---
+
+## 2026-12-17 — V0.4.7 启动即静默预热 Spotify + 本地会话状态持久化缓存
+
+### 做了什么
+- **启动即后台静默预热 Spotify（[lib.rs](src-tauri/src/lib.rs)）**：应用 `.setup` 启动阶段立即在独立后台线程检测 `Spotify.exe`；若尚未运行，立刻以 `--minimized` 静默预拉起，在用户首次悬停或点击播放前即完成 Spotify Connect 热身，大幅消除冷启动迟滞。
+- **跨重启会话缓存（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 使用 `localStorage`（`pulse_island_session_cache_v1`）持久化上次关闭时的**歌曲信息（标题/歌手/专辑/高清封面/主题取色/喜欢/随机/循环/音量）**、**播放进度**、**播放队列**与**个人歌单列表**。
+  - 播放期间每 `2.5s` 节流刷盘，切歌/暂停/退出（`beforeunload` / `pagehide`）立即落盘。
+  - 下次打开 Pulse Island 第一帧（0ms）即还原上次画面与进度（初始为暂停态，不伪造播放），且在 Spotify 冷启动尚未上报元数据期间自动防空帧覆盖。
+- **精准断点续播兜底（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs)）**：若重启后 Spotify 云端播放上下文已失效，点击播放键时 `media_toggle_play` 会自动使用缓存的曲目 URI + 队列 + 上次 `position_ms` 精准续播。
+
+### 当前状态
+- 前端 `tsc && vite build`（2.85s）与后端 `cargo check`（2.61s）均零报错零警告通过。
+- 本轮修改了 Rust 后端，需重启 `npm run tauri dev` 生效。
+
+---
+
+## 2026-12-17 — V0.4.6 后台静默自动唤醒 Spotify（方案 A：不弹主窗直接开播）
+
+### 做了什么
+- **全播控链路自动静默唤醒（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 新增 `put_play_with_auto_wake` 统一接入 `play_uris`、`play_context`、`resume_with_auto_wake`。
+  - 当 Spotify API 返回 `404`（无活跃播放设备）时：
+    1. 优先尝试指定当前已在线但待机的电脑设备直接开播；
+    2. 若无任何在线设备，先用无窗 `tasklist` 确认 `Spotify.exe` 尚未运行（避免二次拉起把主窗弹到前台），再自动定位本机安装路径（兼容标准安装 `%APPDATA%\Spotify\Spotify.exe`、`%LOCALAPPDATA%\Spotify\Spotify.exe` 与微软商店版 `WindowsApps\Spotify.exe`）并以 `--minimized` 静默启动；
+    3. 轮询等待 Spotify Connect 设备上线（最长 10s，默认优先选本机 Computer 设备），上线后自动下发原本的播放/歌单请求（带 1 次音频引擎预热重试）。
+- **播放键冷启动直连（[lib.rs](src-tauri/src/lib.rs)）**：`media_toggle_play` 升级为异步命令，Spotify 完全关闭时直接点灵动岛中心播放键，也会后台静默拉起并恢复播放（未绑 BYOK 的用户亦支持静默拉起后等 SMTC 上线触发）。
+- **冷启动状态提示（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：在「等待播放...」状态下点击播放或选歌单时，底部轻量提示「正在后台静默唤醒 Spotify...」，开播后自动消失。
+
+### 当前状态
+- 前端 `tsc && vite build`（3.11s）与后端 `cargo check`（14.43s）均零报错零警告通过。
+- 本轮修改了 Rust 后端，需重启 `npm run tauri dev` 测试（可彻底退出 Spotify 客户端后，直接在灵动岛点播放键或个人歌单验证）。
+
+---
 
 ## 2026-12-17 — V0.4.5 频谱物理重力帽升级为真实牛顿抛体运动
 

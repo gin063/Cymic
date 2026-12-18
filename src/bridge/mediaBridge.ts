@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { MutableRefObject } from "react";
 import type {
   AlbumDetail,
   ArtistDetail,
   ByokStatus,
+  CornerInkStyle,
+  CoverCornerContrast,
   DeviceItem,
   LyricsState,
   MediaState,
@@ -10,9 +13,13 @@ import type {
   PlaylistItem,
   QueueTrackItem,
   RepeatMode,
+  SearchResultPayload,
   SpectrumFrame,
+  SpectrumGradientSpec,
 } from "../types/media";
 import { createProceduralSpectrumSampler, DEMO_TRACKS } from "./mockTracks";
+import { getResolvedLocale, setAppLocalePref, t } from "../i18n";
+import type { LocalePref } from "../i18n";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -39,6 +46,82 @@ const DEFAULT_BYOK: ByokStatus = {
   redirect_uri: "http://127.0.0.1:43821/callback",
 };
 
+const SESSION_CACHE_KEY = "pulse_island_session_cache_v1";
+
+interface CachedSessionSnapshot {
+  savedAt: number;
+  media: MediaState;
+  queue: QueueTrackItem[];
+  playlists: PlaylistItem[];
+}
+
+function loadCachedSession(): CachedSessionSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedSessionSnapshot>;
+    if (!parsed || !parsed.media || !parsed.media.title || parsed.media.title === "等待播放...") {
+      return null;
+    }
+    return {
+      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : Date.now(),
+      media: {
+        ...parsed.media,
+        isPlaying: false, // Never fake playing state on cold startup before live SMTC confirms
+        palette:
+          Array.isArray(parsed.media.palette) && parsed.media.palette.length === 3
+            ? parsed.media.palette
+            : ["#7c3aed", "#22d3ee", "#ec4899"],
+        durationSec: Math.max(1, Number(parsed.media.durationSec) || 1),
+        positionSec: Math.max(0, Number(parsed.media.positionSec) || 0),
+        volume:
+          typeof parsed.media.volume === "number"
+            ? Math.max(0, Math.min(1, parsed.media.volume))
+            : 1,
+        muted: Boolean(parsed.media.muted),
+        shuffle: Boolean(parsed.media.shuffle),
+        repeatMode: normalizeRepeat(String(parsed.media.repeatMode || "off")),
+        sourceApp: parsed.media.sourceApp || "Spotify",
+      },
+      queue: Array.isArray(parsed.queue) ? parsed.queue.slice(0, 25) : [],
+      playlists: Array.isArray(parsed.playlists) ? parsed.playlists.slice(0, 60) : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSession(
+  media: MediaState,
+  queue: QueueTrackItem[],
+  playlists: PlaylistItem[]
+): void {
+  if (!media.title || media.title === "等待播放...") return;
+  try {
+    // Keep storage light: if HD HTTPS cover is available, avoid persisting giant base64 SMTC blobs
+    const safeCover =
+      media.hdCoverUrl && media.coverUrl.startsWith("data:")
+        ? ""
+        : media.coverUrl.length > 420_000
+          ? ""
+          : media.coverUrl;
+
+    const payload: CachedSessionSnapshot = {
+      savedAt: Date.now(),
+      media: {
+        ...media,
+        coverUrl: safeCover,
+        isPlaying: false,
+      },
+      queue: queue.slice(0, 25),
+      playlists: playlists.slice(0, 60),
+    };
+    window.localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 function rgbToHex(r: number, g: number, b: number): string {
   const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
   return (
@@ -49,46 +132,477 @@ function rgbToHex(r: number, g: number, b: number): string {
   );
 }
 
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) * 0.5;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h * 60, s, l];
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const hn = ((h % 360) + 360) % 360;
+  const sn = Math.max(0, Math.min(1, s));
+  const ln = Math.max(0, Math.min(1, l));
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((hn / 60) % 2) - 1));
+  const m = ln - c * 0.5;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (hn < 60) [r, g, b] = [c, x, 0];
+  else if (hn < 120) [r, g, b] = [x, c, 0];
+  else if (hn < 180) [r, g, b] = [0, c, x];
+  else if (hn < 240) [r, g, b] = [0, x, c];
+  else if (hn < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return rgbToHex((r + m) * 255, (g + m) * 255, (b + m) * 255);
+}
+
+function hueDist(a: number, b: number): number {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+function linearMidHex(hexA: string, hexB: string): string {
+  const parse = (h: string): [number, number, number] => {
+    const clean = h.replace("#", "");
+    const n = parseInt(clean, 16);
+    if (Number.isNaN(n)) return [160, 165, 180];
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  const [r1, g1, b1] = parse(hexA);
+  const [r2, g2, b2] = parse(hexB);
+  return rgbToHex((r1 + r2) * 0.5, (g1 + g2) * 0.5, (b1 + b2) * 0.5);
+}
+
+interface ExtractedCoverPalette {
+  palette: [string, string, string];
+  spectrumGradient: SpectrumGradientSpec;
+  coverCorners: CoverCornerContrast;
+}
+
+/**
+ * Faithful 36-bin Whole-Cover Area Clustering + Spectrum-Ordered Proportional 2-Color Gradient:
+ * - Samples interior 28x28 (784px) of a 32x32 canvas to skip white/black borders
+ * - Measures cluster dominance against WHOLE cover area (totalInterior), not chromatic-only pixels,
+ *   so small skin/glint spots on dark/B&W covers never masquerade as primary colors
+ * - Preserves true cover saturation (zero artificial neon boost)
+ * - For 2-color covers: sorts endpoints by optical spectrum order (Red -> Violet, ascending Hue)
+ *   and passes exact proportional area split to MiniSpectrum for smooth junction distribution!
+ */
 async function extractPaletteFromImage(
   src: string
-): Promise<[string, string, string] | null> {
+): Promise<ExtractedCoverPalette | null> {
   if (!src) return null;
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
       try {
+        // High-precision 64x64 cover decode for exact icon-footprint pixel contrast analysis
+        const SIZE = 64;
+        const MARGIN = 4;
         const canvas = document.createElement("canvas");
-        canvas.width = 24;
-        canvas.height = 24;
+        canvas.width = SIZE;
+        canvas.height = SIZE;
         const ctx = canvas.getContext("2d");
         if (!ctx) return resolve(null);
-        ctx.drawImage(img, 0, 0, 24, 24);
-        const data = ctx.getImageData(0, 0, 24, 24).data;
+        ctx.drawImage(img, 0, 0, SIZE, SIZE);
+        const data = ctx.getImageData(0, 0, SIZE, SIZE).data;
 
-        const buckets: Array<{ r: number; g: number; b: number; sat: number }> = [];
-        for (let i = 0; i < data.length; i += 16) {
-          const r = data[i];
-          const g = data[i + 1];
-          const b = data[i + 2];
-          const max = Math.max(r, g, b);
-          const min = Math.min(r, g, b);
-          const lum = (max + min) / 510;
-          const sat = max === 0 ? 0 : (max - min) / max;
-          if (lum > 0.14 && lum < 0.88) {
-            buckets.push({ r, g, b, sat: sat * (1 - Math.abs(lum - 0.52)) });
+        // Perceptual redmean color distance (fast CIELAB-grade deltaE, range ~0..765)
+        const perceptualDist = (
+          r1: number,
+          g1: number,
+          b1: number,
+          r2: number,
+          g2: number,
+          b2: number
+        ): number => {
+          const rMean = (r1 + r2) * 0.5;
+          const dr = r1 - r2;
+          const dg = g1 - g2;
+          const db = b1 - b2;
+          const dColor = Math.sqrt(
+            (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db
+          );
+          const l1 = (0.299 * r1 + 0.587 * g1 + 0.114 * b1) / 255;
+          const l2 = (0.299 * r2 + 0.587 * g2 + 0.114 * b2) / 255;
+          return dColor + Math.abs(l1 - l2) * 240;
+        };
+
+        /**
+         * Precision multi-color adaptive contrast solver for an exact icon pixel footprint:
+         * - Samples EVERY pixel directly underneath the icon on the 64x64 cover
+         * - Scores curated luxury monochrome + chromatic + dynamic complementary inks by their
+         *   15th-percentile worst-case contrast (so mixed black+white text NEVER fools the solver!)
+         * - Keeps clean monochrome white/obsidian on uniform dark/light covers, and automatically
+         *   steps into vivid high-contrast inks (ice cyan, champagne gold, coral, violet, complementary)
+         *   whenever monochrome would blend into cluttered or saturated cover textures!
+         */
+        const pickAdaptiveCornerInk = (
+          x0: number,
+          y0: number,
+          x1: number,
+          y1: number
+        ): CornerInkStyle => {
+          const pixels: Array<[number, number, number]> = [];
+          const lumas: number[] = [];
+          let sumR = 0;
+          let sumG = 0;
+          let sumB = 0;
+          let sumL = 0;
+          for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+              const idx = (py * SIZE + px) * 4;
+              const r = data[idx];
+              const g = data[idx + 1];
+              const b = data[idx + 2];
+              const l = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+              pixels.push([r, g, b]);
+              lumas.push(l);
+              sumR += r;
+              sumG += g;
+              sumB += b;
+              sumL += l;
+            }
+          }
+          if (pixels.length === 0) {
+            return {
+              color: "rgba(255, 255, 255, 0.90)",
+              shadow: "drop-shadow(0 1px 3px rgba(0, 0, 0, 0.72))",
+              shield: false,
+            };
+          }
+
+          const nPx = pixels.length;
+          const meanL = sumL / nPx;
+          let varSum = 0;
+          for (let i = 0; i < nPx; i++) {
+            const dl = lumas[i] - meanL;
+            varSum += dl * dl;
+          }
+          const stdDev = Math.sqrt(varSum / nPx);
+          const sortedL = [...lumas].sort((a, b) => a - b);
+          const lumaRange =
+            sortedL[Math.floor((nPx - 1) * 0.9)] - sortedL[Math.floor((nPx - 1) * 0.1)];
+
+          const avgR = sumR / nPx;
+          const avgG = sumG / nPx;
+          const avgB = sumB / nPx;
+          const [avgH, avgS, avgL] = rgbToHsl(avgR, avgG, avgB);
+
+          // Measure 3D RGB spread and local pixel-to-pixel RGB edge energy to catch
+          // colored handwritten text / logos on bright or grey covers (e.g. THE POLICE / SYNCHRONICITY)
+          // while staying strictly false on smooth gradients & uniform solid corners!
+          let rgbVarSum = 0;
+          const edges: number[] = [];
+          for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+              const idx = (py * SIZE + px) * 4;
+              const r = data[idx];
+              const g = data[idx + 1];
+              const b = data[idx + 2];
+              const dr = r - avgR;
+              const dg = g - avgG;
+              const db = b - avgB;
+              rgbVarSum += dr * dr + dg * dg + db * db;
+
+              if (px + 1 < x1) {
+                const idxR = (py * SIZE + (px + 1)) * 4;
+                edges.push(
+                  Math.hypot(r - data[idxR], g - data[idxR + 1], b - data[idxR + 2])
+                );
+              }
+              if (py + 1 < y1) {
+                const idxD = ((py + 1) * SIZE + px) * 4;
+                edges.push(
+                  Math.hypot(r - data[idxD], g - data[idxD + 1], b - data[idxD + 2])
+                );
+              }
+            }
+          }
+          const rgbSpread = Math.sqrt(rgbVarSum / nPx);
+          let meanRgbEdge = 0;
+          let p90RgbEdge = 0;
+          if (edges.length > 0) {
+            for (let i = 0; i < edges.length; i++) meanRgbEdge += edges[i];
+            meanRgbEdge /= edges.length;
+            edges.sort((a, b) => a - b);
+            p90RgbEdge = edges[Math.floor((edges.length - 1) * 0.9)];
+          }
+
+          // Check monochrome worst-case contrast first to detect zebra/cluttered text (e.g. Parental Advisory)
+          const monoP15 = (rgb: [number, number, number]): number => {
+            const d = new Float32Array(nPx);
+            for (let i = 0; i < nPx; i++) {
+              const p = pixels[i];
+              d[i] = perceptualDist(rgb[0], rgb[1], rgb[2], p[0], p[1], p[2]);
+            }
+            d.sort();
+            return d[Math.floor(nPx * 0.15)];
+          };
+          const bestMonoP15 = Math.max(monoP15([248, 250, 252]), monoP15([12, 13, 18]));
+
+          // Scheme A: on high-variance clutter (Parental Advisory zebra sticker, colored text/logos),
+          // automatically materialize a restrained frosted obsidian micro-disc + crisp pure-white icon!
+          const isCluttered =
+            stdDev >= 0.19 ||
+            lumaRange >= 0.44 ||
+            bestMonoP15 < 210 ||
+            meanRgbEdge >= 30 ||
+            (p90RgbEdge >= 68 && rgbSpread >= 36);
+          if (isCluttered) {
+            return {
+              color: "rgba(255, 255, 255, 0.94)",
+              shadow: "none",
+              shield: true,
+            };
+          }
+
+          // Clean/uniform corner: bare open icon with multi-color perceptual contrast solver
+          const candidates: Array<{
+            rgb: [number, number, number];
+            css: string;
+            isDark: boolean;
+            bonus: number;
+          }> = [
+            { rgb: [248, 250, 252], css: "rgba(250, 251, 255, 0.92)", isDark: false, bonus: 34 },
+            { rgb: [12, 13, 18], css: "rgba(12, 13, 18, 0.90)", isDark: true, bonus: 30 },
+            { rgb: [104, 236, 246], css: "rgba(104, 236, 246, 0.94)", isDark: false, bonus: 6 },
+            { rgb: [246, 204, 102], css: "rgba(246, 204, 102, 0.94)", isDark: false, bonus: 6 },
+            { rgb: [255, 114, 104], css: "rgba(255, 114, 104, 0.94)", isDark: false, bonus: 4 },
+            { rgb: [148, 162, 255], css: "rgba(148, 162, 255, 0.94)", isDark: false, bonus: 2 },
+          ];
+
+          if (avgS >= 0.18) {
+            const compHex = hslToHex((avgH + 180) % 360, 0.86, avgL > 0.5 ? 0.34 : 0.72);
+            const clean = compHex.replace("#", "");
+            const n = parseInt(clean, 16);
+            const cr = (n >> 16) & 255;
+            const cg = (n >> 8) & 255;
+            const cb = n & 255;
+            candidates.push({
+              rgb: [cr, cg, cb],
+              css: `rgba(${cr}, ${cg}, ${cb}, 0.94)`,
+              isDark: avgL > 0.5,
+              bonus: 8,
+            });
+          }
+
+          let best = candidates[0];
+          let bestScore = -1;
+
+          for (const cand of candidates) {
+            const dists = new Float32Array(nPx);
+            let meanSum = 0;
+            for (let i = 0; i < nPx; i++) {
+              const p = pixels[i];
+              const d = perceptualDist(cand.rgb[0], cand.rgb[1], cand.rgb[2], p[0], p[1], p[2]);
+              dists[i] = d;
+              meanSum += d;
+            }
+            dists.sort();
+            const p15 = dists[Math.floor(nPx * 0.15)];
+            const mean = meanSum / nPx;
+            const score = p15 * 0.74 + mean * 0.26 + cand.bonus;
+            if (score > bestScore) {
+              bestScore = score;
+              best = cand;
+            }
+          }
+
+          return {
+            color: best.css,
+            shadow: best.isDark
+              ? "drop-shadow(0 0 2.5px rgba(255, 255, 255, 0.72)) drop-shadow(0 1px 2px rgba(255, 255, 255, 0.45))"
+              : "drop-shadow(0 1px 3px rgba(0, 0, 0, 0.82)) drop-shadow(0 0 2px rgba(0, 0, 0, 0.55))",
+            shield: false,
+          };
+        };
+
+        // Exact pixel footprints mapped from 300x300 Big Card & 54x54 Small Card cover onto 64x64 canvas:
+        // - Top-left Cymic logo: left 11..30px, top 10..29px -> x: 2..7, y: 2..7
+        // - Top-right Pin/Minimize: right 10..56px, top 10..29px -> x: 52..62, y: 2..7
+        // - Bottom-left Small Card badge: left 4..18px, bottom 4..18px -> x: 4..22, y: 42..60
+        const coverCorners: CoverCornerContrast = {
+          topLeft: pickAdaptiveCornerInk(1, 1, 9, 9),
+          topRight: pickAdaptiveCornerInk(49, 1, 63, 9),
+          bottomLeft: pickAdaptiveCornerInk(4, 42, 22, 60),
+        };
+
+        const BINS = 36;
+        const bins = Array.from({ length: BINS }, (_, idx) => ({
+          idx,
+          count: 0,
+          sumW: 0,
+          sumR: 0,
+          sumG: 0,
+          sumB: 0,
+          sumSat: 0,
+          sumLum: 0,
+        }));
+
+        let totalInterior = 0;
+        let totalChromatic = 0;
+
+        for (let y = MARGIN; y < SIZE - MARGIN; y += 2) {
+          for (let x = MARGIN; x < SIZE - MARGIN; x += 2) {
+            const p = (y * SIZE + x) * 4;
+            const r = data[p];
+            const g = data[p + 1];
+            const b = data[p + 2];
+            const [h, s, l] = rgbToHsl(r, g, b);
+            totalInterior++;
+
+            if (s >= 0.16 && l >= 0.08 && l <= 0.92) {
+              totalChromatic++;
+              const bi = Math.floor(h / 10) % BINS;
+              const bin = bins[bi];
+              const w = (0.35 + s * 0.65) * Math.max(0.2, 1 - Math.abs(l - 0.5) * 0.7);
+              bin.count++;
+              bin.sumW += w;
+              bin.sumR += r * w;
+              bin.sumG += g * w;
+              bin.sumB += b * w;
+              bin.sumSat += s;
+              bin.sumLum += l;
+            }
           }
         }
-        buckets.sort((a, b) => b.sat - a.sat);
-        if (buckets.length < 3) return resolve(null);
-        const c1 = buckets[0];
-        const c2 = buckets[Math.floor(buckets.length * 0.35)];
-        const c3 = buckets[Math.floor(buckets.length * 0.7)];
-        resolve([
-          rgbToHex(c1.r, c1.g, c1.b),
-          rgbToHex(c2.r, c2.g, c2.b),
-          rgbToHex(c3.r, c3.g, c3.b),
-        ]);
+
+        // True monochrome / B&W / near-B&W cover -> clean end-to-end white-to-graphite gradient
+        if (totalInterior === 0 || totalChromatic / totalInterior < 0.12) {
+          const mono: [string, string, string] = ["#eef1f6", "#9ca4b3", "#4a5160"];
+          return resolve({
+            palette: mono,
+            spectrumGradient: { left: mono[0], right: mono[2], split: 0.5, isDual: false },
+            coverCorners,
+          });
+        }
+
+        interface ScoredCluster {
+          h: number;
+          s: number;
+          l: number;
+          fullArea: number;
+          score: number;
+        }
+
+        const clusters: ScoredCluster[] = [];
+        for (let i = 0; i < BINS; i++) {
+          const b = bins[i];
+          if (b.count < 4 || b.sumW <= 0) continue;
+          const prev = bins[(i - 1 + BINS) % BINS];
+          const next = bins[(i + 1) % BINS];
+          // Whole-cover area share (denominator = totalInterior, NOT totalChromatic!)
+          const fullArea = (b.count + (prev.count + next.count) * 0.4) / totalInterior;
+          const avgR = b.sumR / b.sumW;
+          const avgG = b.sumG / b.sumW;
+          const avgB = b.sumB / b.sumW;
+          const [ch, cs, cl] = rgbToHsl(avgR, avgG, avgB);
+          const avgSat = b.sumSat / b.count;
+          const avgLum = b.sumLum / b.count;
+          const lumBell = Math.max(0.18, 1 - Math.pow((avgLum - 0.5) / 0.48, 2));
+          const score =
+            Math.pow(fullArea, 0.72) * (0.24 + Math.pow(avgSat, 1.25)) * lumBell;
+          clusters.push({ h: ch, s: cs, l: cl, fullArea, score });
+        }
+
+        clusters.sort((a, b) => b.score - a.score);
+        if (clusters.length === 0) {
+          const mono: [string, string, string] = ["#eef1f6", "#9ca4b3", "#4a5160"];
+          return resolve({
+            palette: mono,
+            spectrumGradient: { left: mono[0], right: mono[2], split: 0.5, isDual: false },
+            coverCorners,
+          });
+        }
+
+        const primary = clusters[0];
+        // Second endpoint ONLY if it genuinely covers >=12% of the ENTIRE cover and is clearly distinct
+        const secondary =
+          clusters.find(
+            (c) =>
+              c.fullArea >= 0.12 &&
+              c.s >= 0.20 &&
+              hueDist(c.h, primary.h) >= 30
+          ) ?? null;
+
+        // Faithful saturation (zero artificial neon boost); gently keep lightness legible on obsidian
+        const calibrateFaithful = (
+          h: number,
+          s: number,
+          l: number,
+          minL: number,
+          maxL: number
+        ): string => {
+          const normS = Math.max(0.05, Math.min(0.84, s));
+          const normL = Math.max(minL, Math.min(maxL, l));
+          return hslToHex(h, normS, normL);
+        };
+
+        if (secondary) {
+          const hexPrimary = calibrateFaithful(primary.h, primary.s, primary.l, 0.46, 0.68);
+          const hexSecondary = calibrateFaithful(secondary.h, secondary.s, secondary.l, 0.46, 0.68);
+          // Optical spectrum order (Red 0° -> Orange -> Yellow -> Green -> Cyan -> Blue -> Violet 360°)
+          const primaryIsLeft = primary.h <= secondary.h;
+          const leftCluster = primaryIsLeft ? primary : secondary;
+          const rightCluster = primaryIsLeft ? secondary : primary;
+          const leftHex = primaryIsLeft ? hexPrimary : hexSecondary;
+          const rightHex = primaryIsLeft ? hexSecondary : hexPrimary;
+          const rawSplit =
+            leftCluster.fullArea / Math.max(0.001, leftCluster.fullArea + rightCluster.fullArea);
+          const split = Math.max(0.22, Math.min(0.78, rawSplit));
+          resolve({
+            // Keep card background anchored to dominant primary color
+            palette: [hexPrimary, linearMidHex(hexPrimary, hexSecondary), hexSecondary],
+            spectrumGradient: {
+              left: leftHex,
+              right: rightHex,
+              split,
+              isDual: true,
+            },
+            coverCorners,
+          });
+        } else {
+          // Single dominant hue (or restrained low-sat cover like The Fame): cohesive bright -> deep tonal sweep
+          const brightHex = calibrateFaithful(
+            primary.h,
+            primary.s * 0.92,
+            Math.min(0.76, primary.l + 0.14),
+            0.58,
+            0.76
+          );
+          const coreHex = calibrateFaithful(primary.h, primary.s, primary.l, 0.46, 0.62);
+          const deepHex = calibrateFaithful(
+            primary.h,
+            primary.s * 0.88,
+            Math.max(0.32, primary.l - 0.14),
+            0.34,
+            0.48
+          );
+          resolve({
+            palette: [brightHex, coreHex, deepHex],
+            spectrumGradient: {
+              left: brightHex,
+              right: deepHex,
+              split: 0.5,
+              isDual: false,
+            },
+            coverCorners,
+          });
+        }
       } catch {
         resolve(null);
       }
@@ -144,6 +658,7 @@ interface RustSpotifyExtraState {
   artist_id: string | null;
   album_id: string | null;
   album_uri: string | null;
+  context_uri: string | null;
   shuffle: boolean;
   repeat_mode: string;
   is_liked: boolean;
@@ -152,7 +667,7 @@ interface RustSpotifyExtraState {
 export interface MediaBridgeApi {
   isTauri: boolean;
   media: MediaState;
-  spectrum: SpectrumFrame;
+  spectrumRef: MutableRefObject<SpectrumFrame>;
   lyrics: LyricsState;
   queue: QueueTrackItem[];
   queueLoading: boolean;
@@ -167,6 +682,11 @@ export interface MediaBridgeApi {
   playlistDetailLoading: boolean;
   devices: DeviceItem[];
   devicesLoading: boolean;
+  recentTracks: QueueTrackItem[];
+  recentLoading: boolean;
+  recentNeedsReauth: boolean;
+  searchResults: SearchResultPayload | null;
+  searchLoading: boolean;
   byokStatus: ByokStatus;
   byokConnecting: boolean;
   toast: string | null;
@@ -180,22 +700,34 @@ export interface MediaBridgeApi {
   toggleShuffle: () => void;
   cycleRepeat: () => void;
   toggleLike: () => void;
+  checkTrackLiked: (trackId: string) => Promise<boolean>;
+  toggleTrackLike: (trackId: string, nextLike: boolean) => Promise<boolean>;
+  findTrackPlaylists: (trackUri?: string) => Promise<string[]>;
   refreshLyrics: () => void;
   refreshQueue: (silent?: boolean) => void;
+  loadRecentlyPlayed: (silent?: boolean) => void;
+  searchCatalog: (query: string) => Promise<void>;
+  clearSearch: () => void;
   playQueueTrack: (index: number) => void;
-  loadArtistDetail: () => void;
+  loadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
   loadAlbumDetail: (albumIdOverride?: string) => void;
   loadPlaylists: (silent?: boolean) => void;
   loadPlaylistDetail: (playlistId: string) => void;
   clearPlaylistDetail: () => void;
   loadDevices: () => void;
   transferDevice: (deviceId: string, deviceName: string) => void;
-  addCurrentToPlaylist: (playlistId: string, playlistName: string) => Promise<boolean>;
+  addCurrentToPlaylist: (
+    playlistId: string,
+    playlistName: string,
+    trackUriOverride?: string
+  ) => Promise<boolean>;
+  removeFromPlaylist: (playlistId: string, trackUri: string) => Promise<boolean>;
   createPlaylist: (
     name: string,
     description: string,
     isPublic: boolean,
-    addCurrentTrack: boolean
+    addCurrentTrack: boolean,
+    trackUriOverride?: string
   ) => Promise<boolean>;
   playUri: (uri: string) => void;
   playAlbumTrack: (albumUri: string, offsetPosition: number) => void;
@@ -203,7 +735,7 @@ export interface MediaBridgeApi {
   connectByok: (clientId: string) => Promise<boolean>;
   disconnectByok: () => Promise<void>;
   selectDemoTrack: (index: number) => void;
-  syncIslandBounds: (width: number, height: number, offsetX?: number) => void;
+  syncIslandBounds: (left: number, top: number, width: number, height: number) => void;
   clearToast: () => void;
 }
 
@@ -212,24 +744,48 @@ function normalizeRepeat(mode: string): RepeatMode {
   return "off";
 }
 
+function isSameTrackTitle(aTitle: string, aArtist: string, bTitle: string, bArtist: string): boolean {
+  const ta = aTitle.trim().toLowerCase();
+  const tb = bTitle.trim().toLowerCase();
+  if (!ta || !tb || ta !== tb) return false;
+  const aa = aArtist.trim().toLowerCase();
+  const ab = bArtist.trim().toLowerCase();
+  if (!aa || !ab) return true;
+  return aa === ab || aa.includes(ab) || ab.includes(aa);
+}
+
 export function useMediaBridge(): MediaBridgeApi {
   const isTauri = isTauriRuntime();
+  const initialCacheRef = useRef<CachedSessionSnapshot | null | undefined>(undefined);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = isTauri ? loadCachedSession() : null;
+  }
+  const initialCache = initialCacheRef.current;
+
   const [trackIndex, setTrackIndex] = useState(0);
-  const [spectrum, setSpectrum] = useState<SpectrumFrame>(ZERO_SPECTRUM);
+  const spectrumRef = useRef<SpectrumFrame>(ZERO_SPECTRUM);
   const [lyrics, setLyrics] = useState<LyricsState>(EMPTY_LYRICS);
-  const [queue, setQueue] = useState<QueueTrackItem[]>([]);
+  const [queue, setQueue] = useState<QueueTrackItem[]>(() => initialCache?.queue ?? []);
   const [queueLoading, setQueueLoading] = useState(false);
   const [history, setHistory] = useState<QueueTrackItem[]>([]);
   const [artistDetail, setArtistDetail] = useState<ArtistDetail | null>(null);
   const [artistLoading, setArtistLoading] = useState(false);
   const [albumDetail, setAlbumDetail] = useState<AlbumDetail | null>(null);
   const [albumLoading, setAlbumLoading] = useState(false);
-  const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
+  const [playlists, setPlaylists] = useState<PlaylistItem[]>(() => initialCache?.playlists ?? []);
   const [playlistsLoading, setPlaylistsLoading] = useState(false);
   const [playlistDetail, setPlaylistDetail] = useState<PlaylistDetail | null>(null);
   const [playlistDetailLoading, setPlaylistDetailLoading] = useState(false);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  const [recentTracks, setRecentTracks] = useState<QueueTrackItem[]>([]);
+  const [recentLoading, setRecentLoading] = useState(false);
+  const [recentNeedsReauth, setRecentNeedsReauth] = useState(false);
+  const [searchResults, setSearchResults] = useState<SearchResultPayload | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searchSeqRef = useRef(0);
+  const recentTracksRef = useRef(recentTracks);
+  recentTracksRef.current = recentTracks;
   const [byokStatus, setByokStatus] = useState<ByokStatus>(DEFAULT_BYOK);
   const [byokConnecting, setByokConnecting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -237,9 +793,9 @@ export function useMediaBridge(): MediaBridgeApi {
   const initialTrack = DEMO_TRACKS[0];
   const [media, setMedia] = useState<MediaState>(() =>
     isTauri
-      ? {
-          title: "等待播放...",
-          artist: "打开 Spotify 开始播放",
+      ? initialCache?.media ?? {
+          title: t("waitingTitle"),
+          artist: t("waitingSub"),
           album: "",
           coverUrl: "",
           palette: ["#7c3aed", "#22d3ee", "#ec4899"],
@@ -281,18 +837,30 @@ export function useMediaBridge(): MediaBridgeApi {
   const trackIndexRef = useRef(trackIndex);
   trackIndexRef.current = trackIndex;
   const lastCoverRef = useRef<string>("");
-  const lastTrackKeyRef = useRef<string>("");
+  const lastAutoAdvanceKeyRef = useRef<string>("");
+  // Preserves logical Shuffle state while playing plugin-managed `uris` batches
+  // (Spotify forcibly resets `shuffle_state=false` whenever `PUT /play { uris }` is called).
+  const managedShuffleRef = useRef<boolean | null>(null);
+  const lastTrackKeyRef = useRef<string>(
+    initialCache ? `${initialCache.media.title}|${initialCache.media.artist}` : ""
+  );
   const toastTimerRef = useRef<number | null>(null);
   const clockAnchorRef = useRef<{ posSec: number; capturedAtMs: number; isPlaying: boolean }>({
-    posSec: 0,
+    posSec: initialCache?.media.positionSec ?? 0,
     capturedAtMs: performance.now(),
     isPlaying: false,
   });
+  const hasLiveSessionRef = useRef<boolean>(false);
+  const lastCacheSavedAtRef = useRef<number>(0);
 
   // Guard timestamps prevent stale SMTC polls from fighting live user gestures
   const volumeGuardUntilRef = useRef<number>(0);
   const modeGuardUntilRef = useRef<number>(0);
-  const skipGuardRef = useRef<{ oldTitle: string; untilMs: number }>({
+  const skipGuardRef = useRef<{
+    oldTitle: string;
+    targetTitle?: string;
+    untilMs: number;
+  }>({
     oldTitle: "",
     untilMs: 0,
   });
@@ -312,6 +880,8 @@ export function useMediaBridge(): MediaBridgeApi {
   const queueReloadTimersRef = useRef<number[]>([]);
   const playlistCacheRef = useRef<Map<string, PlaylistDetail>>(new Map());
   const playlistLoadSeqRef = useRef<number>(0);
+  const artistCacheRef = useRef<Map<string, ArtistDetail>>(new Map());
+  const albumCacheRef = useRef<Map<string, AlbumDetail>>(new Map());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -400,6 +970,11 @@ export function useMediaBridge(): MediaBridgeApi {
       const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
       if (!extra) return;
       const modeGuarded = performance.now() < modeGuardUntilRef.current;
+      // When Spotify is playing a native context, trust its real shuffle state;
+      // when playing our managed `uris` batch (`context_uri === null`), preserve logical shuffle!
+      if (extra.context_uri) {
+        managedShuffleRef.current = null;
+      }
       setMedia((prev) => ({
         ...prev,
         trackId: extra.track_id ?? prev.trackId,
@@ -408,7 +983,12 @@ export function useMediaBridge(): MediaBridgeApi {
         artistId: extra.artist_id ?? prev.artistId,
         albumId: extra.album_id ?? prev.albumId,
         albumUri: extra.album_uri ?? prev.albumUri,
-        shuffle: modeGuarded ? prev.shuffle : extra.shuffle,
+        contextUri: extra.context_uri ?? prev.contextUri,
+        shuffle: modeGuarded
+          ? prev.shuffle
+          : !extra.context_uri && managedShuffleRef.current !== null
+            ? managedShuffleRef.current
+            : extra.shuffle,
         repeatMode: modeGuarded ? prev.repeatMode : normalizeRepeat(extra.repeat_mode),
         isLiked: extra.is_liked,
       }));
@@ -447,7 +1027,36 @@ export function useMediaBridge(): MediaBridgeApi {
       if (showSpinner) setQueueLoading(true);
       try {
         const list = await invokeTauri<QueueTrackItem[]>("spotify_get_queue");
-        if (list) setQueue(list);
+        if (list) {
+          // Strip stale leading track(s) if Spotify's cloud queue hasn't popped the newly playing track yet
+          const cur = mediaRef.current;
+          let cleaned = list;
+          if (cur.title && cur.title !== "等待播放...") {
+            let stripIdx = 0;
+            while (
+              stripIdx < cleaned.length &&
+              stripIdx < 2 &&
+              ((cur.trackId && cleaned[stripIdx].id === cur.trackId) ||
+                isSameTrackTitle(cur.title, cur.artist, cleaned[stripIdx].title, cleaned[stripIdx].artist))
+            ) {
+              stripIdx += 1;
+            }
+            if (stripIdx > 0) cleaned = cleaned.slice(stripIdx);
+          }
+
+          // Preload upcoming 2 covers into WebView image cache for instant switch feel
+          for (const upcoming of cleaned.slice(0, 2)) {
+            if (upcoming.cover_url) {
+              const preload = new Image();
+              preload.src = upcoming.cover_url;
+            }
+          }
+
+          // On cold startup before Spotify activates playback, keep cached queue instead of wiping to empty
+          if (cleaned.length > 0 || hasLiveSessionRef.current || queueRef.current.length === 0) {
+            setQueue(cleaned);
+          }
+        }
       } catch (e) {
         if (!silent) showToast(String(e));
       } finally {
@@ -476,11 +1085,31 @@ export function useMediaBridge(): MediaBridgeApi {
     if (!isTauri) return;
     let unlistenState: (() => void) | undefined;
     let unlistenSpectrum: (() => void) | undefined;
+    let unlistenLocale: (() => void) | undefined;
     let disposed = false;
 
     (async () => {
       const { listen } = await import("@tauri-apps/api/event");
       if (disposed) return;
+
+      // Sync initial resolved locale (OS auto-detect or saved manual override) to Rust Accept-Language
+      void invokeTauri("spotify_set_locale", { locale: getResolvedLocale() }).catch(() => {});
+
+      unlistenLocale = await listen<string>("app://locale", (event) => {
+        const p = event.payload;
+        if (p === "auto" || p === "zh-CN" || p === "en") {
+          const resolved = setAppLocalePref(p as LocalePref);
+          void invokeTauri("spotify_set_locale", { locale: resolved }).catch(() => {});
+          // Clear cached metadata so next visit fetches localized strings
+          artistCacheRef.current.clear();
+          albumCacheRef.current.clear();
+          playlistCacheRef.current.clear();
+          if (byokRef.current.connected) {
+            void refreshQueue(true);
+            void loadPlaylists(true);
+          }
+        }
+      });
 
       // Load saved BYOK status and warm up queue cache immediately in background
       try {
@@ -499,24 +1128,46 @@ export function useMediaBridge(): MediaBridgeApi {
 
       const applyPayload = async (payload: RustMediaPayload) => {
         const now = performance.now();
-        // If user just clicked Next/Queue track optimistically, ignore stale SMTC frames still reporting the previous track
-        if (
-          now < skipGuardRef.current.untilMs &&
-          payload.title &&
-          payload.title === skipGuardRef.current.oldTitle
-        ) {
-          return;
+        // If Spotify is still cold-booting and reports empty metadata, preserve cached last-session display
+        if (!payload.title.trim()) {
+          if (mediaRef.current.title && mediaRef.current.title !== "等待播放...") {
+            return;
+          }
+        } else {
+          hasLiveSessionRef.current = true;
         }
-        if (payload.title && payload.title !== skipGuardRef.current.oldTitle) {
+
+        // If user just clicked Next/Queue track optimistically, ignore stale or intermediate SMTC frames
+        if (now < skipGuardRef.current.untilMs && payload.title) {
+          const { oldTitle, targetTitle } = skipGuardRef.current;
+          if (targetTitle) {
+            if (payload.title !== targetTitle) {
+              return;
+            }
+            skipGuardRef.current.untilMs = 0;
+          } else if (payload.title === oldTitle) {
+            return;
+          } else {
+            skipGuardRef.current.untilMs = 0;
+          }
+        } else if (payload.title && payload.title !== skipGuardRef.current.oldTitle) {
           skipGuardRef.current.untilMs = 0;
         }
 
-        let nextPalette = mediaRef.current.palette;
         const cover = payload.cover_data_uri ?? "";
         if (cover && cover !== lastCoverRef.current) {
           lastCoverRef.current = cover;
-          const extracted = await extractPaletteFromImage(cover);
-          if (extracted) nextPalette = extracted;
+          // Non-blocking async palette extraction so title & cover paint in 0ms without waiting for canvas decode!
+          void extractPaletteFromImage(cover).then((extracted) => {
+            if (extracted && lastCoverRef.current === cover) {
+              setMedia((prev) => ({
+                ...prev,
+                palette: extracted.palette,
+                spectrumGradient: extracted.spectrumGradient,
+                coverCorners: extracted.coverCorners,
+              }));
+            }
+          });
         }
 
         const trackKey = `${payload.title}|${payload.artist}`;
@@ -540,6 +1191,19 @@ export function useMediaBridge(): MediaBridgeApi {
             ]);
           }
           lastTrackKeyRef.current = trackKey;
+
+          // 0ms immediate queue pop on ANY track advance (auto-finish, shortcut, Spotify app, or UI button)
+          // Eliminates the 1-second stale freeze at top of queue caused by Spotify cloud sync lag!
+          const curQ = queueRef.current;
+          const matchedHeadIdx = curQ
+            .slice(0, 3)
+            .findIndex((item) =>
+              isSameTrackTitle(payload.title, payload.artist, item.title, item.artist)
+            );
+          if (matchedHeadIdx >= 0) {
+            setQueue(curQ.slice(matchedHeadIdx + 1));
+          }
+
           void fetchLyricsForTrack(
             payload.title,
             payload.artist,
@@ -555,8 +1219,8 @@ export function useMediaBridge(): MediaBridgeApi {
               albumId: undefined,
               albumUri: undefined,
             }));
-            window.setTimeout(() => void syncSpotifyExtra(), 240);
-            scheduleQueueAutoRefresh([420]);
+            window.setTimeout(() => void syncSpotifyExtra(), 220);
+            scheduleQueueAutoRefresh([850, 2000]);
           }
         }
 
@@ -606,8 +1270,7 @@ export function useMediaBridge(): MediaBridgeApi {
           title: payload.title || "等待播放...",
           artist: payload.artist || "",
           album: payload.album || "",
-          coverUrl: cover,
-          palette: nextPalette,
+          coverUrl: cover || prev.coverUrl,
           isPlaying: effectivePlaying,
           positionSec: effectivePos,
           durationSec: Math.max(1, payload.duration_sec || 1),
@@ -630,11 +1293,12 @@ export function useMediaBridge(): MediaBridgeApi {
       unlistenSpectrum = await listen<RustSpectrumPayload>(
         "media://spectrum",
         (event) => {
-          setSpectrum({
+          // Mutate ref directly at 60Hz — eliminates 60fps full-tree React re-renders!
+          spectrumRef.current = {
             bins: event.payload.bins,
             bassEnergy: event.payload.bass_energy,
             overallEnergy: event.payload.overall_energy,
-          });
+          };
         }
       );
 
@@ -652,6 +1316,7 @@ export function useMediaBridge(): MediaBridgeApi {
       disposed = true;
       unlistenState?.();
       unlistenSpectrum?.();
+      unlistenLocale?.();
       for (const id of queueReloadTimersRef.current) {
         window.clearTimeout(id);
       }
@@ -665,7 +1330,33 @@ export function useMediaBridge(): MediaBridgeApi {
     scheduleQueueAutoRefresh,
   ]);
 
-  // Smooth 100ms playhead clock in Tauri runtime between SMTC snapshots
+  // Persist last playback snapshot (track info, progress, queue, playlists) across restarts
+  useEffect(() => {
+    if (!isTauri) return;
+    if (!media.title || media.title === "等待播放...") return;
+    const now = performance.now();
+    // Save immediately on pause/track/queue/playlist change; throttle live position updates to ~2.5s
+    if (!media.isPlaying || now - lastCacheSavedAtRef.current >= 2500) {
+      lastCacheSavedAtRef.current = now;
+      saveCachedSession(media, queue, playlists);
+    }
+  }, [isTauri, media, queue, playlists]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const flush = () => {
+      saveCachedSession(mediaRef.current, queueRef.current, playlistsRef.current);
+    };
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [isTauri]);
+
+  // Lightweight 250ms playhead text clock in Tauri runtime (progress bar itself animates at native 120Hz via GPU rAF)
   useEffect(() => {
     if (!isTauri) return;
     const timer = window.setInterval(() => {
@@ -675,11 +1366,11 @@ export function useMediaBridge(): MediaBridgeApi {
       const dur = mediaRef.current.durationSec;
       const nextPos = Math.min(dur, Math.max(0, anchor.posSec + elapsed));
       setMedia((prev) =>
-        Math.abs(prev.positionSec - nextPos) > 0.04
+        Math.abs(prev.positionSec - nextPos) > 0.12
           ? { ...prev, positionSec: nextPos }
           : prev
       );
-    }, 100);
+    }, 250);
     return () => window.clearInterval(timer);
   }, [isTauri]);
 
@@ -735,13 +1426,71 @@ export function useMediaBridge(): MediaBridgeApi {
       }
 
       const effectiveVol = cur.muted ? 0 : cur.volume;
-      setSpectrum(sampler(now / 1000, track.bpm, cur.isPlaying && !cur.muted, effectiveVol));
+      spectrumRef.current = sampler(
+        now / 1000,
+        track.bpm,
+        cur.isPlaying && !cur.muted,
+        effectiveVol
+      );
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [isTauri, refreshQueue]);
+
+  // Seamless end-of-final-track continuation within the SAME playlist (without touching Spotify's User Queue!):
+  // If an Option B 75-track batch ever plays all the way to the last second of its final track,
+  // seamlessly roll into the next 75 tracks of the same playlist (newest-first or shuffled).
+  useEffect(() => {
+    if (
+      !isTauri ||
+      !byokStatus.connected ||
+      !media.isPlaying ||
+      queue.length > 0 ||
+      queueLoading ||
+      media.repeatMode === "track" ||
+      media.durationSec <= 15 ||
+      media.positionSec < media.durationSec - 1.6
+    ) {
+      return;
+    }
+    const key = `${media.trackUri || media.title}|${Math.floor(media.durationSec)}`;
+    if (lastAutoAdvanceKeyRef.current === key) return;
+    lastAutoAdvanceKeyRef.current = key;
+    if (media.shuffle) {
+      managedShuffleRef.current = true;
+    }
+
+    void invokeTauri<boolean>("spotify_replenish_queue", {
+      currentTrackUri: media.trackUri ?? null,
+      artistId: media.artistId ?? null,
+      shuffle: media.shuffle,
+      advanceNow: true,
+      direction: "next",
+    })
+      .then((advanced) => {
+        if (advanced) {
+          scheduleQueueAutoRefresh([650, 1500]);
+        }
+      })
+      .catch(() => {});
+  }, [
+    isTauri,
+    byokStatus.connected,
+    media.isPlaying,
+    media.repeatMode,
+    media.durationSec,
+    media.positionSec,
+    media.title,
+    media.trackUri,
+    media.artistId,
+    media.shuffle,
+    queue.length,
+    queueLoading,
+    invokeTauri,
+    scheduleQueueAutoRefresh,
+  ]);
 
   const selectDemoTrack = useCallback(
     (idx: number) => {
@@ -773,18 +1522,59 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const togglePlay = useCallback(() => {
-    const nextPlaying = !mediaRef.current.isPlaying;
+    const cur = mediaRef.current;
+    const isColdSession = isTauri && !hasLiveSessionRef.current;
+    if (isColdSession) {
+      const fallbackUris: string[] = [];
+      if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
+        fallbackUris.push(cur.trackUri);
+      } else if (cur.trackId) {
+        fallbackUris.push(`spotify:track:${cur.trackId}`);
+      }
+      for (const item of queueRef.current.slice(0, 20)) {
+        const u = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+        if (u && !u.startsWith("spotify:local:") && !fallbackUris.includes(u)) {
+          fallbackUris.push(u);
+        }
+      }
+      const fallbackPositionMs = Math.max(0, Math.round(cur.positionSec * 1000));
+
+      const hintTimer = window.setTimeout(() => {
+        showToast(t("wakingSpotifyToast"));
+      }, 420);
+
+      void invokeTauri("media_toggle_play", {
+        fallbackContextUri: cur.contextUri ?? null,
+        fallbackTrackUri: cur.trackUri ?? (cur.trackId ? `spotify:track:${cur.trackId}` : null),
+        fallbackUris: fallbackUris.length > 0 ? fallbackUris : null,
+        fallbackPositionMs,
+      })
+        .then(() => {
+          window.clearTimeout(hintTimer);
+          setToast(null);
+        })
+        .catch((e) => {
+          window.clearTimeout(hintTimer);
+          showToast(String(e));
+        });
+      return;
+    }
+
+    const nextPlaying = !cur.isPlaying;
     playGuardRef.current = {
       targetPlaying: nextPlaying,
       untilMs: performance.now() + 800,
     };
     clockAnchorRef.current = {
-      posSec: mediaRef.current.positionSec,
+      posSec: cur.positionSec,
       capturedAtMs: performance.now(),
       isPlaying: nextPlaying,
     };
     if (isTauri) {
-      void invokeTauri("media_toggle_play").catch((e) => {
+      void invokeTauri("media_toggle_play", {
+        fallbackUris: null,
+        fallbackPositionMs: null,
+      }).catch((e) => {
         playGuardRef.current.untilMs = 0;
         showToast(String(e));
       });
@@ -819,7 +1609,36 @@ export function useMediaBridge(): MediaBridgeApi {
           isPlaying: true,
         }));
         scheduleQueueAutoRefresh([520]);
+        void invokeTauri("media_next").catch((e) => showToast(String(e)));
+        return;
       }
+
+      // Queue is empty (e.g. reached the final song of a 75-track batch):
+      // continue seamlessly within the SAME remembered playlist/album (newest-first or shuffled)!
+      if (byokRef.current.connected && mediaRef.current.repeatMode !== "track") {
+        if (mediaRef.current.shuffle) {
+          managedShuffleRef.current = true;
+        }
+        void invokeTauri<boolean>("spotify_replenish_queue", {
+          currentTrackUri: mediaRef.current.trackUri ?? null,
+          artistId: mediaRef.current.artistId ?? null,
+          shuffle: mediaRef.current.shuffle,
+          advanceNow: true,
+          direction: "next",
+        })
+          .then((advanced) => {
+            if (advanced) {
+              scheduleQueueAutoRefresh([600, 1400]);
+            } else {
+              void invokeTauri("media_next").catch((e) => showToast(String(e)));
+            }
+          })
+          .catch(() => {
+            void invokeTauri("media_next").catch((e) => showToast(String(e)));
+          });
+        return;
+      }
+
       void invokeTauri("media_next").catch((e) => showToast(String(e)));
       return;
     }
@@ -828,6 +1647,35 @@ export function useMediaBridge(): MediaBridgeApi {
 
   const prevTrack = useCallback(() => {
     if (isTauri) {
+      // If stuck on an empty queue and near the start of the track (<= 5s), step back inside the same playlist!
+      if (
+        byokRef.current.connected &&
+        queueRef.current.length === 0 &&
+        mediaRef.current.positionSec <= 5 &&
+        mediaRef.current.repeatMode !== "track"
+      ) {
+        if (mediaRef.current.shuffle) {
+          managedShuffleRef.current = true;
+        }
+        void invokeTauri<boolean>("spotify_replenish_queue", {
+          currentTrackUri: mediaRef.current.trackUri ?? null,
+          artistId: mediaRef.current.artistId ?? null,
+          shuffle: mediaRef.current.shuffle,
+          advanceNow: true,
+          direction: "prev",
+        })
+          .then((moved) => {
+            if (moved) {
+              scheduleQueueAutoRefresh([600, 1400]);
+            } else {
+              void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+            }
+          })
+          .catch(() => {
+            void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+          });
+        return;
+      }
       void invokeTauri("media_prev").catch((e) => showToast(String(e)));
       return;
     }
@@ -836,7 +1684,7 @@ export function useMediaBridge(): MediaBridgeApi {
     } else {
       selectDemoTrack(trackIndexRef.current - 1);
     }
-  }, [isTauri, invokeTauri, selectDemoTrack, showToast]);
+  }, [isTauri, invokeTauri, selectDemoTrack, showToast, scheduleQueueAutoRefresh]);
 
   const seekTo = useCallback(
     (positionSec: number) => {
@@ -925,6 +1773,9 @@ export function useMediaBridge(): MediaBridgeApi {
     const prevShuffle = mediaRef.current.shuffle;
     const nextShuffle = !prevShuffle;
     modeGuardUntilRef.current = performance.now() + 2200;
+    if (managedShuffleRef.current !== null) {
+      managedShuffleRef.current = nextShuffle;
+    }
     setMedia((prev) => ({ ...prev, shuffle: nextShuffle }));
 
     if (!isTauri) return;
@@ -936,14 +1787,17 @@ export function useMediaBridge(): MediaBridgeApi {
             // Spotify updates its server-side queue asynchronously after shuffle toggle
             scheduleQueueAutoRefresh([420, 1100]);
           }
-        } else {
+        } else if (managedShuffleRef.current === null) {
+          // Only revert when not in a plugin-managed `uris` session (Spotify rejects native shuffle on `uris`)
           setMedia((prev) => ({ ...prev, shuffle: prevShuffle }));
           if (res?.message) showToast(res.message);
         }
       })
       .catch((e) => {
-        setMedia((prev) => ({ ...prev, shuffle: prevShuffle }));
-        showToast(String(e));
+        if (managedShuffleRef.current === null) {
+          setMedia((prev) => ({ ...prev, shuffle: prevShuffle }));
+          showToast(String(e));
+        }
       });
   }, [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh]);
 
@@ -1018,12 +1872,14 @@ export function useMediaBridge(): MediaBridgeApi {
         .map((item) => item.uri || (item.id ? `spotify:track:${item.id}` : ""))
         .filter(Boolean);
 
-      if (uris.length === 0) return;
+      const targetUri = target.uri || (target.id ? `spotify:track:${target.id}` : null);
+      if (!targetUri && !target.title) return;
 
       // Optimistically pop played & skipped items from queue + preview target immediately
       skipGuardRef.current = {
         oldTitle: mediaRef.current.title,
-        untilMs: performance.now() + 1500,
+        targetTitle: target.title,
+        untilMs: performance.now() + 1600,
       };
       setQueue(list.slice(index + 1));
       clockAnchorRef.current = {
@@ -1043,9 +1899,21 @@ export function useMediaBridge(): MediaBridgeApi {
         isPlaying: true,
       }));
 
-      void invokeTauri("spotify_play_uris", { uris })
+      // Keep logical Shuffle lit when Option B+ switches to a managed `uris` batch (index >= 1)
+      if (index >= 1 && mediaRef.current.shuffle) {
+        managedShuffleRef.current = true;
+      }
+
+      void invokeTauri("spotify_play_queue_track", {
+        queueIndex: index,
+        contextUri: mediaRef.current.contextUri ?? null,
+        targetUri,
+        targetTitle: target.title || null,
+        fallbackUris: uris,
+        shuffle: mediaRef.current.shuffle,
+      })
         .then(() => {
-          scheduleQueueAutoRefresh([550, 1400]);
+          scheduleQueueAutoRefresh([500, 1300]);
         })
         .catch((e) => {
           skipGuardRef.current.untilMs = 0;
@@ -1056,77 +1924,92 @@ export function useMediaBridge(): MediaBridgeApi {
     [isTauri, invokeTauri, selectDemoTrack, showToast, scheduleQueueAutoRefresh, refreshQueue]
   );
 
-  const loadArtistDetail = useCallback(() => {
-    const cur = mediaRef.current;
-    if (!isTauri) {
-      const t = DEMO_TRACKS[trackIndexRef.current];
-      setArtistDetail({
-        id: "demo-artist",
-        uri: "spotify:artist:demo",
-        name: t.artist,
-        image_url: t.coverUrl,
-        genres: ["Synth-pop", "Electronic"],
-        top_tracks: DEMO_TRACKS.map((d) => ({
-          id: d.id,
-          uri: `spotify:track:${d.id}`,
-          title: d.title,
-          artist: d.artist,
-          album: d.album,
-          cover_url: d.coverUrl,
-          duration_sec: d.durationSec,
-        })),
-        releases: [
-          {
-            id: "demo-album",
-            uri: "spotify:album:demo",
-            name: t.album,
-            release_date: "2024",
-            album_type: "album",
-            cover_url: t.coverUrl,
-          },
-        ],
-      });
-      return;
-    }
-
-    if (!byokRef.current.connected) {
-      showToast("连接个人 Spotify Client ID 后可查看歌手主页");
-      return;
-    }
-
-    setArtistLoading(true);
-    (async () => {
-      try {
-        let artistId = cur.artistId;
-        if (!artistId) {
-          const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
-          if (extra?.artist_id) {
-            artistId = extra.artist_id;
-            setMedia((prev) => ({
-              ...prev,
-              artistId: extra.artist_id ?? prev.artistId,
-              albumId: extra.album_id ?? prev.albumId,
-              albumUri: extra.album_uri ?? prev.albumUri,
-              hdCoverUrl: extra.hd_cover_url ?? prev.hdCoverUrl,
-            }));
-          }
-        }
-        if (!artistId) {
-          showToast("未获取到当前歌手 ID");
-          return;
-        }
-        const detail = await invokeTauri<ArtistDetail>("spotify_get_artist_detail", {
-          artistId,
-          artistName: cur.artist,
+  const loadArtistDetail = useCallback(
+    (artistIdOverride?: string, artistNameOverride?: string) => {
+      const cur = mediaRef.current;
+      if (!isTauri) {
+        const dt = DEMO_TRACKS[trackIndexRef.current];
+        setArtistDetail({
+          id: artistIdOverride || "demo-artist",
+          uri: `spotify:artist:${artistIdOverride || "demo"}`,
+          name: artistNameOverride || dt.artist,
+          image_url: dt.coverUrl,
+          genres: ["Synth-pop", "Electronic"],
+          top_tracks: DEMO_TRACKS.map((d) => ({
+            id: d.id,
+            uri: `spotify:track:${d.id}`,
+            title: d.title,
+            artist: d.artist,
+            album: d.album,
+            cover_url: d.coverUrl,
+            duration_sec: d.durationSec,
+          })),
+          releases: [
+            {
+              id: "demo-album",
+              uri: "spotify:album:demo",
+              name: dt.album,
+              release_date: "2024",
+              album_type: "album",
+              cover_url: dt.coverUrl,
+            },
+          ],
         });
-        if (detail) setArtistDetail(detail);
-      } catch (e) {
-        showToast(String(e));
-      } finally {
-        setArtistLoading(false);
+        return;
       }
-    })();
-  }, [isTauri, invokeTauri, showToast]);
+
+      if (!byokRef.current.connected) {
+        showToast(t("needByokArtistToast"));
+        return;
+      }
+
+      (async () => {
+        try {
+          let artistId = artistIdOverride || cur.artistId;
+          const nameHint = artistNameOverride || cur.artist;
+          if (!artistId) {
+            setArtistLoading(true);
+            const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
+            if (extra?.artist_id) {
+              artistId = extra.artist_id;
+              setMedia((prev) => ({
+                ...prev,
+                artistId: extra.artist_id ?? prev.artistId,
+                albumId: extra.album_id ?? prev.albumId,
+                albumUri: extra.album_uri ?? prev.albumUri,
+                hdCoverUrl: extra.hd_cover_url ?? prev.hdCoverUrl,
+              }));
+            }
+          }
+          if (!artistId) {
+            showToast(t("missingArtistIdToast"));
+            return;
+          }
+          const cached = artistCacheRef.current.get(artistId);
+          if (cached) {
+            setArtistDetail(cached);
+            setArtistLoading(false);
+            return;
+          }
+          setArtistDetail(null);
+          setArtistLoading(true);
+          const detail = await invokeTauri<ArtistDetail>("spotify_get_artist_detail", {
+            artistId,
+            artistName: nameHint,
+          });
+          if (detail) {
+            artistCacheRef.current.set(artistId, detail);
+            setArtistDetail(detail);
+          }
+        } catch (e) {
+          showToast(String(e));
+        } finally {
+          setArtistLoading(false);
+        }
+      })();
+    },
+    [isTauri, invokeTauri, showToast]
+  );
 
   const loadAlbumDetail = useCallback(
     (albumIdOverride?: string) => {
@@ -1154,15 +2037,15 @@ export function useMediaBridge(): MediaBridgeApi {
       }
 
       if (!byokRef.current.connected) {
-        showToast("连接个人 Spotify Client ID 后可查看专辑主页");
+        showToast(t("needByokAlbumToast"));
         return;
       }
 
-      setAlbumLoading(true);
       (async () => {
         try {
           let albumId = albumIdOverride || cur.albumId;
           if (!albumId) {
+            setAlbumLoading(true);
             const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
             if (extra?.album_id) {
               albumId = extra.album_id;
@@ -1179,10 +2062,21 @@ export function useMediaBridge(): MediaBridgeApi {
             showToast("未获取到当前专辑 ID");
             return;
           }
+          const cached = albumCacheRef.current.get(albumId);
+          if (cached) {
+            setAlbumDetail(cached);
+            setAlbumLoading(false);
+            return;
+          }
+          setAlbumDetail(null);
+          setAlbumLoading(true);
           const detail = await invokeTauri<AlbumDetail>("spotify_get_album_detail", {
             albumId,
           });
-          if (detail) setAlbumDetail(detail);
+          if (detail) {
+            albumCacheRef.current.set(albumId, detail);
+            setAlbumDetail(detail);
+          }
         } catch (e) {
           showToast(String(e));
         } finally {
@@ -1227,21 +2121,39 @@ export function useMediaBridge(): MediaBridgeApi {
     (contextUri: string, offsetPosition?: number, offsetUri?: string) => {
       if (!contextUri) return;
       if (offsetUri && offsetUri.startsWith("spotify:local:")) {
-        showToast("Spotify API 不支持远程播放本地导入曲目，请在 Spotify 客户端中直接播放");
+        showToast(t("localUnsupportedToast"));
         return;
       }
       if (!isTauri) return;
+      // If user clicks an upcoming song inside the SAME active playlist/album that is already
+      // in the live Play Queue, jump via queue-preserving step-skip so Spotify won't re-shuffle!
+      if (offsetUri && mediaRef.current.contextUri === contextUri) {
+        const liveIdx = queueRef.current.findIndex((item) => item.uri === offsetUri);
+        if (liveIdx >= 0) {
+          playQueueTrack(liveIdx);
+          return;
+        }
+      }
+      const isColdIdle =
+        !mediaRef.current.title ||
+        mediaRef.current.title === "等待播放..." ||
+        mediaRef.current.title === "Waiting for playback...";
+      if (isColdIdle) {
+        showToast(t("wakingSpotifyPlayToast"));
+      }
       void invokeTauri("spotify_play_context", {
         contextUri,
         offsetPosition: offsetPosition ?? null,
         offsetUri: offsetUri ?? null,
+        shuffle: mediaRef.current.shuffle,
       })
         .then(() => {
+          if (isColdIdle) setToast(null);
           scheduleQueueAutoRefresh([600, 1500]);
         })
         .catch((e) => showToast(String(e)));
     },
-    [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh]
+    [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh, playQueueTrack]
   );
 
   const loadPlaylists = useCallback(
@@ -1268,7 +2180,7 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
       if (!byokRef.current.connected) {
-        showToast("请在队列页绑定个人 Spotify Client ID 后查看个人歌单");
+        showToast(t("needByokPlaylistsToast"));
         return;
       }
       const showSpinner = !silent && playlistsRef.current.length === 0;
@@ -1413,7 +2325,7 @@ export function useMediaBridge(): MediaBridgeApi {
       }
       void invokeTauri("spotify_transfer_playback", { deviceId })
         .then(() => {
-          showToast(`已切换至 ${deviceName}`);
+          showToast(`${t("switchedDevicePrefix")}${deviceName}`);
           window.setTimeout(() => void loadDevices(), 600);
         })
         .catch((e) => {
@@ -1425,16 +2337,20 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const addCurrentToPlaylist = useCallback(
-    async (playlistId: string, playlistName: string): Promise<boolean> => {
+    async (
+      playlistId: string,
+      playlistName: string,
+      trackUriOverride?: string
+    ): Promise<boolean> => {
       if (!isTauri) {
-        showToast(`已加入「${playlistName}」`);
+        showToast(`${t("addedToPlaylistPrefix")}${playlistName}${t("addedToPlaylistSuffix")}`);
         return true;
       }
       if (!byokRef.current.connected) {
-        showToast("请在队列页绑定个人 Spotify Client ID");
+        showToast(t("needByokGeneralToast"));
         return false;
       }
-      let trackUri = mediaRef.current.trackUri;
+      let trackUri = trackUriOverride || mediaRef.current.trackUri;
       if (!trackUri) {
         try {
           const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
@@ -1451,13 +2367,30 @@ export function useMediaBridge(): MediaBridgeApi {
         }
       }
       if (!trackUri) {
-        showToast("未获取到当前曲目 URI");
+        showToast(t("missingTrackUriToast"));
         return false;
+      }
+      if (playlistId === "__liked__") {
+        const tid = trackUri.startsWith("spotify:track:")
+          ? trackUri.slice("spotify:track:".length)
+          : trackUri;
+        try {
+          await invokeTauri<boolean>("spotify_toggle_like", { trackId: tid, like: true });
+          playlistCacheRef.current.delete("__liked__");
+          if (mediaRef.current.trackId === tid) {
+            setMedia((prev) => ({ ...prev, isLiked: true }));
+          }
+          showToast(t("likedToast"));
+          return true;
+        } catch (e) {
+          showToast(String(e));
+          return false;
+        }
       }
       try {
         await invokeTauri("spotify_add_to_playlist", { playlistId, trackUri });
         playlistCacheRef.current.delete(playlistId);
-        showToast(`已加入「${playlistName}」`);
+        showToast(`${t("addedToPlaylistPrefix")}${playlistName}${t("addedToPlaylistSuffix")}`);
         return true;
       } catch (e) {
         showToast(String(e));
@@ -1467,16 +2400,248 @@ export function useMediaBridge(): MediaBridgeApi {
     [isTauri, invokeTauri, showToast]
   );
 
+  const removeFromPlaylist = useCallback(
+    async (playlistId: string, trackUri: string): Promise<boolean> => {
+      if (!playlistId || !trackUri) return false;
+      if (!isTauri) {
+        setPlaylistDetail((prev) =>
+          prev && prev.id === playlistId
+            ? { ...prev, tracks: prev.tracks.filter((x) => x.uri !== trackUri) }
+            : prev
+        );
+        showToast(t("removedFromPlaylistToast"));
+        return true;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokGeneralToast"));
+        return false;
+      }
+      try {
+        await invokeTauri("spotify_remove_from_playlist", { playlistId, trackUri });
+        playlistCacheRef.current.delete(playlistId);
+        setPlaylistDetail((prev) => {
+          if (!prev || prev.id !== playlistId) return prev;
+          const nextTracks = prev.tracks.filter((x) => x.uri !== trackUri);
+          const updated = { ...prev, tracks: nextTracks };
+          playlistCacheRef.current.set(playlistId, updated);
+          return updated;
+        });
+        setPlaylists((prev) =>
+          prev.map((p) =>
+            p.id === playlistId ? { ...p, track_count: Math.max(0, p.track_count - 1) } : p
+          )
+        );
+        if (playlistId === "__liked__") {
+          const tid = trackUri.startsWith("spotify:track:")
+            ? trackUri.slice("spotify:track:".length)
+            : trackUri;
+          if (mediaRef.current.trackId === tid) {
+            setMedia((prev) => ({ ...prev, isLiked: false }));
+          }
+          showToast(t("unlikedToast"));
+        } else {
+          showToast(t("removedFromPlaylistToast"));
+        }
+        return true;
+      } catch (e) {
+        showToast(String(e));
+        return false;
+      }
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const checkTrackLiked = useCallback(
+    async (trackId: string): Promise<boolean> => {
+      if (!trackId) return false;
+      if (mediaRef.current.trackId === trackId) {
+        return Boolean(mediaRef.current.isLiked);
+      }
+      if (!isTauri || !byokRef.current.connected) return false;
+      try {
+        const res = await invokeTauri<boolean[]>("spotify_check_tracks_liked", {
+          trackIds: [trackId],
+        });
+        return Boolean(res?.[0]);
+      } catch {
+        return false;
+      }
+    },
+    [isTauri, invokeTauri]
+  );
+
+  const findTrackPlaylists = useCallback(
+    async (trackUri?: string): Promise<string[]> => {
+      if (!isTauri || !byokRef.current.connected) return [];
+      let uri = (trackUri ?? mediaRef.current.trackUri ?? "").trim();
+      if (!uri && mediaRef.current.trackId) {
+        uri = `spotify:track:${mediaRef.current.trackId}`;
+      }
+      if (!uri) {
+        try {
+          const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
+          uri = extra?.track_uri ?? (extra?.track_id ? `spotify:track:${extra.track_id}` : "");
+        } catch {
+          // ignore
+        }
+      }
+      if (!uri || uri.startsWith("spotify:local:")) return [];
+      try {
+        const ids = await invokeTauri<string[]>("spotify_find_track_playlists", {
+          trackUri: uri,
+        });
+        return Array.isArray(ids) ? ids : [];
+      } catch {
+        return [];
+      }
+    },
+    [isTauri, invokeTauri]
+  );
+
+  const toggleTrackLike = useCallback(
+    async (trackId: string, nextLike: boolean): Promise<boolean> => {
+      if (!trackId) return false;
+      if (!isTauri) {
+        if (mediaRef.current.trackId === trackId) {
+          setMedia((prev) => ({ ...prev, isLiked: nextLike }));
+        }
+        showToast(nextLike ? t("likedToast") : t("unlikedToast"));
+        return true;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokLikeToast"));
+        return false;
+      }
+      try {
+        await invokeTauri<boolean>("spotify_toggle_like", { trackId, like: nextLike });
+        playlistCacheRef.current.delete("__liked__");
+        if (mediaRef.current.trackId === trackId) {
+          setMedia((prev) => ({ ...prev, isLiked: nextLike }));
+        }
+        setPlaylists((prev) =>
+          prev.map((p) =>
+            p.id === "__liked__"
+              ? { ...p, track_count: Math.max(0, p.track_count + (nextLike ? 1 : -1)) }
+              : p
+          )
+        );
+        showToast(nextLike ? t("likedToast") : t("unlikedToast"));
+        return true;
+      } catch (e) {
+        showToast(String(e));
+        return false;
+      }
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const loadRecentlyPlayed = useCallback(
+    (silent = false) => {
+      if (!isTauri) {
+        setRecentTracks(
+          DEMO_TRACKS.map((d) => ({
+            id: d.id,
+            uri: `spotify:track:${d.id}`,
+            title: d.title,
+            artist: d.artist,
+            album: d.album,
+            cover_url: d.coverUrl,
+            duration_sec: d.durationSec,
+          }))
+        );
+        setRecentNeedsReauth(false);
+        return;
+      }
+      if (!byokRef.current.connected) return;
+      const showSpinner = !silent && recentTracksRef.current.length === 0;
+      if (showSpinner) setRecentLoading(true);
+      void invokeTauri<QueueTrackItem[]>("spotify_get_recently_played")
+        .then((list) => {
+          setRecentNeedsReauth(false);
+          if (Array.isArray(list)) {
+            setRecentTracks(list);
+          }
+        })
+        .catch((e) => {
+          const msg = String(e);
+          if (msg.includes("NEED_REAUTH_RECENT")) {
+            setRecentNeedsReauth(true);
+          } else if (!silent) {
+            showToast(msg);
+          }
+        })
+        .finally(() => {
+          if (showSpinner) setRecentLoading(false);
+        });
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const searchCatalog = useCallback(
+    async (query: string) => {
+      const q = query.trim();
+      const seq = ++searchSeqRef.current;
+      if (!q) {
+        setSearchResults(null);
+        setSearchLoading(false);
+        return;
+      }
+      if (!isTauri) {
+        const low = q.toLowerCase();
+        setSearchResults({
+          tracks: DEMO_TRACKS.filter(
+            (d) => d.title.toLowerCase().includes(low) || d.artist.toLowerCase().includes(low)
+          ).map((d) => ({
+            id: d.id,
+            uri: `spotify:track:${d.id}`,
+            title: d.title,
+            artist: d.artist,
+            album: d.album,
+            cover_url: d.coverUrl,
+            duration_sec: d.durationSec,
+          })),
+          artists: [],
+          albums: [],
+        });
+        return;
+      }
+      if (!byokRef.current.connected) return;
+      setSearchLoading(true);
+      try {
+        const res = await invokeTauri<SearchResultPayload>("spotify_search", { query: q });
+        if (seq === searchSeqRef.current && res) {
+          setSearchResults(res);
+        }
+      } catch (e) {
+        if (seq === searchSeqRef.current) {
+          showToast(String(e));
+        }
+      } finally {
+        if (seq === searchSeqRef.current) {
+          setSearchLoading(false);
+        }
+      }
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const clearSearch = useCallback(() => {
+    searchSeqRef.current += 1;
+    setSearchResults(null);
+    setSearchLoading(false);
+  }, []);
+
   const createPlaylist = useCallback(
     async (
       name: string,
       description: string,
       isPublic: boolean,
-      addCurrentTrack: boolean
+      addCurrentTrack: boolean,
+      trackUriOverride?: string
     ): Promise<boolean> => {
       const cleanName = name.trim();
       if (!cleanName) {
-        showToast("请输入歌单名称");
+        showToast(t("enterPlaylistNameToast"));
         return false;
       }
       if (!isTauri) {
@@ -1489,17 +2654,17 @@ export function useMediaBridge(): MediaBridgeApi {
           cover_url: mediaRef.current.coverUrl,
         };
         setPlaylists((prev) => [fake, ...prev]);
-        showToast(`已新建歌单「${cleanName}」`);
+        showToast(`${t("createdPlaylistPrefix")}${cleanName}」`);
         return true;
       }
       if (!byokRef.current.connected) {
-        showToast("请在队列页绑定个人 Spotify Client ID");
+        showToast(t("needByokGeneralToast"));
         return false;
       }
 
       let initialTrackUri: string | null = null;
       if (addCurrentTrack) {
-        initialTrackUri = mediaRef.current.trackUri ?? null;
+        initialTrackUri = trackUriOverride || mediaRef.current.trackUri || null;
         if (!initialTrackUri) {
           try {
             const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
@@ -1518,11 +2683,16 @@ export function useMediaBridge(): MediaBridgeApi {
           initialTrackUri,
         });
         if (created) {
-          setPlaylists((prev) => [created, ...prev]);
+          setPlaylists((prev) => {
+            if (prev[0]?.id === "__liked__") {
+              return [prev[0], created, ...prev.slice(1)];
+            }
+            return [created, ...prev];
+          });
           showToast(
             initialTrackUri
-              ? `已新建「${created.name}」并加入当前歌曲`
-              : `已新建歌单「${created.name}」`
+              ? `${t("createdPlaylistWithTrackPrefix")}${created.name}${t("createdPlaylistWithTrackSuffix")}`
+              : `${t("createdPlaylistPrefix")}${created.name}」`
           );
           window.setTimeout(() => void loadPlaylists(true), 700);
           return true;
@@ -1555,7 +2725,7 @@ export function useMediaBridge(): MediaBridgeApi {
         if (status) {
           setByokStatus(status);
           byokRef.current = status;
-          showToast("Spotify API 已连接");
+          showToast(t("byokConnectedToast"));
           void syncSpotifyExtra();
           void refreshQueue(true);
           return true;
@@ -1578,14 +2748,14 @@ export function useMediaBridge(): MediaBridgeApi {
       setByokStatus(status);
       byokRef.current = status;
       setQueue([]);
-      showToast("已断开 Spotify API 连接");
+      showToast(t("byokDisconnectedToast"));
     }
   }, [isTauri, invokeTauri, showToast]);
 
   const syncIslandBounds = useCallback(
-    (width: number, height: number, offsetX = 0) => {
+    (left: number, top: number, width: number, height: number) => {
       if (!isTauri) return;
-      void invokeTauri("set_island_bounds", { width, height, offsetX });
+      void invokeTauri("set_island_bounds", { left, top, width, height });
     },
     [isTauri, invokeTauri]
   );
@@ -1593,7 +2763,7 @@ export function useMediaBridge(): MediaBridgeApi {
   return {
     isTauri,
     media,
-    spectrum,
+    spectrumRef,
     lyrics,
     queue,
     queueLoading,
@@ -1608,6 +2778,11 @@ export function useMediaBridge(): MediaBridgeApi {
     playlistDetailLoading,
     devices,
     devicesLoading,
+    recentTracks,
+    recentLoading,
+    recentNeedsReauth,
+    searchResults,
+    searchLoading,
     byokStatus,
     byokConnecting,
     toast,
@@ -1621,8 +2796,14 @@ export function useMediaBridge(): MediaBridgeApi {
     toggleShuffle,
     cycleRepeat,
     toggleLike,
+    checkTrackLiked,
+    toggleTrackLike,
+    findTrackPlaylists,
     refreshLyrics,
     refreshQueue,
+    loadRecentlyPlayed,
+    searchCatalog,
+    clearSearch,
     playQueueTrack,
     loadArtistDetail,
     loadAlbumDetail,
@@ -1632,6 +2813,7 @@ export function useMediaBridge(): MediaBridgeApi {
     loadDevices,
     transferDevice,
     addCurrentToPlaylist,
+    removeFromPlaylist,
     createPlaylist,
     playUri,
     playAlbumTrack,

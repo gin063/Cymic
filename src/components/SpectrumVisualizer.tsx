@@ -1,43 +1,215 @@
 import { useEffect, useRef } from "react";
-import type { SpectrumFrame, SpectrumStyle } from "../types/media";
+import type { MutableRefObject } from "react";
+import type { SpectrumFrame, SpectrumGradientSpec, SpectrumStyle } from "../types/media";
 
 interface MiniSpectrumProps {
-  spectrum: SpectrumFrame;
+  spectrumRef: MutableRefObject<SpectrumFrame>;
   palette: [string, string, string];
+  spectrumGradient?: SpectrumGradientSpec;
   isPlaying: boolean;
+  bars?: 5 | 7;
 }
 
 /**
- * Compact 5-bar luminous capsule visualizer for the collapsed Dynamic Island pill.
+ * Contiguous frequency bands spanning ALL 32 logarithmic FFT bins (55Hz–11.5kHz).
  */
-export function MiniSpectrum({ spectrum, palette, isPlaying }: MiniSpectrumProps) {
-  const sampleIndices = [2, 6, 12, 18, 25];
+const MINI_BANDS_5: ReadonlyArray<{ start: number; end: number; gain: number }> = [
+  { start: 0, end: 4, gain: 0.96 },
+  { start: 5, end: 10, gain: 1.04 },
+  { start: 11, end: 16, gain: 1.14 },
+  { start: 17, end: 23, gain: 1.26 },
+  { start: 24, end: 31, gain: 1.42 },
+];
+
+const MINI_BANDS_7: ReadonlyArray<{ start: number; end: number; gain: number }> = [
+  { start: 0, end: 3, gain: 0.94 },
+  { start: 4, end: 7, gain: 1.0 },
+  { start: 8, end: 11, gain: 1.07 },
+  { start: 12, end: 16, gain: 1.14 },
+  { start: 17, end: 21, gain: 1.23 },
+  { start: 22, end: 26, gain: 1.33 },
+  { start: 27, end: 31, gain: 1.45 },
+];
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  const n = parseInt(full, 16);
+  if (Number.isNaN(n)) return [180, 180, 210];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/**
+ * Proportional 2-endpoint linear RGB gradient:
+ * - For 2-color covers (`isDual`): spectrum-ordered `left -> right`, distributed across the 7 bars
+ *   by each color's cover area share (`split`) with a smooth C1 S-curve junction centered at `split`.
+ * - For 1-color / B&W covers (`!isDual`): full-width end-to-end linear RGB sweep.
+ */
+function sampleMiniSpectrumColor(
+  palette: [string, string, string],
+  spectrumGradient: SpectrumGradientSpec | undefined,
+  t: number
+): [number, number, number] {
+  const clamped = Math.max(0, Math.min(1, t));
+  const leftHex = spectrumGradient?.left ?? palette[0];
+  const rightHex = spectrumGradient?.right ?? palette[2];
+  const c0 = parseHexRgb(leftHex);
+  const c2 = parseHexRgb(rightHex);
+
+  let k = clamped;
+  if (spectrumGradient?.isDual) {
+    const split = Math.max(0.22, Math.min(0.78, spectrumGradient.split));
+    // Smooth ~3-bar transition zone centered right at the area-proportion split
+    const halfBand = 0.24;
+    const edge0 = Math.max(0, split - halfBand);
+    const edge1 = Math.min(1, split + halfBand);
+    const u = Math.max(0, Math.min(1, (clamped - edge0) / Math.max(0.001, edge1 - edge0)));
+    k = u * u * (3 - 2 * u);
+  }
+
+  return [
+    Math.round(c0[0] + (c2[0] - c0[0]) * k),
+    Math.round(c0[1] + (c2[1] - c0[1]) * k),
+    Math.round(c0[2] + (c2[2] - c0[2]) * k),
+  ];
+}
+
+function rgbCss(rgb: [number, number, number], alpha = 1): string {
+  return alpha >= 1
+    ? `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
+    : `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+/**
+ * Compact 5-bar / 7-bar flat luminous capsule visualizer for the collapsed Dynamic Island pill.
+ * - Aggregates ALL 32 logarithmic musical bins (55Hz–11.5kHz) into 5 or 7 balanced bands
+ * - Pure flat 2D continuous horizontal color gradient (zero 3D gloss, zero horizontal seam)
+ * - Drives native 60/120/144fps GPU `scaleY` transforms (zero CSS layout reflow; 0fps when paused)
+ */
+export function MiniSpectrum({
+  spectrumRef,
+  palette,
+  spectrumGradient,
+  isPlaying,
+  bars = 5,
+}: MiniSpectrumProps) {
+  const bands = bars === 7 ? MINI_BANDS_7 : MINI_BANDS_5;
+  const barsRef = useRef<Array<HTMLSpanElement | null>>([]);
+  const smoothRef = useRef<Float32Array>(new Float32Array(7));
+  const propsRef = useRef({ spectrumRef, palette, spectrumGradient, isPlaying, bands });
+  propsRef.current = { spectrumRef, palette, spectrumGradient, isPlaying, bands };
+
+  useEffect(() => {
+    const activeBands = propsRef.current.bands;
+
+    const applyPalette = (playing: boolean) => {
+      const pal = propsRef.current.palette;
+      const specGrad = propsRef.current.spectrumGradient;
+      for (let idx = 0; idx < activeBands.length; idx++) {
+        const el = barsRef.current[idx];
+        if (!el) continue;
+        // Spectrum-ordered proportional 2-color gradient with smooth junction (flat 2D)
+        const tCenter = idx / (activeBands.length - 1);
+        const rgb = sampleMiniSpectrumColor(pal, specGrad, tCenter);
+        el.style.background = rgbCss(rgb);
+        el.style.boxShadow = playing ? `0 0 7px ${rgbCss(rgb, 0.48)}` : "none";
+        el.style.opacity = playing ? "0.95" : "0.35";
+      }
+    };
+
+    const paintResting = () => {
+      applyPalette(false);
+      for (let idx = 0; idx < activeBands.length; idx++) {
+        const el = barsRef.current[idx];
+        if (el) el.style.transform = "scaleY(0.18)";
+      }
+    };
+
+    if (!isPlaying) {
+      smoothRef.current.fill(0);
+      paintResting();
+      return;
+    }
+
+    applyPalette(true);
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+
+      const bins = propsRef.current.spectrumRef.current.bins;
+      const curBands = propsRef.current.bands;
+      const smooth = smoothRef.current;
+      const riseAlpha = 1 - Math.exp(-dt * 28);
+      const fallAlpha = 1 - Math.exp(-dt * 11.5);
+
+      for (let idx = 0; idx < curBands.length; idx++) {
+        const el = barsRef.current[idx];
+        if (!el) continue;
+
+        const band = curBands[idx];
+        let sum = 0;
+        let peak = 0;
+        let count = 0;
+        for (let b = band.start; b <= band.end; b++) {
+          const v = bins[b] ?? 0;
+          sum += v;
+          if (v > peak) peak = v;
+          count++;
+        }
+        const avg = count > 0 ? sum / count : 0;
+        const energy = Math.min(1, (avg * 0.48 + peak * 0.52) * band.gain);
+
+        const alpha = energy > smooth[idx] ? riseAlpha : fallAlpha;
+        smooth[idx] += (energy - smooth[idx]) * alpha;
+        const scaleY = Math.max(0.18, Math.min(1, 0.18 + smooth[idx] * 0.86));
+
+        el.style.transform = `scaleY(${scaleY.toFixed(4)})`;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    isPlaying,
+    bars,
+    palette[0],
+    palette[1],
+    palette[2],
+    spectrumGradient?.left,
+    spectrumGradient?.right,
+    spectrumGradient?.split,
+    spectrumGradient?.isDual,
+  ]);
 
   return (
-    <div className="mini-spectrum" aria-hidden="true">
-      {sampleIndices.map((binIdx, idx) => {
-        const raw = spectrum.bins[binIdx] ?? 0;
-        const heightPct = isPlaying ? Math.max(20, Math.min(100, raw * 105)) : 20;
-        const color = idx < 2 ? palette[0] : idx < 4 ? palette[1] : palette[2];
-        return (
-          <span
-            key={binIdx}
-            className="mini-spectrum-bar"
-            style={{
-              height: `${heightPct}%`,
-              background: color,
-              boxShadow: isPlaying ? `0 0 8px ${color}99` : "none",
-              opacity: isPlaying ? 0.95 : 0.35,
-            }}
-          />
-        );
-      })}
+    <div className={`mini-spectrum ${bars === 7 ? "is-7" : ""}`} aria-hidden="true">
+      {bands.map((_, idx) => (
+        <span
+          key={idx}
+          ref={(el) => {
+            barsRef.current[idx] = el;
+          }}
+          className="mini-spectrum-bar"
+          style={{ transform: "scaleY(0.18)", opacity: 0.35 }}
+        />
+      ))}
     </div>
   );
 }
 
 interface ExpandedSpectrumProps {
-  spectrum: SpectrumFrame;
+  spectrumRef: MutableRefObject<SpectrumFrame>;
   palette: [string, string, string];
   styleMode: SpectrumStyle;
   isPlaying: boolean;
@@ -98,14 +270,19 @@ function rgba(rgb: [number, number, number], a: number): string {
  * 3. needles — Mirrored Center Needles (Apple-minimal symmetric micro-bars)
  */
 export function ExpandedSpectrum({
-  spectrum,
+  spectrumRef,
   palette,
   styleMode,
   isPlaying,
 }: ExpandedSpectrumProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stateRef = useRef({ spectrum, palette, styleMode, isPlaying });
-  stateRef.current = { spectrum, palette, styleMode, isPlaying };
+  const wakeRef = useRef<(() => void) | null>(null);
+  const stateRef = useRef({ spectrumRef, palette, styleMode, isPlaying });
+  stateRef.current = { spectrumRef, palette, styleMode, isPlaying };
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [isPlaying, styleMode, palette[0], palette[1]]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -115,7 +292,23 @@ export function ExpandedSpectrum({
 
     const phys = createPhysicsState();
     let rafId = 0;
+    let running = false;
     let lastTs = performance.now();
+
+    // Cache CSS canvas dimensions via ResizeObserver -> ZERO forced layout reads inside 120fps rAF!
+    let cachedCssW = canvas.clientWidth || 378;
+    let cachedCssH = canvas.clientHeight || 46;
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect;
+            if (rect && rect.width > 0 && rect.height > 0) {
+              cachedCssW = rect.width;
+              cachedCssH = rect.height;
+            }
+          })
+        : null;
+    ro?.observe(canvas);
 
     const stepPhysics = (dt: number, bins: number[], count: number, playing: boolean) => {
       const binLen = bins.length;
@@ -198,12 +391,13 @@ export function ExpandedSpectrum({
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
-      const { spectrum: sp, palette: pal, styleMode: mode, isPlaying: playing } =
+      const { spectrumRef: spRef, palette: pal, styleMode: mode, isPlaying: playing } =
         stateRef.current;
+      const sp = spRef.current;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cssW = canvas.clientWidth || 378;
-      const cssH = canvas.clientHeight || 32;
+      const cssW = cachedCssW;
+      const cssH = cachedCssH;
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -233,18 +427,48 @@ export function ExpandedSpectrum({
       }
 
       ctx.restore();
+
+      // Auto-sleep to 0fps when paused and all gravity caps & phosphor alphas have settled
+      if (!playing) {
+        let settled = true;
+        for (let i = 0; i < 40; i++) {
+          if (phys.bars[i] > 0.002 || phys.caps[i] > 0.002 || Math.abs(phys.capAlpha[i] - 0.14) > 0.015) {
+            settled = false;
+            break;
+          }
+        }
+        if (settled) {
+          running = false;
+          rafId = 0;
+          return;
+        }
+      }
+
       rafId = requestAnimationFrame(draw);
     };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    const startLoop = () => {
+      if (running) return;
+      running = true;
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(draw);
+    };
+
+    wakeRef.current = startLoop;
+    startLoop();
+    return () => {
+      wakeRef.current = null;
+      running = false;
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
   }, []);
 
   return <canvas ref={canvasRef} className="expanded-spectrum-canvas" aria-hidden="true" />;
 }
 
 /**
- * 1. Peak-Hold Gravity Caps — tight 1.0px seam on push-up, crisp separation on free-fall
+ * 1. Peak-Hold Gravity Caps — crisp machined columns + top specular rim + height-coupled cap micro-glow
  */
 function drawGravityCaps(
   ctx: CanvasRenderingContext2D,
@@ -261,7 +485,7 @@ function drawGravityCaps(
   const bottomY = h - 1;
   const capH = 2.2;
   const tightSeam = 1.0; // crisp 1px seam when column is pushing the cap upward
-  const usableH = h - capH - tightSeam - 1.5;
+  const usableH = h - capH - tightSeam - 2.5;
 
   for (let i = 0; i < count; i++) {
     const t = i / Math.max(1, count - 1);
@@ -275,22 +499,49 @@ function drawGravityCaps(
     const barNorm = phys.bars[i];
     const capNorm = phys.caps[i];
 
-    // Column body
+    // Column body (clean sharp edges, no muddy bar blur)
     const barH = Math.max(1.8, barNorm * usableH);
     const barY = bottomY - barH;
     const barGrad = ctx.createLinearGradient(0, barY, 0, bottomY);
-    barGrad.addColorStop(0, rgba(colRgb, isPlaying ? 0.88 : 0.24));
-    barGrad.addColorStop(1, rgba(colRgb, isPlaying ? 0.24 : 0.1));
+    barGrad.addColorStop(0, rgba(colRgb, isPlaying ? 0.9 : 0.24));
+    barGrad.addColorStop(1, rgba(colRgb, isPlaying ? 0.22 : 0.1));
 
     ctx.fillStyle = barGrad;
     ctx.beginPath();
     ctx.roundRect(x, barY, colW, barH, [1.5, 1.5, 0.8, 0.8]);
     ctx.fill();
 
-    // Tight-contact Gravity Peak Cap with continuous smooth fade/bloom alpha
+    // Subtle 1px top-lip specular rim on active columns for 3D depth
+    if (isPlaying && barNorm > 0.05) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${(0.26 * Math.min(1, barNorm * 1.4)).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.roundRect(x + 0.4, barY, Math.max(1, colW - 0.8), 1.0, 0.5);
+      ctx.fill();
+    }
+
+    // Tight-contact Gravity Peak Cap with selective additive micro-glow (zero shadowBlur overhead)
     const capLevelPx = Math.max(barH, capNorm * usableH);
-    const capY = Math.max(0.5, bottomY - capLevelPx - tightSeam - capH);
+    const capY = Math.max(1.5, bottomY - capLevelPx - tightSeam - capH);
     const capAlpha = Math.max(0.12, Math.min(0.98, phys.capAlpha[i]));
+    const glowStrength = Math.max(0, (capAlpha - 0.22) / 0.76);
+
+    if (glowStrength > 0.02) {
+      const cx = x + colW * 0.5;
+      const cy = capY + capH * 0.5;
+      const r = Math.max(5.5, colW * 1.15);
+      const glowGrad = ctx.createRadialGradient(cx, cy, 0.4, cx, cy, r);
+      glowGrad.addColorStop(0, `rgba(255, 255, 255, ${(0.28 * glowStrength).toFixed(3)})`);
+      glowGrad.addColorStop(0.45, rgba(colRgb, 0.18 * glowStrength));
+      glowGrad.addColorStop(1, rgba(colRgb, 0));
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
 
     ctx.fillStyle = `rgba(255, 255, 255, ${capAlpha.toFixed(3)})`;
     ctx.beginPath();
@@ -300,7 +551,7 @@ function drawGravityCaps(
 }
 
 /**
- * 2. Hi-Fi Segmented VFD Matrix + Quantized Gravity Cap
+ * 2. Hi-Fi Segmented VFD Matrix + Quantized Gravity Cap with subtle VFD phosphor bloom
  */
 function drawVfdMatrix(
   ctx: CanvasRenderingContext2D,
@@ -329,14 +580,43 @@ function drawVfdMatrix(
     const x = i * (colW + colGap);
     const litRows = Math.round(phys.bars[i] * rows);
     const capRow = phys.caps[i] > 0.03 ? Math.min(rows - 1, Math.floor(phys.caps[i] * rows)) : -1;
+    const capAlpha = Math.max(0.16, Math.min(0.96, phys.capAlpha[i]));
 
     for (let r = 0; r < rows; r++) {
       const y = h - 0.5 - (r + 1) * cellH - r * rowGap;
       if (r === capRow && capRow >= litRows) {
-        ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+        // Tight VFD phosphor micro-halo on peak block
+        const glowStrength = Math.max(0, (capAlpha - 0.22) / 0.74);
+        if (glowStrength > 0.02) {
+          const cx = x + colW * 0.5;
+          const cy = y + cellH * 0.5;
+          const rad = Math.max(5, colW * 1.05);
+          const g = ctx.createRadialGradient(cx, cy, 0.5, cx, cy, rad);
+          g.addColorStop(0, `rgba(255, 255, 255, ${(0.24 * glowStrength).toFixed(3)})`);
+          g.addColorStop(0.5, rgba(colRgb, 0.14 * glowStrength));
+          g.addColorStop(1, rgba(colRgb, 0));
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = `rgba(255, 255, 255, ${capAlpha.toFixed(3)})`;
       } else if (r < litRows) {
         const levelRatio = (r + 1) / rows;
-        ctx.fillStyle = rgba(colRgb, isPlaying ? 0.35 + levelRatio * 0.55 : 0.22);
+        // Subtle phosphor halo on top 2 active segments
+        if (isPlaying && r >= litRows - 2 && levelRatio > 0.35) {
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          ctx.fillStyle = rgba(colRgb, 0.14 * levelRatio);
+          ctx.beginPath();
+          ctx.roundRect(x - 1.2, y - 0.9, colW + 2.4, cellH + 1.8, 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = rgba(colRgb, isPlaying ? 0.36 + levelRatio * 0.56 : 0.22);
       } else {
         ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
       }
@@ -349,7 +629,7 @@ function drawVfdMatrix(
 }
 
 /**
- * 3. Mirrored Center Needles (Apple-minimal symmetric micro-bars)
+ * 3. Mirrored Center Needles — luminous glass filaments with energy-gated tight micro-glow
  */
 function drawMirroredNeedles(
   ctx: CanvasRenderingContext2D,
@@ -365,7 +645,7 @@ function drawMirroredNeedles(
   const needleW = Math.max(2, (w - gap * (count - 1)) / count);
   const actualGap = (w - needleW * count) / Math.max(1, count - 1);
   const midY = h * 0.5;
-  const maxHalf = h * 0.45;
+  const maxHalf = h * 0.44;
 
   for (let i = 0; i < count; i++) {
     const distNorm = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2);
@@ -392,7 +672,26 @@ function drawMirroredNeedles(
       Math.round(mixRgb[2] * 0.45 + 255 * 0.55),
     ];
 
-    ctx.fillStyle = rgba(whiteMix, isPlaying ? 0.34 + val * 0.62 : 0.16);
+    // Solid, weighted physical micro-needle (uniform opaque fill — zero translucent hollow-tube look)
+    // Plus a single ultra-subtle outer sheen only on strong peaks so it keeps crisp metallic solidity
+    if (isPlaying && val > 0.24) {
+      const sheenAlpha = Math.min(1, (val - 0.24) / 0.72);
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = rgba(mixRgb, 0.085 * sheenAlpha);
+      ctx.beginPath();
+      ctx.roundRect(
+        x - 1.2,
+        midY - halfH - 0.8,
+        needleW + 2.4,
+        halfH * 2 + 1.6,
+        (needleW + 2.4) / 2
+      );
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.fillStyle = rgba(whiteMix, isPlaying ? 0.46 + val * 0.52 : 0.18);
     ctx.beginPath();
     ctx.roundRect(x, midY - halfH, needleW, halfH * 2, needleW / 2);
     ctx.fill();

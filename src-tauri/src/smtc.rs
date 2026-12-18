@@ -48,7 +48,7 @@ impl SmtcController {
     pub fn new() -> Self {
         Self {
             latest: Arc::new(Mutex::new(None)),
-            spotify_only: Arc::new(AtomicBool::new(false)),
+            spotify_only: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -244,6 +244,12 @@ mod windows_impl {
                 .Thumbnail()
                 .ok()
                 .and_then(|thumb| read_thumbnail_data_uri(&thumb));
+        } else if cached_cover.is_none() && !title.is_empty() {
+            // Spotify occasionally writes title to SMTC before its thumbnail stream is ready
+            *cached_cover = props
+                .Thumbnail()
+                .ok()
+                .and_then(|thumb| read_thumbnail_data_uri(&thumb));
         }
 
         let playback = session.GetPlaybackInfo().ok()?;
@@ -354,7 +360,7 @@ mod windows_impl {
                     let _ = app.emit("media://state", payload);
                 }
             }
-            std::thread::sleep(Duration::from_millis(160));
+            std::thread::sleep(Duration::from_millis(80));
         }
     }
 
