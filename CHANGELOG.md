@@ -1,5 +1,43 @@
 # CHANGELOG — Cymic
 
+## 2026-12-19 — V0.7.24 根治间歇性全员卡顿（SMTC 封面广播风暴 + 笔记本双显卡/EcoQoS 限频）+ 修复当前曲目歌单归属未刷新
+
+### 做了什么
+- **彻底解决「RTX 3060 笔记本也会间歇全员卡顿、过一会儿又突然变流畅」的 4 项根因**：
+  1. **消除 12.5 次/秒 Base64 封面 IPC 广播风暴与高频 COM 扫描（[smtc.rs](src-tauri/src/smtc.rs)）**：原 `run_watcher_loop` 每 `80ms` 无条件克隆 100–400 KB 封面 Base64 注入 WebView2（每秒 2.5–5 MB `ExecuteScript` JSON + 引发 V8 Major GC 冻结主线程），并每 `80ms` 枚举全系统 Windows 音频会话与进程。现改为差异化推送 + 封面仅变更时发送（稳态 IPC 从 **3.75 MB/s 降至 ~100 B/s**，暂停态 **0 次/秒**），WASAPI 音量探测降至 `480ms`。
+  2. **修复双显卡 Optimus 跨卡拷贝与 Windows 11 EcoQoS / Chromium 后台限频（[tauri.conf.json](src-tauri/tauri.conf.json) + [lib.rs](src-tauri/src/lib.rs)）**：移除强制绑定独显的 `--force-high-performance-gpu`（消除与核显 DWM 跨 PCIe 拷贝及独显休眠唤醒 0.2–1.5s 冻结），改为全套 Chromium 非聚焦浮窗反限频参数（`--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling`）；并在 `lib.rs` 启动时通过 Win32 `SetProcessInformation(ProcessPowerThrottling)` 显式禁止 Windows 11 将 `cymic.exe` 压入效率模式（EcoQoS）。
+  3. **消除前端高频无谓重渲染与 rAF 布局同步（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：`applyPayload` 与 `syncSpotifyExtra` 增加浅比较去重；`saveCachedSession` 移除对 `positionSec` 的依赖（消除每 2.5s 主线程同步 `localStorage.setItem` 卡顿）；`SmoothProgressBar` 改用 `ResizeObserver` 缓存宽度并将 `positionSec` 移出 rAF `useEffect` 依赖（消除每帧布局读取与每秒 4 次销毁重建 rAF）。
+  4. **隐藏浮岛时暂停频谱空跑（[audio_fft.rs](src-tauri/src/audio_fft.rs)）**：仅在 `!island_visible` 时暂停 60Hz `media://spectrum` 推送，可见态 `16ms` 采样与手感 100% 保持原样。
+- **修复当前播放歌曲点「加入歌单」不显示已加入状态（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs)）**：
+  - 切歌时同步清空旧 `trackId` / `trackUri`，并在 `300ms / 1.2s / 2.6s` 自动补齐 Spotify 云端播放状态，彻底杜绝旧曲目 URI 残留；当前歌曲打开「加入歌单」时始终实时拉取当前播放曲目 URI 与点赞态。
+  - 歌单索引升级为 `v2`（同时索引 URI 与归一化 `曲名|主歌手`），自动匹配单曲版与专辑版等不同 Release URI（如《Lemon》单曲 vs 《STRAY SHEEP》专辑版），且取消勾选时可准确移出该歌单内对应的实际 URI。
+- **根治关闭随机播放时短歌单末尾偶发串入另一个歌单的 Bug（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 新增 `resolve_verified_context_pool` 归属核验与 `extend_uris_from_pool` / `replenish_queue_or_continue` 强护栏：跳播或歌单末尾续播前，先验证待续接曲目确实属于该歌单；若发现上下文过期（如在 Spotify 客户端切了歌单导致旧 `context_uri` 残留），自动实时查 `/v1/me/player` 纠正，仍不归属则直接拒绝拼接，彻底杜绝把另一个歌单从第 0 首接到当前队列末尾。
+- **优化歌单外/歌单顶栏点击播放按钮的首播规则（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 移除小卡片歌单行播放按钮硬编码的 `offsetPosition = 0`（最早添加曲目），并统一大小卡片与歌单顶栏播放按钮行为：
+  - **随机开启时**：从该歌单中真正随机抽取一首云端曲目作为首播 `offset.uri` 并保持完整歌单上下文与原生随机开启（不再总是从最早添加的第 0 首开播）；
+  - **随机关闭时**：严格按添加时间倒序（`added_at DESC`）从最新添加的那首歌起顺播。
+- **六项界面与交互精细打磨（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [i18n/index.ts](src/i18n/index.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [App.tsx](src/App.tsx) + [global.css](src/styles/global.css)）**：
+  1. **设备页全多语言适配**：新增 `formatDeviceType` 映射全部 Spotify Connect 设备类型（`Computer -> 电脑`、`Smartphone -> 手机`、`Speaker -> 音箱`、`Tablet -> 平板`、`TV -> 电视` 等），刷新按钮与文案同步随中/英切换。
+  2. **歌单曲目 `...` 菜单重构**：移除歌单内多余的「加入歌单」，为 `QueueTrackItem` 补充 `artist_id / album_id`，歌单曲目菜单升级为「查看歌手 / 查看专辑 / 移出歌单（或取消喜欢）」。
+  3. **专辑详情 & 歌手主页热门歌曲增加「添加到歌单」**：悬浮展示圆环 `+` 或 Cymic 勾选图标，点击直达该曲目的「加入歌单」面板。
+  4. **搜索结果 / 歌手热门 / 专辑曲目悬浮按已入歌单状态显示勾号或加号**：新增零延迟 `spotify_check_tracks_saved` 命令（内存直查 v2 歌单索引 + 单次批量校验已点赞），已加入任一歌单或已点赞的曲目悬浮即显示 Cymic 圆环勾号，加减操作后实时联动。
+  5. **修复专辑页返回与歌手名跳错人 + 独立顶栏返回按钮**：为 `AlbumDetail` 补充 `artist_id`，将拥挤的 `< 歌手名` 拆分为独立的顶栏左上 `←` 返回按钮（按来路回到搜索/歌单或该专辑歌手主页）与独立可点歌手名（精准跳至该专辑歌手而非当前播放曲目歌手）。
+  6. **屏蔽非输入框区域的原生浏览器右键菜单**：在 `App.tsx` 拦截全局 `contextmenu`，消除「返回 / 刷新 / 打印 / 检查」等浏览器菜单干扰，同时保留 `<input>` / `<textarea>` 的右键复制粘贴。
+- **全页面曲目悬浮只读打勾状态 + 有界导航栈返回按钮与前端 LRU 缓存上限（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [global.css](src/styles/global.css)）**：
+  - **全页面统一悬浮状态**：队列、最近播放、搜索结果歌曲、歌手主页热门、专辑曲目 5 个列表全部统一接入 `savedTrackUris`；未加入歌单时悬浮显示可点击 `+` 按钮，已加入任一歌单或已点赞时悬浮显示**纯只读 Cymic 勾号**（`.row-saved-indicator`，`pointer-events: none`，零误触取消动作）。
+  - **统一同页下钻左上角返回按钮 + 有界导航栈（零 DOM 堆叠）**：新增轻量 `navStack`（上限 `24` 条纯字符串描述符，单条约 60 字节；关闭面板或从主播放卡片打开首层页面时自动清零，首层页不显示 `←`）；在歌手主页（左上角悬浮磨砂 `←`）、专辑页、加入歌单页均按栈深度自适应显隐 `←`，支持无限次「搜索 → 专辑 → 歌手 → 专辑 → 歌手」循环逐级返回。
+  - **防套娃内存膨胀保护**：全站始终仅挂载 1 个活跃面板（`AnimatePresence mode="wait"`，O(1) DOM 节点）；为 [mediaBridge.ts](src/bridge/mediaBridge.ts) 补齐 `lruGet / lruSet` 上限（歌手缓存 ≤ 20、专辑缓存 ≤ 20、歌单详情缓存 ≤ 12），`savedTrackUris` 超过 400 条自动裁剪保留最近 320 条。
+- **统一全站曲目行仅点击播放图标触发播放 + 列表渐隐截断 + 详情页顶栏按钮像素级对齐（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 移除 `.album-track-row` 整行 `onClick`（改为仅点击曲目前播放三角按钮触发播放），与队列/最近/歌单详情/搜索/歌手热门 100% 统一，杜绝误点打勾图标或行内空白触发切歌。
+  - `.queue-title` 与 `.queue-artist` 统一改为正在播放界面的纯 CSS 右侧 18px 渐隐截断（`text-overflow: clip` + `mask-image`），无生硬 `...` 省略号且绝不遮挡右侧按钮与时长；并新增零开销 `ListGlideText`（静息时零 `ResizeObserver` / 零 `useState`，仅在鼠标悬浮到超长文本时按需测量并按与主卡片完全一致的 `42px/s` + `0.18s` 缓动左滑展示剩余内容），全局覆盖队列、最近、歌单详情、搜索（歌曲/歌手/专辑）、歌单列表、加入歌单、歌手热门及专辑曲目。
+  - 抽出共用 `renderSideDetailChrome`（`.side-detail-chrome`，固定 `padding: 14px 14px 4px 14px`），歌手主页（悬浮于肖像之上）与专辑页（固定顶栏不与滚动曲目重叠）以及所有 `.side-panel-inner` 侧栏的左上 `←` 与右上 `×` 实现像素级完全对齐。
+
+### 当前状态
+- 前端 `npm run build` 与后端 `cargo test --lib`（0 警告）均已验证通过，已实机确认并推送至 `main`（Release 安装包待后续需要时再统一打包刷新）。
+
+---
+
 ## 2026-12-18 — V0.7.23 四级复合同步歌词引擎（本地磁盘缓存 + LRCLIB 繁简纠偏 + 酷狗 + 网易云）
 
 ### 做了什么

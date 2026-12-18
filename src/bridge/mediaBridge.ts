@@ -91,6 +91,27 @@ function loadCachedSession(): CachedSessionSnapshot | null {
   }
 }
 
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const hit = map.get(key);
+  if (hit !== undefined) {
+    map.delete(key);
+    map.set(key, hit);
+  }
+  return hit;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function saveCachedSession(
   media: MediaState,
   queue: QueueTrackItem[],
@@ -804,9 +825,16 @@ export interface MediaBridgeApi {
   toggleShuffle: () => void;
   cycleRepeat: () => void;
   toggleLike: () => void;
-  checkTrackLiked: (trackId: string) => Promise<boolean>;
+  checkTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
+  checkTracksSaved: (
+    tracks: Array<{ id?: string; uri?: string; title?: string; artist?: string }>
+  ) => Promise<Record<string, boolean>>;
   toggleTrackLike: (trackId: string, nextLike: boolean) => Promise<boolean>;
-  findTrackPlaylists: (trackUri?: string) => Promise<string[]>;
+  findTrackPlaylists: (
+    trackUri?: string,
+    trackTitle?: string,
+    trackArtist?: string
+  ) => Promise<string[]>;
   refreshLyrics: () => void;
   refreshQueue: (silent?: boolean) => void;
   loadRecentlyPlayed: (silent?: boolean) => void;
@@ -825,7 +853,12 @@ export interface MediaBridgeApi {
     playlistName: string,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  removeFromPlaylist: (playlistId: string, trackUri: string) => Promise<boolean>;
+  removeFromPlaylist: (
+    playlistId: string,
+    trackUri: string,
+    trackTitle?: string,
+    trackArtist?: string
+  ) => Promise<boolean>;
   createPlaylist: (
     name: string,
     description: string,
@@ -982,6 +1015,7 @@ export function useMediaBridge(): MediaBridgeApi {
   const volumeThrottleTimerRef = useRef<number | null>(null);
   const lastVolumeSentAtRef = useRef<number>(0);
   const queueReloadTimersRef = useRef<number[]>([]);
+  const extraSyncTimersRef = useRef<number[]>([]);
   const playlistCacheRef = useRef<Map<string, PlaylistDetail>>(new Map());
   const playlistLoadSeqRef = useRef<number>(0);
   const artistCacheRef = useRef<Map<string, ArtistDetail>>(new Map());
@@ -1068,36 +1102,65 @@ export function useMediaBridge(): MediaBridgeApi {
     [isTauri, invokeTauri]
   );
 
-  const syncSpotifyExtra = useCallback(async () => {
-    if (!isTauri || !byokRef.current.connected) return;
+  const syncSpotifyExtra = useCallback(async (): Promise<RustSpotifyExtraState | null> => {
+    if (!isTauri || !byokRef.current.connected) return null;
     try {
       const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
-      if (!extra) return;
+      if (!extra) return null;
       const modeGuarded = performance.now() < modeGuardUntilRef.current;
       // When Spotify is playing a native context, trust its real shuffle state;
       // when playing our managed `uris` batch (`context_uri === null`), preserve logical shuffle!
       if (extra.context_uri) {
         managedShuffleRef.current = null;
       }
-      setMedia((prev) => ({
-        ...prev,
-        trackId: extra.track_id ?? prev.trackId,
-        trackUri: extra.track_uri ?? prev.trackUri,
-        hdCoverUrl: extra.hd_cover_url ?? prev.hdCoverUrl,
-        artistId: extra.artist_id ?? prev.artistId,
-        albumId: extra.album_id ?? prev.albumId,
-        albumUri: extra.album_uri ?? prev.albumUri,
-        contextUri: extra.context_uri ?? prev.contextUri,
-        shuffle: modeGuarded
+      setMedia((prev) => {
+        const nextTrackId = extra.track_id ?? prev.trackId;
+        const nextTrackUri = extra.track_uri ?? prev.trackUri;
+        const nextHdCover = extra.hd_cover_url ?? prev.hdCoverUrl;
+        const nextArtistId = extra.artist_id ?? prev.artistId;
+        const nextAlbumId = extra.album_id ?? prev.albumId;
+        const nextAlbumUri = extra.album_uri ?? prev.albumUri;
+        const nextContextUri = extra.context_uri ?? prev.contextUri;
+        const nextShuffle = modeGuarded
           ? prev.shuffle
           : !extra.context_uri && managedShuffleRef.current !== null
             ? managedShuffleRef.current
-            : extra.shuffle,
-        repeatMode: modeGuarded ? prev.repeatMode : normalizeRepeat(extra.repeat_mode),
-        isLiked: extra.is_liked,
-      }));
+            : extra.shuffle;
+        const nextRepeat = modeGuarded ? prev.repeatMode : normalizeRepeat(extra.repeat_mode);
+        const nextLiked = extra.is_liked;
+
+        if (
+          prev.trackId === nextTrackId &&
+          prev.trackUri === nextTrackUri &&
+          prev.hdCoverUrl === nextHdCover &&
+          prev.artistId === nextArtistId &&
+          prev.albumId === nextAlbumId &&
+          prev.albumUri === nextAlbumUri &&
+          prev.contextUri === nextContextUri &&
+          prev.shuffle === nextShuffle &&
+          prev.repeatMode === nextRepeat &&
+          prev.isLiked === nextLiked
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          trackId: nextTrackId,
+          trackUri: nextTrackUri,
+          hdCoverUrl: nextHdCover,
+          artistId: nextArtistId,
+          albumId: nextAlbumId,
+          albumUri: nextAlbumUri,
+          contextUri: nextContextUri,
+          shuffle: nextShuffle,
+          repeatMode: nextRepeat,
+          isLiked: nextLiked,
+        };
+      });
+      return extra;
     } catch {
       // Ignore transient network errors
+      return null;
     }
   }, [isTauri, invokeTauri]);
 
@@ -1315,15 +1378,23 @@ export function useMediaBridge(): MediaBridgeApi {
             payload.duration_sec
           );
           if (byokRef.current.connected) {
-            // Clear stale HD cover/IDs immediately on track change, then sync fresh 640px art from Spotify API
+            // Clear stale HD cover & track/album IDs immediately on track change,
+            // then retry Spotify Web API sync across cloud propagation window (300ms / 1.2s / 2.6s)
             setMedia((prev) => ({
               ...prev,
+              trackId: undefined,
+              trackUri: undefined,
               hdCoverUrl: undefined,
               artistId: undefined,
               albumId: undefined,
               albumUri: undefined,
             }));
-            window.setTimeout(() => void syncSpotifyExtra(), 220);
+            for (const id of extraSyncTimersRef.current) {
+              window.clearTimeout(id);
+            }
+            extraSyncTimersRef.current = [300, 1200, 2600].map((delay) =>
+              window.setTimeout(() => void syncSpotifyExtra(), delay)
+            );
             scheduleQueueAutoRefresh([850, 2000]);
           }
         }
@@ -1369,25 +1440,55 @@ export function useMediaBridge(): MediaBridgeApi {
           };
         }
 
-        setMedia((prev) => ({
-          ...prev,
-          title: payload.title || "等待播放...",
-          artist: payload.artist || "",
-          album: payload.album || "",
-          coverUrl: cover || prev.coverUrl,
-          isPlaying: effectivePlaying,
-          positionSec: effectivePos,
-          durationSec: Math.max(1, payload.duration_sec || 1),
-          volume: volumeGuarded ? prev.volume : payload.volume,
-          muted: volumeGuarded ? prev.muted : payload.muted,
-          shuffle:
-            byokRef.current.connected || modeGuarded ? prev.shuffle : payload.shuffle,
-          repeatMode:
+        setMedia((prev) => {
+          const nextTitle = payload.title || "等待播放...";
+          const nextArtist = payload.artist || "";
+          const nextAlbum = payload.album || "";
+          const nextCover = cover || prev.coverUrl;
+          const nextDur = Math.max(1, payload.duration_sec || 1);
+          const nextVol = volumeGuarded ? prev.volume : payload.volume;
+          const nextMuted = volumeGuarded ? prev.muted : payload.muted;
+          const nextShuffle =
+            byokRef.current.connected || modeGuarded ? prev.shuffle : payload.shuffle;
+          const nextRepeat =
             byokRef.current.connected || modeGuarded
               ? prev.repeatMode
-              : normalizeRepeat(payload.repeat_mode),
-          sourceApp: payload.source_app || "Spotify",
-        }));
+              : normalizeRepeat(payload.repeat_mode);
+          const nextSource = payload.source_app || "Spotify";
+
+          if (
+            prev.title === nextTitle &&
+            prev.artist === nextArtist &&
+            prev.album === nextAlbum &&
+            prev.coverUrl === nextCover &&
+            prev.isPlaying === effectivePlaying &&
+            Math.abs(prev.positionSec - effectivePos) <= 0.12 &&
+            Math.abs(prev.durationSec - nextDur) <= 0.1 &&
+            Math.abs(prev.volume - nextVol) <= 0.002 &&
+            prev.muted === nextMuted &&
+            prev.shuffle === nextShuffle &&
+            prev.repeatMode === nextRepeat &&
+            prev.sourceApp === nextSource
+          ) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            title: nextTitle,
+            artist: nextArtist,
+            album: nextAlbum,
+            coverUrl: nextCover,
+            isPlaying: effectivePlaying,
+            positionSec: effectivePos,
+            durationSec: nextDur,
+            volume: nextVol,
+            muted: nextMuted,
+            shuffle: nextShuffle,
+            repeatMode: nextRepeat,
+            sourceApp: nextSource,
+          };
+        });
       };
 
       unlistenState = await listen<RustMediaPayload>("media://state", (event) => {
@@ -1424,6 +1525,9 @@ export function useMediaBridge(): MediaBridgeApi {
       for (const id of queueReloadTimersRef.current) {
         window.clearTimeout(id);
       }
+      for (const id of extraSyncTimersRef.current) {
+        window.clearTimeout(id);
+      }
     };
   }, [
     isTauri,
@@ -1434,17 +1538,30 @@ export function useMediaBridge(): MediaBridgeApi {
     scheduleQueueAutoRefresh,
   ]);
 
-  // Persist last playback snapshot (track info, progress, queue, playlists) across restarts
+  // Persist last playback snapshot across restarts ONLY on meaningful state changes
+  // (never on 250ms positionSec ticks, eliminating periodic synchronous localStorage hitches!)
   useEffect(() => {
     if (!isTauri) return;
     if (!media.title || media.title === "等待播放...") return;
     const now = performance.now();
-    // Save immediately on pause/track/queue/playlist change; throttle live position updates to ~2.5s
-    if (!media.isPlaying || now - lastCacheSavedAtRef.current >= 2500) {
+    if (!media.isPlaying || now - lastCacheSavedAtRef.current >= 1500) {
       lastCacheSavedAtRef.current = now;
-      saveCachedSession(media, queue, playlists);
+      saveCachedSession(mediaRef.current, queue, playlists);
     }
-  }, [isTauri, media, queue, playlists]);
+  }, [
+    isTauri,
+    media.title,
+    media.artist,
+    media.album,
+    media.isPlaying,
+    media.coverUrl,
+    media.hdCoverUrl,
+    media.trackId,
+    media.volume,
+    media.muted,
+    queue,
+    playlists,
+  ]);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -2089,7 +2206,7 @@ export function useMediaBridge(): MediaBridgeApi {
             showToast(t("missingArtistIdToast"));
             return;
           }
-          const cached = artistCacheRef.current.get(artistId);
+          const cached = lruGet(artistCacheRef.current, artistId);
           if (cached) {
             setArtistDetail(cached);
             setArtistLoading(false);
@@ -2102,7 +2219,7 @@ export function useMediaBridge(): MediaBridgeApi {
             artistName: nameHint,
           });
           if (detail) {
-            artistCacheRef.current.set(artistId, detail);
+            lruSet(artistCacheRef.current, artistId, detail, 20);
             setArtistDetail(detail);
           }
         } catch (e) {
@@ -2166,7 +2283,7 @@ export function useMediaBridge(): MediaBridgeApi {
             showToast("未获取到当前专辑 ID");
             return;
           }
-          const cached = albumCacheRef.current.get(albumId);
+          const cached = lruGet(albumCacheRef.current, albumId);
           if (cached) {
             setAlbumDetail(cached);
             setAlbumLoading(false);
@@ -2178,7 +2295,7 @@ export function useMediaBridge(): MediaBridgeApi {
             albumId,
           });
           if (detail) {
-            albumCacheRef.current.set(albumId, detail);
+            lruSet(albumCacheRef.current, albumId, detail, 20);
             setAlbumDetail(detail);
           }
         } catch (e) {
@@ -2326,7 +2443,7 @@ export function useMediaBridge(): MediaBridgeApi {
       }
 
       const meta = playlistsRef.current.find((p) => p.id === playlistId);
-      const cached = playlistCacheRef.current.get(playlistId);
+      const cached = lruGet(playlistCacheRef.current, playlistId);
 
       // 1. 0ms instant navigation into detail view (cached tracks immediately, or lightweight shell)
       if (cached) {
@@ -2376,7 +2493,7 @@ export function useMediaBridge(): MediaBridgeApi {
         .then((detail) => {
           fullResolved = true;
           if (!detail) return;
-          playlistCacheRef.current.set(playlistId, detail);
+          lruSet(playlistCacheRef.current, playlistId, detail, 12);
           if (seq === playlistLoadSeqRef.current) {
             setPlaylistDetail(detail);
             setPlaylistDetailLoading(false);
@@ -2505,7 +2622,12 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const removeFromPlaylist = useCallback(
-    async (playlistId: string, trackUri: string): Promise<boolean> => {
+    async (
+      playlistId: string,
+      trackUri: string,
+      trackTitle?: string,
+      trackArtist?: string
+    ): Promise<boolean> => {
       if (!playlistId || !trackUri) return false;
       if (!isTauri) {
         setPlaylistDetail((prev) =>
@@ -2521,13 +2643,18 @@ export function useMediaBridge(): MediaBridgeApi {
         return false;
       }
       try {
-        await invokeTauri("spotify_remove_from_playlist", { playlistId, trackUri });
+        await invokeTauri("spotify_remove_from_playlist", {
+          playlistId,
+          trackUri,
+          trackTitle: trackTitle ?? null,
+          trackArtist: trackArtist ?? null,
+        });
         playlistCacheRef.current.delete(playlistId);
         setPlaylistDetail((prev) => {
           if (!prev || prev.id !== playlistId) return prev;
           const nextTracks = prev.tracks.filter((x) => x.uri !== trackUri);
           const updated = { ...prev, tracks: nextTracks };
-          playlistCacheRef.current.set(playlistId, updated);
+          lruSet(playlistCacheRef.current, playlistId, updated, 12);
           return updated;
         });
         setPlaylists((prev) =>
@@ -2556,9 +2683,9 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const checkTrackLiked = useCallback(
-    async (trackId: string): Promise<boolean> => {
+    async (trackId: string, forceFresh = false): Promise<boolean> => {
       if (!trackId) return false;
-      if (mediaRef.current.trackId === trackId) {
+      if (!forceFresh && mediaRef.current.trackId === trackId) {
         return Boolean(mediaRef.current.isLiked);
       }
       if (!isTauri || !byokRef.current.connected) return false;
@@ -2566,7 +2693,11 @@ export function useMediaBridge(): MediaBridgeApi {
         const res = await invokeTauri<boolean[]>("spotify_check_tracks_liked", {
           trackIds: [trackId],
         });
-        return Boolean(res?.[0]);
+        const liked = Boolean(res?.[0]);
+        if (mediaRef.current.trackId === trackId) {
+          setMedia((prev) => (prev.isLiked === liked ? prev : { ...prev, isLiked: liked }));
+        }
+        return liked;
       } catch {
         return false;
       }
@@ -2574,32 +2705,73 @@ export function useMediaBridge(): MediaBridgeApi {
     [isTauri, invokeTauri]
   );
 
-  const findTrackPlaylists = useCallback(
-    async (trackUri?: string): Promise<string[]> => {
-      if (!isTauri || !byokRef.current.connected) return [];
-      let uri = (trackUri ?? mediaRef.current.trackUri ?? "").trim();
-      if (!uri && mediaRef.current.trackId) {
-        uri = `spotify:track:${mediaRef.current.trackId}`;
+  const checkTracksSaved = useCallback(
+    async (
+      tracks: Array<{ id?: string; uri?: string; title?: string; artist?: string }>
+    ): Promise<Record<string, boolean>> => {
+      const out: Record<string, boolean> = {};
+      if (!isTauri || !byokRef.current.connected || tracks.length === 0) return out;
+      const probes = tracks.slice(0, 50).map((tr) => ({
+        id: tr.id || "",
+        uri: tr.uri || (tr.id ? `spotify:track:${tr.id}` : ""),
+        title: tr.title || "",
+        artist: tr.artist || "",
+      }));
+      try {
+        const flags = await invokeTauri<boolean[]>("spotify_check_tracks_saved", {
+          tracks: probes,
+        });
+        if (Array.isArray(flags)) {
+          for (let i = 0; i < probes.length; i++) {
+            const key = probes[i].uri || probes[i].id;
+            if (key) out[key] = Boolean(flags[i]);
+          }
+        }
+      } catch {
+        // ignore
       }
+      return out;
+    },
+    [isTauri, invokeTauri]
+  );
+
+  const findTrackPlaylists = useCallback(
+    async (
+      trackUri?: string,
+      trackTitle?: string,
+      trackArtist?: string
+    ): Promise<string[]> => {
+      if (!isTauri || !byokRef.current.connected) return [];
+      let uri = (trackUri ?? "").trim();
+      // For currently playing track (`trackUri` omitted), always query live Spotify playback state
+      // first so stale `media.trackUri` from a previous song NEVER produces false negatives!
       if (!uri) {
-        try {
-          const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
-          uri = extra?.track_uri ?? (extra?.track_id ? `spotify:track:${extra.track_id}` : "");
-        } catch {
-          // ignore
+        const extra = await syncSpotifyExtra();
+        uri =
+          extra?.track_uri ??
+          (extra?.track_id ? `spotify:track:${extra.track_id}` : "");
+        if (!uri) {
+          uri = (
+            mediaRef.current.trackUri ||
+            (mediaRef.current.trackId ? `spotify:track:${mediaRef.current.trackId}` : "")
+          ).trim();
         }
       }
-      if (!uri || uri.startsWith("spotify:local:")) return [];
+      const title = (trackTitle ?? (!trackUri ? mediaRef.current.title : "")).trim();
+      const artist = (trackArtist ?? (!trackUri ? mediaRef.current.artist : "")).trim();
+      if ((!uri || uri.startsWith("spotify:local:")) && (!title || !artist)) return [];
       try {
         const ids = await invokeTauri<string[]>("spotify_find_track_playlists", {
-          trackUri: uri,
+          trackUri: uri.startsWith("spotify:local:") ? "" : uri,
+          trackTitle: title || null,
+          trackArtist: artist || null,
         });
         return Array.isArray(ids) ? ids : [];
       } catch {
         return [];
       }
     },
-    [isTauri, invokeTauri]
+    [isTauri, invokeTauri, syncSpotifyExtra]
   );
 
   const toggleTrackLike = useCallback(
@@ -2901,6 +3073,7 @@ export function useMediaBridge(): MediaBridgeApi {
     cycleRepeat,
     toggleLike,
     checkTrackLiked,
+    checkTracksSaved,
     toggleTrackLike,
     findTrackPlaylists,
     refreshLyrics,

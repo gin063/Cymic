@@ -78,13 +78,30 @@ export function App() {
     };
   }, [bridge.isTauri]);
 
-  // Permanently block native Chromium HTML5 image/link drag-out across the entire app
+  // Permanently block native Chromium HTML5 image/link drag-out AND browser context menu
+  // across non-input UI (preserves right-click copy/paste inside <input> & <textarea>)
   useEffect(() => {
     const preventNativeDrag = (e: DragEvent) => {
       e.preventDefault();
     };
+    const preventNativeContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
     window.addEventListener("dragstart", preventNativeDrag, true);
-    return () => window.removeEventListener("dragstart", preventNativeDrag, true);
+    window.addEventListener("contextmenu", preventNativeContextMenu, true);
+    return () => {
+      window.removeEventListener("dragstart", preventNativeDrag, true);
+      window.removeEventListener("contextmenu", preventNativeContextMenu, true);
+    };
   }, []);
 
   const closeTrayMenu = useCallback(() => {
@@ -204,6 +221,7 @@ export function App() {
       onCycleRepeat={bridge.cycleRepeat}
       onToggleLike={bridge.toggleLike}
       onCheckTrackLiked={bridge.checkTrackLiked}
+      onCheckTracksSaved={bridge.checkTracksSaved}
       onToggleTrackLike={bridge.toggleTrackLike}
       onFindTrackPlaylists={bridge.findTrackPlaylists}
       onRefreshLyrics={bridge.refreshLyrics}

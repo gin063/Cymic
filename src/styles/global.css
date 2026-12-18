@@ -318,6 +318,22 @@ img {
   will-change: transform;
 }
 
+/* Zero-overhead hover-glide for list rows & gallery titles (no ResizeObserver at rest) */
+.list-glide-wrap {
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
+}
+
+.list-glide-inner {
+  display: inline-block;
+  white-space: nowrap;
+  will-change: transform;
+}
+
 /* --- Idle State --- */
 .island-idle {
   width: 100%;
@@ -936,19 +952,44 @@ img {
   background: rgba(255, 255, 255, 0.56);
 }
 
+.side-detail-frame {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.side-detail-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 4px 14px;
+  flex-shrink: 0;
+  z-index: 20;
+}
+
+.side-detail-chrome.is-over-photo {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.side-detail-chrome.is-over-photo button {
+  pointer-events: auto;
+}
+
+.side-detail-chrome .is-chrome-close {
+  margin-left: auto;
+}
+
 .side-panel-scroll {
   width: 100%;
   position: relative;
-}
-
-.side-panel-float-close {
-  position: sticky;
-  top: 10px;
-  z-index: 16;
-  display: flex;
-  justify-content: flex-end;
-  padding: 0 14px;
-  height: 0;
 }
 
 /* Artist Page View */
@@ -1136,7 +1177,7 @@ img {
   color: rgba(255, 255, 255, 0.92);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }
 
 .release-year {
@@ -1150,14 +1191,14 @@ img {
 .album-view {
   display: flex;
   flex-direction: column;
-  padding: 14px 0 12px;
+  padding: 4px 0 12px;
 }
 
 .album-header-card {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 36px 12px 14px;
+  padding: 0 14px 12px 14px;
 }
 
 .album-side-cover {
@@ -1191,9 +1232,7 @@ img {
 .album-side-artist-btn {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
   max-width: 100%;
-  margin-left: -3px;
   padding: 1px 0;
   border: none;
   background: transparent;
@@ -1241,7 +1280,7 @@ img {
   gap: 9px;
   padding: 6px 8px;
   border-radius: 8px;
-  cursor: pointer;
+  cursor: default;
   transition: background 140ms ease;
 }
 
@@ -1257,6 +1296,14 @@ img {
   justify-content: center;
   flex-shrink: 0;
   position: relative;
+}
+
+.track-num-play-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
 .track-num {
@@ -2360,7 +2407,9 @@ img {
   color: rgba(255, 255, 255, 0.92);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
 }
 
 .queue-artist {
@@ -2368,7 +2417,9 @@ img {
   color: rgba(255, 255, 255, 0.5);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
 }
 
 .queue-dur {
@@ -2511,7 +2562,10 @@ img {
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
 }
 
 .search-album-row {
@@ -2560,10 +2614,31 @@ img {
 }
 
 .queue-item:hover .row-more-btn,
+.album-track-row:hover .row-more-btn,
 .row-more-btn.is-open,
 .row-more-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* Read-only hover status checkmark for tracks already saved in any playlist / Liked */
+.row-saved-indicator {
+  width: 22px;
+  height: 22px;
+  color: rgba(255, 255, 255, 0.88);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
+  cursor: default;
+  transition: opacity 150ms ease;
+}
+
+.queue-item:hover .row-saved-indicator,
+.album-track-row:hover .row-saved-indicator {
+  opacity: 1;
 }
 
 .row-more-btn:hover,

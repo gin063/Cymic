@@ -80,6 +80,10 @@ const DICT = {
     menuAddToPlaylist: "加入歌单",
     menuRemoveFromPlaylist: "移出歌单",
     menuRemoveFromLiked: "取消喜欢",
+    menuViewArtist: "查看歌手",
+    menuViewAlbum: "查看专辑",
+    refreshDevices: "刷新设备",
+    backLabel: "返回",
     likedToast: "已喜欢",
     unlikedToast: "已取消喜欢",
     removedFromPlaylistToast: "已移出",
@@ -163,6 +167,10 @@ const DICT = {
     menuAddToPlaylist: "Add to Playlist",
     menuRemoveFromPlaylist: "Remove from Playlist",
     menuRemoveFromLiked: "Remove from Liked",
+    menuViewArtist: "View Artist",
+    menuViewAlbum: "View Album",
+    refreshDevices: "Refresh Devices",
+    backLabel: "Back",
     likedToast: "Liked",
     unlikedToast: "Unliked",
     removedFromPlaylistToast: "Removed",
@@ -232,6 +240,60 @@ export function t(key: I18nKey, locale: ResolvedLocale = currentLocale): string 
 
 export function formatTrackCount(count: number, locale: ResolvedLocale = currentLocale): string {
   return locale === "zh-CN" ? `${count} 首` : `${count} ${count === 1 ? "track" : "tracks"}`;
+}
+
+export function formatDeviceType(
+  deviceType: string,
+  locale: ResolvedLocale = currentLocale
+): string {
+  const raw = (deviceType || "").trim();
+  const key = raw.toLowerCase();
+  if (locale === "zh-CN") {
+    switch (key) {
+      case "computer":
+        return "电脑";
+      case "smartphone":
+        return "手机";
+      case "speaker":
+        return "音箱";
+      case "tablet":
+        return "平板";
+      case "tv":
+        return "电视";
+      case "avr":
+      case "stb":
+        return "音响设备";
+      case "gameconsole":
+      case "game_console":
+        return "游戏主机";
+      case "castvideo":
+      case "castaudio":
+      case "cast_video":
+      case "cast_audio":
+        return "投屏设备";
+      case "automobile":
+        return "车载设备";
+      default:
+        return raw || "设备";
+    }
+  }
+  switch (key) {
+    case "gameconsole":
+    case "game_console":
+      return "Game Console";
+    case "castvideo":
+    case "cast_video":
+      return "Cast Video";
+    case "castaudio":
+    case "cast_audio":
+      return "Cast Audio";
+    case "avr":
+      return "AV Receiver";
+    case "stb":
+      return "Set-Top Box";
+    default:
+      return raw || "Device";
+  }
 }
 
 export function setAppLocalePref(pref: LocalePref): ResolvedLocale {

@@ -3,6 +3,7 @@ use cpal::SampleFormat;
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde::Serialize;
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -65,7 +66,7 @@ fn build_musical_band_ranges(sample_rate: f32) -> Vec<(usize, usize)> {
 
 /// Captures system playback audio via WASAPI Loopback (`cpal`) supporting F32/I16/U16 devices
 /// and emits 32 musically balanced logarithmic FFT bands at ~60fps with smooth studio AGC.
-pub fn spawn_audio_spectrum_worker(app: AppHandle) {
+pub fn spawn_audio_spectrum_worker(app: AppHandle, island_visible: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
@@ -169,6 +170,10 @@ pub fn spawn_audio_spectrum_worker(app: AppHandle) {
         let mut emitted_zero = false;
 
         loop {
+            if !island_visible.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
             std::thread::sleep(Duration::from_millis(if emitted_zero { 72 } else { 16 }));
 
             let mut input_peak = 0.0f32;

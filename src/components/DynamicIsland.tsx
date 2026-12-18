@@ -5,9 +5,9 @@ import {
   ArrowLeft,
   Cast,
   Check,
-  ChevronLeft,
   CirclePlus,
   Copy,
+  Disc3,
   Globe,
   Heart,
   Library,
@@ -34,6 +34,7 @@ import {
   Speaker,
   Trash2,
   Unlink,
+  User,
   Volume2,
   VolumeX,
   X,
@@ -60,7 +61,7 @@ import { FluidAmbientCanvas, type WaterDropImpulse } from "./FluidAmbientCanvas"
 import { WaterRefractFilter, type RefractWaveImpulse } from "./WaterRefractFilter";
 import { SmoothScrollArea } from "./SmoothScrollArea";
 import { ExpandedSpectrum, MiniSpectrum } from "./SpectrumVisualizer";
-import { formatTrackCount, t, useLocale } from "../i18n";
+import { formatDeviceType, formatTrackCount, t, useLocale } from "../i18n";
 
 interface DynamicIslandProps {
   isTauri?: boolean;
@@ -102,9 +103,16 @@ interface DynamicIslandProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleLike: () => void;
-  onCheckTrackLiked: (trackId: string) => Promise<boolean>;
+  onCheckTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
+  onCheckTracksSaved: (
+    tracks: Array<{ id?: string; uri?: string; title?: string; artist?: string }>
+  ) => Promise<Record<string, boolean>>;
   onToggleTrackLike: (trackId: string, nextLike: boolean) => Promise<boolean>;
-  onFindTrackPlaylists: (trackUri?: string) => Promise<string[]>;
+  onFindTrackPlaylists: (
+    trackUri?: string,
+    trackTitle?: string,
+    trackArtist?: string
+  ) => Promise<string[]>;
   onRefreshLyrics: () => void;
   onRefreshQueue: (silent?: boolean) => void;
   onLoadRecentlyPlayed: (silent?: boolean) => void;
@@ -123,7 +131,12 @@ interface DynamicIslandProps {
     playlistName: string,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  onRemoveFromPlaylist: (playlistId: string, trackUri: string) => Promise<boolean>;
+  onRemoveFromPlaylist: (
+    playlistId: string,
+    trackUri: string,
+    trackTitle?: string,
+    trackArtist?: string
+  ) => Promise<boolean>;
   onCreatePlaylist: (
     name: string,
     description: string,
@@ -721,6 +734,49 @@ function HoverGlideText({
 }
 
 /**
+ * Zero-overhead hover-glide text for high-density lists (Queue, Recent, Playlists, Search, Artist, Album).
+ * - ZERO ResizeObservers, ZERO React state, ZERO per-row closures at rest (safe for 600+ track playlists)
+ * - Measures overflow lazily on mouseenter only, gliding left with the exact same speed/curve as Now Playing.
+ */
+function handleListGlideEnter(e: React.MouseEvent<HTMLDivElement>) {
+  const wrap = e.currentTarget;
+  const inner = wrap.firstElementChild as HTMLElement | null;
+  if (!inner) return;
+  const diff = Math.ceil(inner.scrollWidth - wrap.clientWidth);
+  if (diff <= 2) return;
+  const durationSec = Math.max(1.2, Math.min(4.8, diff / 42));
+  inner.style.transition = `transform ${durationSec}s cubic-bezier(0.25, 0.1, 0.25, 1) 0.18s`;
+  inner.style.transform = `translate3d(-${diff + 18}px, 0, 0)`;
+}
+
+function handleListGlideLeave(e: React.MouseEvent<HTMLDivElement>) {
+  const inner = e.currentTarget.firstElementChild as HTMLElement | null;
+  if (!inner || !inner.style.transform || inner.style.transform === "translate3d(0px, 0, 0)") {
+    return;
+  }
+  inner.style.transition = "transform 0.35s ease-out";
+  inner.style.transform = "translate3d(0px, 0, 0)";
+}
+
+function ListGlideText({
+  className,
+  children,
+}: {
+  className: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className={`${className} list-glide-wrap`}
+      onMouseEnter={handleListGlideEnter}
+      onMouseLeave={handleListGlideLeave}
+    >
+      <span className="list-glide-inner">{children}</span>
+    </div>
+  );
+}
+
+/**
  * 120fps GPU-composited Progress Bar:
  * - Drives fill (`scaleX`) and luminous leading tip (`translate3d`) inside a lightweight rAF loop
  *   for silky sub-pixel continuous extension at native monitor refresh rate (60/120/144Hz)
@@ -771,6 +827,17 @@ function SmoothProgressBar({
   anchorRef.current.draggingPct = draggingPct;
 
   useEffect(() => {
+    const trackEl = trackRef.current;
+    let cachedW = trackEl?.clientWidth || 0;
+    const ro =
+      trackEl && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect.width;
+            if (w && w > 0) cachedW = w;
+          })
+        : null;
+    if (trackEl && ro) ro.observe(trackEl);
+
     const paintOnce = (now: number) => {
       const a = anchorRef.current;
       let pct: number;
@@ -782,8 +849,8 @@ function SmoothProgressBar({
         pct = liveSec / a.durSec;
       }
 
-      // Use translate3d instead of scaleX so both left & right pill bullet caps stay 100% undistorted!
-      const trackW = trackRef.current?.clientWidth || 0;
+      // Use ResizeObserver-cached track width so 60-144Hz rAF NEVER forces per-frame layout reads!
+      const trackW = cachedW || trackEl?.clientWidth || 0;
       const offsetPx = ((pct - 1) * trackW).toFixed(2);
       if (fillRef.current) {
         fillRef.current.style.transform = `translate3d(${offsetPx}px, 0, 0)`;
@@ -796,7 +863,9 @@ function SmoothProgressBar({
 
     paintOnce(performance.now());
     if (!isPlaying && draggingPct === null) {
-      return; // 0% GPU idle sleep when paused!
+      return () => {
+        ro?.disconnect();
+      }; // 0% GPU idle sleep when paused!
     }
 
     let rafId = 0;
@@ -805,8 +874,11 @@ function SmoothProgressBar({
       rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, draggingPct, positionSec, safeDur]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [isPlaying, draggingPct]);
 
   const progressPct =
     draggingPct !== null ? draggingPct : Math.min(1, Math.max(0, positionSec / safeDur));
@@ -974,11 +1046,13 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
 const QueueTrackList = memo(function QueueTrackList({
   items,
   addLabel,
+  savedTrackUris,
   onPlayTrack,
   onDirectAdd,
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   addLabel: string;
+  savedTrackUris: Record<string, boolean>;
   onPlayTrack: (idx: number) => void;
   onDirectAdd: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
@@ -1051,19 +1125,28 @@ const QueueTrackList = memo(function QueueTrackList({
             </button>
           </div>
           <div className="queue-meta">
-            <div className="queue-title">{item.title}</div>
-            <div className="queue-artist">{item.artist}</div>
+            <ListGlideText className="queue-title">{item.title}</ListGlideText>
+            <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
           </div>
-          {!item.is_local && (item.uri || item.id) && (
-            <button
-              type="button"
-              className="row-more-btn"
-              onClick={(e) => onDirectAdd(e, item)}
-              aria-label={addLabel}
-            >
-              <CirclePlus size={14} strokeWidth={2.05} />
-            </button>
-          )}
+          {!item.is_local &&
+            (item.uri || item.id) &&
+            (() => {
+              const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+              return savedTrackUris[trUri] ? (
+                <span className="row-saved-indicator" aria-hidden="true">
+                  <CymicCheckCircleIcon size={14} />
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="row-more-btn"
+                  onClick={(e) => onDirectAdd(e, item)}
+                  aria-label={addLabel}
+                >
+                  <CirclePlus size={14} strokeWidth={2.05} />
+                </button>
+              );
+            })()}
           <span className="queue-dur">{formatTime(item.duration_sec)}</span>
         </div>
       ))}
@@ -1112,6 +1195,7 @@ export function DynamicIsland({
   onCycleRepeat,
   onToggleLike,
   onCheckTrackLiked,
+  onCheckTracksSaved,
   onToggleTrackLike,
   onFindTrackPlaylists,
   onRefreshLyrics,
@@ -1162,14 +1246,30 @@ export function DynamicIsland({
   const [catalogSearchQuery, setCatalogSearchQuery] = useState("");
   const [searchTab, setSearchTab] = useState<"tracks" | "artists" | "albums">("tracks");
   const [queueTab, setQueueTab] = useState<"queue" | "recent">("queue");
-  const [pendingAddTrack, setPendingAddTrack] = useState<{ uri: string; title: string } | null>(
-    null
-  );
+  const [pendingAddTrack, setPendingAddTrack] = useState<{
+    uri: string;
+    title: string;
+    artist?: string;
+  } | null>(null);
   const [addTargetLiked, setAddTargetLiked] = useState(false);
+  const [savedTrackUris, setSavedTrackUris] = useState<Record<string, boolean>>({});
+  const [navStack, setNavStack] = useState<
+    Array<
+      | { kind: "playlists"; playlistId?: string }
+      | { kind: "queue" }
+      | { kind: "lyrics" }
+      | { kind: "devices" }
+      | { kind: "artist"; artistId?: string; artistName?: string }
+      | { kind: "album"; albumId?: string }
+    >
+  >([]);
   const [trackMenu, setTrackMenu] = useState<{
     trackId: string;
     trackUri: string;
     title: string;
+    artistId?: string;
+    artistName?: string;
+    albumId?: string;
     playlistId?: string;
     left: number;
     top: number;
@@ -1317,6 +1417,7 @@ export function DynamicIsland({
   // Full multi-playlist membership sync: live Liked status + ALL user playlists containing target track
   useEffect(() => {
     if (!addPanelOpen) return;
+    const isCurrentTrack = !pendingAddTrack;
     const targetUri =
       pendingAddTrack?.uri ||
       media.trackUri ||
@@ -1324,12 +1425,14 @@ export function DynamicIsland({
     const targetId = targetUri.startsWith("spotify:track:")
       ? targetUri.slice("spotify:track:".length)
       : pendingAddTrack?.uri || media.trackId || "";
+    const targetTitle = pendingAddTrack?.title || media.title;
+    const targetArtist = pendingAddTrack?.artist || media.artist;
 
     const ctxPlId = media.contextUri?.startsWith("spotify:playlist:")
       ? media.contextUri.slice("spotify:playlist:".length)
       : null;
     const seedFromContext = Boolean(
-      ctxPlId && (!pendingAddTrack || pendingAddTrack.uri === media.trackUri)
+      ctxPlId && (isCurrentTrack || pendingAddTrack.uri === media.trackUri)
     );
 
     setCheckedPlaylists(seedFromContext && ctxPlId ? { [ctxPlId]: true } : {});
@@ -1339,16 +1442,22 @@ export function DynamicIsland({
     if (!targetId) {
       setAddTargetLiked(Boolean(media.isLiked));
     } else {
-      if (!pendingAddTrack && media.trackId === targetId) {
+      if (isCurrentTrack && media.trackId === targetId) {
         setAddTargetLiked(Boolean(media.isLiked));
       }
-      void onCheckTrackLiked(targetId).then((liked) => {
+      void onCheckTrackLiked(targetId, isCurrentTrack).then((liked) => {
         if (!cancelled) setAddTargetLiked(liked);
       });
     }
 
     if (byokStatus.connected) {
-      void onFindTrackPlaylists(targetUri || undefined).then((matchedIds) => {
+      // Pass `undefined` URI for the currently playing track so mediaBridge fetches live Spotify playback state
+      // instead of trusting potentially stale `media.trackUri`, plus title/artist for Single-vs-Album edition matching.
+      void onFindTrackPlaylists(
+        isCurrentTrack ? undefined : targetUri || undefined,
+        targetTitle,
+        targetArtist
+      ).then((matchedIds) => {
         if (cancelled) return;
         const next: Record<string, boolean> = {};
         for (const id of matchedIds) {
@@ -1364,14 +1473,96 @@ export function DynamicIsland({
   }, [
     addPanelOpen,
     pendingAddTrack,
-    media.trackId,
-    media.trackUri,
-    media.isLiked,
-    media.contextUri,
+    media.title,
+    media.artist,
     byokStatus.connected,
     membershipRefreshTick,
     onCheckTrackLiked,
     onFindTrackPlaylists,
+  ]);
+
+  // Keep Liked indicator synced immediately once live `syncSpotifyExtra` refreshes `media.isLiked`
+  useEffect(() => {
+    if (addPanelOpen && !pendingAddTrack) {
+      setAddTargetLiked(Boolean(media.isLiked));
+    }
+  }, [addPanelOpen, pendingAddTrack, media.isLiked]);
+
+  // Reset navigation stack cleanly whenever all side panels & compact drawers are closed
+  useEffect(() => {
+    if (sidePanel === "none" && drawer === "none") {
+      setNavStack([]);
+    }
+  }, [sidePanel, drawer]);
+
+  // Batch-check playlist/liked membership for ALL visible track lists (Queue, Recent, Search, Artist, Album)
+  // with bounded map size so long sessions never accumulate unbounded memory.
+  useEffect(() => {
+    if (!byokStatus.connected) return;
+    const probeList: Array<{ id?: string; uri?: string; title?: string; artist?: string }> = [];
+    const seen = new Set<string>();
+    const pushProbe = (id?: string, uri?: string, title?: string, artist?: string) => {
+      const k = uri || (id ? `spotify:track:${id}` : "");
+      if (!k || k.startsWith("spotify:local:") || seen.has(k)) return;
+      seen.add(k);
+      probeList.push({ id, uri: k, title, artist });
+    };
+
+    const activeView = isPoster ? sidePanel : drawer;
+    if (activeView === "queue") {
+      const list = queueTab === "recent" ? (recentTracks.length > 0 ? recentTracks : history) : queue;
+      for (const tr of list.slice(0, 40)) {
+        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
+      }
+    }
+    if (searchResults?.tracks?.length) {
+      for (const tr of searchResults.tracks) {
+        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
+      }
+    }
+    if (activeView === "artist" && artistDetail?.top_tracks?.length) {
+      for (const tr of artistDetail.top_tracks) {
+        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
+      }
+    }
+    if (activeView === "album" && albumDetail?.tracks?.length) {
+      for (const tr of albumDetail.tracks) {
+        pushProbe(tr.id, tr.uri, tr.title, tr.artist || albumDetail.artist);
+      }
+    }
+    if (probeList.length === 0) return;
+
+    let cancelled = false;
+    void onCheckTracksSaved(probeList.slice(0, 50)).then((map) => {
+      if (cancelled || !map) return;
+      setSavedTrackUris((prev) => {
+        const merged = { ...prev, ...map };
+        const keys = Object.keys(merged);
+        if (keys.length <= 400) return merged;
+        const pruned: Record<string, boolean> = {};
+        for (const k of keys.slice(-320)) {
+          pruned[k] = merged[k];
+        }
+        return pruned;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    byokStatus.connected,
+    isPoster,
+    sidePanel,
+    drawer,
+    queueTab,
+    queue,
+    recentTracks,
+    history,
+    searchResults,
+    artistDetail,
+    albumDetail,
+    membershipRefreshTick,
+    onCheckTracksSaved,
   ]);
   const dockEdge = dockPos.dockEdge;
   const isSideDocked = isTauri && (dockEdge === "left" || dockEdge === "right");
@@ -2110,9 +2301,100 @@ export function DynamicIsland({
     }, 280);
   };
 
-  const toggleCompactDrawer = (target: ActiveDrawer, preservePendingTrack = false) => {
+  const captureCurrentNavEntry = () => {
+    const active = isPoster ? sidePanel : drawer;
+    if (active === "playlists") {
+      return { kind: "playlists" as const, playlistId: playlistDetail?.id || undefined };
+    }
+    if (active === "queue") return { kind: "queue" as const };
+    if (active === "lyrics") return { kind: "lyrics" as const };
+    if (active === "devices") return { kind: "devices" as const };
+    if (active === "artist") {
+      return {
+        kind: "artist" as const,
+        artistId: artistDetail?.id || undefined,
+        artistName: artistDetail?.name || undefined,
+      };
+    }
+    if (active === "album") {
+      return { kind: "album" as const, albumId: albumDetail?.id || undefined };
+    }
+    return null;
+  };
+
+  const pushNavHistory = () => {
+    const entry = captureCurrentNavEntry();
+    if (!entry) return;
+    setNavStack((prev) => {
+      const last = prev[prev.length - 1];
+      const sameAsLast =
+        last &&
+        last.kind === entry.kind &&
+        ("playlistId" in last ? last.playlistId : undefined) ===
+          ("playlistId" in entry ? entry.playlistId : undefined) &&
+        ("artistId" in last ? last.artistId : undefined) ===
+          ("artistId" in entry ? entry.artistId : undefined) &&
+        ("albumId" in last ? last.albumId : undefined) ===
+          ("albumId" in entry ? entry.albumId : undefined);
+      if (sameAsLast) return prev;
+      const next = [...prev, entry];
+      return next.length > 24 ? next.slice(-24) : next;
+    });
+  };
+
+  const handleNavBack = () => {
+    if (navStack.length === 0) return;
+    const prevEntry = navStack[navStack.length - 1];
+    setNavStack((s) => s.slice(0, -1));
+    setPendingAddTrack(null);
+    setTrackMenu(null);
+
+    if (prevEntry.kind === "artist") {
+      setPosterMode(true);
+      setDrawer("none");
+      setSidePanel("artist");
+      onLoadArtistDetail(prevEntry.artistId, prevEntry.artistName);
+      return;
+    }
+    if (prevEntry.kind === "album") {
+      setPosterMode(true);
+      setDrawer("none");
+      setSidePanel("album");
+      onLoadAlbumDetail(prevEntry.albumId);
+      return;
+    }
+    if (prevEntry.kind === "playlists") {
+      if (isPoster) {
+        setSidePanel("playlists");
+      } else {
+        setDrawer("playlists");
+      }
+      if (prevEntry.playlistId) {
+        onLoadPlaylistDetail(prevEntry.playlistId);
+      } else {
+        onClearPlaylistDetail();
+      }
+      return;
+    }
+    if (isPoster) {
+      setSidePanel(prevEntry.kind);
+    } else {
+      setDrawer(prevEntry.kind);
+    }
+  };
+
+  const toggleCompactDrawer = (
+    target: ActiveDrawer,
+    preservePendingTrack = false,
+    pushHistory = false
+  ) => {
     if (target === "add_playlist" && !preservePendingTrack) {
       setPendingAddTrack(null);
+    }
+    if (pushHistory) {
+      pushNavHistory();
+    } else {
+      setNavStack([]);
     }
     setDrawer((cur) => {
       const next = cur === target && !preservePendingTrack ? "none" : target;
@@ -2141,10 +2423,16 @@ export function DynamicIsland({
     albumIdOverride?: string,
     artistIdOverride?: string,
     artistNameOverride?: string,
-    preservePendingTrack = false
+    preservePendingTrack = false,
+    pushHistory = false
   ) => {
     if (target === "add_playlist" && !preservePendingTrack) {
       setPendingAddTrack(null);
+    }
+    if (pushHistory) {
+      pushNavHistory();
+    } else {
+      setNavStack([]);
     }
     setPosterMode(true);
     setDrawer("none");
@@ -2185,11 +2473,11 @@ export function DynamicIsland({
       return;
     }
     setTrackMenu(null);
-    setPendingAddTrack({ uri: trackUri, title: track.title });
+    setPendingAddTrack({ uri: trackUri, title: track.title, artist: track.artist });
     if (isPoster) {
-      openPosterSide("add_playlist", undefined, undefined, undefined, true);
+      openPosterSide("add_playlist", undefined, undefined, undefined, true, true);
     } else {
-      toggleCompactDrawer("add_playlist", true);
+      toggleCompactDrawer("add_playlist", true, true);
     }
   };
   const openDirectAddRef = useRef(openDirectAddForTrack);
@@ -2231,9 +2519,13 @@ export function DynamicIsland({
     };
 
     const showRemove = Boolean(playlistId);
+    const hasArtist = Boolean(track.artist_id);
+    const hasAlbum = Boolean(track.album_id);
     const menuW = 140;
-    const itemCount = showRemove ? 2 : 1;
-    const menuH = itemCount * 31 + 12;
+    const itemCount = showRemove
+      ? (hasArtist ? 1 : 0) + (hasAlbum ? 1 : 0) + 1
+      : 1;
+    const menuH = Math.max(1, itemCount) * 31 + 12;
 
     const rawLeft = btnRect.right - shellRect.left - menuW;
     const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
@@ -2247,6 +2539,9 @@ export function DynamicIsland({
       trackId,
       trackUri,
       title: track.title,
+      artistId: track.artist_id || undefined,
+      artistName: track.artist || undefined,
+      albumId: track.album_id || undefined,
       playlistId,
       left,
       top,
@@ -2285,6 +2580,10 @@ export function DynamicIsland({
         const ok = await onToggleTrackLike(targetId, nextLike);
         if (ok) {
           setAddTargetLiked(nextLike);
+          if (targetUri) {
+            const anyOther = Object.values(checkedPlaylists).some(Boolean);
+            setSavedTrackUris((prev) => ({ ...prev, [targetUri]: nextLike || anyOther }));
+          }
         }
         return;
       }
@@ -2296,9 +2595,14 @@ export function DynamicIsland({
     // immediately removes the song from that playlist; clicking unchecked adds it!
     if (checkedPlaylists[pl.id]) {
       if (!targetUri) return;
-      const ok = await onRemoveFromPlaylist(pl.id, targetUri);
+      const targetTitle = pendingAddTrack?.title || media.title;
+      const targetArtist = pendingAddTrack?.artist || media.artist;
+      const ok = await onRemoveFromPlaylist(pl.id, targetUri, targetTitle, targetArtist);
       if (ok) {
-        setCheckedPlaylists((prev) => ({ ...prev, [pl.id]: false }));
+        const nextChecked = { ...checkedPlaylists, [pl.id]: false };
+        setCheckedPlaylists(nextChecked);
+        const stillSaved = addTargetLiked || Object.values(nextChecked).some(Boolean);
+        setSavedTrackUris((prev) => ({ ...prev, [targetUri]: stillSaved }));
       }
       return;
     }
@@ -2306,6 +2610,9 @@ export function DynamicIsland({
     const ok = await onAddCurrentToPlaylist(pl.id, pl.name, pendingAddTrack?.uri);
     if (ok) {
       setCheckedPlaylists((prev) => ({ ...prev, [pl.id]: true }));
+      if (targetUri) {
+        setSavedTrackUris((prev) => ({ ...prev, [targetUri]: true }));
+      }
     }
   };
 
@@ -2647,19 +2954,25 @@ export function DynamicIsland({
                     )}
                   </div>
                   <div className="queue-meta">
-                    <div className="queue-title">{item.title}</div>
-                    <div className="queue-artist">{item.artist}</div>
+                    <ListGlideText className="queue-title">{item.title}</ListGlideText>
+                    <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
                   </div>
-                  {item.uri && !item.is_local && (
-                    <button
-                      type="button"
-                      className="row-more-btn"
-                      onClick={(e) => openDirectAddForTrack(e, item)}
-                      aria-label={t("addToPlaylist", locale)}
-                    >
-                      <CirclePlus size={14} strokeWidth={2.05} />
-                    </button>
-                  )}
+                  {item.uri &&
+                    !item.is_local &&
+                    (savedTrackUris[item.uri] ? (
+                      <span className="row-saved-indicator" aria-hidden="true">
+                        <CymicCheckCircleIcon size={14} />
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="row-more-btn"
+                        onClick={(e) => openDirectAddForTrack(e, item)}
+                        aria-label={t("addToPlaylist", locale)}
+                      >
+                        <CirclePlus size={14} strokeWidth={2.05} />
+                      </button>
+                    ))}
                   <span className="queue-dur">{formatTime(item.duration_sec)}</span>
                 </div>
               ))
@@ -2675,6 +2988,7 @@ export function DynamicIsland({
               <QueueTrackList
                 items={keyedQueue}
                 addLabel={t("addToPlaylist", locale)}
+                savedTrackUris={savedTrackUris}
                 onPlayTrack={onPlayQueueTrack}
                 onDirectAdd={stableDirectAddForTrack}
               />
@@ -2731,8 +3045,8 @@ export function DynamicIsland({
                     )}
                   </div>
                   <div className="queue-meta">
-                    <div className="queue-title">{item.title}</div>
-                    <div className="queue-artist">{item.artist}</div>
+                    <ListGlideText className="queue-title">{item.title}</ListGlideText>
+                    <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
                   </div>
                   <span className="queue-dur">{formatTime(item.duration_sec)}</span>
                 </div>
@@ -2793,7 +3107,12 @@ export function DynamicIsland({
                 className="flat-icon-btn"
                 onClick={() => {
                   const firstPlayable = filteredTracks.find((t) => !t.is_local && t.uri);
-                  onPlayContext(playlistDetail.uri, undefined, firstPlayable?.uri);
+                  // Shuffle ON -> let backend pick a truly random track; Shuffle OFF -> start from newest-added track
+                  onPlayContext(
+                    playlistDetail.uri,
+                    undefined,
+                    media.shuffle ? undefined : firstPlayable?.uri
+                  );
                 }}
                 aria-label="播放整张歌单"
               >
@@ -2900,8 +3219,8 @@ export function DynamicIsland({
                     </button>
                   </div>
                   <div className="queue-meta">
-                    <div className="queue-title">{tr.title}</div>
-                    <div className="queue-artist">
+                    <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+                    <ListGlideText className="queue-artist">
                       {tr.is_local ? (
                         <>
                           <span className="local-track-tag">{t("localTag", locale)}</span>
@@ -2910,7 +3229,7 @@ export function DynamicIsland({
                       ) : (
                         tr.artist
                       )}
-                    </div>
+                    </ListGlideText>
                   </div>
                   {!tr.is_local && (tr.uri || tr.id) && (
                     <button
@@ -3104,41 +3423,51 @@ export function DynamicIsland({
                   <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
                 ) : (
                   <div className="catalog-section">
-                    {searchResults!.tracks.map((tr) => (
-                      <div key={tr.id} className="queue-item is-cover-play-only">
-                        <div className="queue-cover-wrap">
-                          {tr.cover_url ? (
-                            <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+                    {searchResults!.tracks.map((tr) => {
+                      const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
+                      const isSaved = Boolean(trUri && savedTrackUris[trUri]);
+                      return (
+                        <div key={tr.id} className="queue-item is-cover-play-only">
+                          <div className="queue-cover-wrap">
+                            {tr.cover_url ? (
+                              <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+                            ) : (
+                              <div className="queue-cover queue-cover-empty" />
+                            )}
+                            <button
+                              type="button"
+                              className="queue-cover-play"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPlayUri(trUri);
+                              }}
+                              aria-label={`播放 ${tr.title}`}
+                            >
+                              <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                            </button>
+                          </div>
+                          <div className="queue-meta">
+                            <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+                            <ListGlideText className="queue-artist">{tr.artist}</ListGlideText>
+                          </div>
+                          {isSaved ? (
+                            <span className="row-saved-indicator" aria-hidden="true">
+                              <CymicCheckCircleIcon size={14} />
+                            </span>
                           ) : (
-                            <div className="queue-cover queue-cover-empty" />
+                            <button
+                              type="button"
+                              className="row-more-btn"
+                              onClick={(e) => openDirectAddForTrack(e, tr)}
+                              aria-label={t("addToPlaylist", locale)}
+                            >
+                              <CirclePlus size={14} strokeWidth={2.05} />
+                            </button>
                           )}
-                          <button
-                            type="button"
-                            className="queue-cover-play"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onPlayUri(tr.uri || `spotify:track:${tr.id}`);
-                            }}
-                            aria-label={`播放 ${tr.title}`}
-                          >
-                            <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                          </button>
+                          <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
                         </div>
-                        <div className="queue-meta">
-                          <div className="queue-title">{tr.title}</div>
-                          <div className="queue-artist">{tr.artist}</div>
-                        </div>
-                        <button
-                          type="button"
-                          className="row-more-btn"
-                          onClick={(e) => openDirectAddForTrack(e, tr)}
-                          aria-label={t("addToPlaylist", locale)}
-                        >
-                          <CirclePlus size={14} strokeWidth={2.05} />
-                        </button>
-                        <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )
               ) : searchTab === "artists" ? (
@@ -3151,14 +3480,14 @@ export function DynamicIsland({
                         key={ar.id}
                         type="button"
                         className="search-artist-row"
-                        onClick={() => openPosterSide("artist", undefined, ar.id, ar.name)}
+                        onClick={() => openPosterSide("artist", undefined, ar.id, ar.name, false, true)}
                       >
                         {ar.image_url ? (
                           <img src={ar.image_url} alt={ar.name} className="search-artist-avatar" loading="lazy" />
                         ) : (
                           <div className="search-artist-avatar queue-cover-empty" />
                         )}
-                        <span className="search-artist-name">{ar.name}</span>
+                        <ListGlideText className="search-artist-name">{ar.name}</ListGlideText>
                       </button>
                     ))}
                   </div>
@@ -3172,7 +3501,7 @@ export function DynamicIsland({
                       key={alb.id}
                       type="button"
                       className="release-card"
-                      onClick={() => openPosterSide("album", alb.id)}
+                      onClick={() => openPosterSide("album", alb.id, undefined, undefined, false, true)}
                     >
                       <div className="release-cover-wrap">
                         {alb.cover_url ? (
@@ -3181,7 +3510,7 @@ export function DynamicIsland({
                           <div className="release-cover queue-cover-empty" />
                         )}
                       </div>
-                      <div className="release-name">{alb.name}</div>
+                      <ListGlideText className="release-name">{alb.name}</ListGlideText>
                       <div className="release-year">{alb.release_date.slice(0, 4)}</div>
                     </button>
                   ))}
@@ -3193,7 +3522,7 @@ export function DynamicIsland({
                       key={alb.id}
                       type="button"
                       className="search-album-row"
-                      onClick={() => openPosterSide("album", alb.id)}
+                      onClick={() => openPosterSide("album", alb.id, undefined, undefined, false, true)}
                     >
                       {alb.cover_url ? (
                         <img src={alb.cover_url} alt={alb.name} className="search-album-cover" loading="lazy" />
@@ -3201,7 +3530,7 @@ export function DynamicIsland({
                         <div className="search-album-cover queue-cover-empty" />
                       )}
                       <div className="queue-meta">
-                        <div className="queue-title">{alb.name}</div>
+                        <ListGlideText className="queue-title">{alb.name}</ListGlideText>
                         <div className="queue-artist">{alb.release_date.slice(0, 4)}</div>
                       </div>
                     </button>
@@ -3243,9 +3572,9 @@ export function DynamicIsland({
                       <Play size={14} fill="currentColor" style={{ marginLeft: 1.5 }} />
                     </button>
                   </div>
-                  <div className="release-name">
+                  <ListGlideText className="release-name">
                     {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
-                  </div>
+                  </ListGlideText>
                   <div className="release-year">{formatTrackCount(pl.track_count, locale)}</div>
                 </div>
               ))}
@@ -3273,7 +3602,7 @@ export function DynamicIsland({
                       className="queue-cover-play"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onPlayContext(pl.uri, 0);
+                        onPlayContext(pl.uri);
                       }}
                       aria-label={`播放歌单 ${pl.name}`}
                     >
@@ -3281,10 +3610,10 @@ export function DynamicIsland({
                     </button>
                   </div>
                   <div className="queue-meta">
-                    <div className="queue-title">
+                    <ListGlideText className="queue-title">
                       {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
-                    </div>
-                    <div className="queue-artist">{pl.owner || "Spotify"}</div>
+                    </ListGlideText>
+                    <ListGlideText className="queue-artist">{pl.owner || "Spotify"}</ListGlideText>
                   </div>
                   <span className="queue-dur">{formatTrackCount(pl.track_count, locale)}</span>
                 </div>
@@ -3307,7 +3636,7 @@ export function DynamicIsland({
               type="button"
               className="flat-icon-btn"
               onClick={onLoadDevices}
-              aria-label="刷新设备"
+              aria-label={t("refreshDevices", locale)}
             >
               <RefreshCw size={12} />
             </button>
@@ -3345,7 +3674,7 @@ export function DynamicIsland({
               </span>
               <span className="device-info">
                 <span className="device-name">{d.name}</span>
-                <span className="device-type">{d.device_type}</span>
+                <span className="device-type">{formatDeviceType(d.device_type, locale)}</span>
               </span>
               {d.is_active && <span className="device-active-dot" />}
             </button>
@@ -3359,7 +3688,19 @@ export function DynamicIsland({
   const renderAddToPlaylistBody = (inSideCard = false) => (
     <>
       <div className="drawer-header">
-        <span className="drawer-title">{t("addToPlaylist", locale)}</span>
+        <div className="playlist-detail-head-left">
+          {navStack.length > 0 && (
+            <button
+              type="button"
+              className="flat-icon-btn"
+              onClick={handleNavBack}
+              aria-label={t("backLabel", locale)}
+            >
+              <ArrowLeft size={14} strokeWidth={2.1} />
+            </button>
+          )}
+          <span className="drawer-title">{t("addToPlaylist", locale)}</span>
+        </div>
         <div className="drawer-header-actions">
           {byokStatus.connected && (
             <button
@@ -3472,9 +3813,9 @@ export function DynamicIsland({
                   )}
                 </div>
                 <div className="queue-meta">
-                  <div className="queue-title">
+                  <ListGlideText className="queue-title">
                     {isLikedRow ? t("likedSongs", locale) : pl.name}
-                  </div>
+                  </ListGlideText>
                   <div className="queue-artist">{formatTrackCount(pl.track_count, locale)}</div>
                 </div>
                 <span className={`add-pl-indicator ${isChecked ? "is-done" : ""}`}>
@@ -3492,190 +3833,264 @@ export function DynamicIsland({
     </>
   );
 
-  // Artist Page Side Card
-  const renderArtistSideCard = () => (
-    <SmoothScrollArea className="side-panel-scroll">
-      <div className="side-panel-float-close">
+  // Shared top-left Back (`←`) & top-right Close (`×`) chrome for Artist & Album detail pages
+  // Pixel-locked at top: 14px, left: 14px, right: 14px — exact match with `.side-panel-inner` headers!
+  const renderSideDetailChrome = (overPhoto: boolean) => (
+    <div className={`side-detail-chrome ${overPhoto ? "is-over-photo" : ""}`}>
+      {navStack.length > 0 && (
         <button
           type="button"
-          className="overlay-icon-btn"
-          onClick={() => setSidePanel("none")}
-          aria-label="关闭歌手页"
+          className={overPhoto ? "overlay-icon-btn" : "flat-icon-btn"}
+          onClick={handleNavBack}
+          aria-label={t("backLabel", locale)}
         >
-          <X size={14} />
+          <ArrowLeft size={14} strokeWidth={2.1} />
         </button>
-      </div>
+      )}
+      <button
+        type="button"
+        className={`${overPhoto ? "overlay-icon-btn" : "flat-icon-btn"} is-chrome-close`}
+        onClick={() => setSidePanel("none")}
+        aria-label="关闭侧栏"
+      >
+        <X size={13} />
+      </button>
+    </div>
+  );
 
-      {artistLoading && !artistDetail ? (
-        <div className="drawer-empty">{t("loadingArtist", locale)}</div>
-      ) : !artistDetail ? (
-        <div className="drawer-empty">{t("noArtist", locale)}</div>
-      ) : (
-        <div className="artist-view">
-          <div className="artist-hero">
-            {artistDetail.image_url ? (
-              <img
-                src={artistDetail.image_url}
-                alt={artistDetail.name}
-                className="artist-portrait"
-              />
-            ) : (
-              <div className="artist-portrait artist-portrait-empty" />
-            )}
-            <div className="artist-portrait-fade" />
-            <div className="artist-hero-info">
-              <div className="artist-name">{artistDetail.name}</div>
-              {artistDetail.genres.length > 0 && (
-                <div className="artist-genres">{artistDetail.genres.join(" · ")}</div>
+  // Artist Page Side Card
+  const renderArtistSideCard = () => (
+    <div className="side-detail-frame">
+      {renderSideDetailChrome(true)}
+      <SmoothScrollArea className="side-panel-scroll">
+        {artistLoading && !artistDetail ? (
+          <div className="drawer-empty">{t("loadingArtist", locale)}</div>
+        ) : !artistDetail ? (
+          <div className="drawer-empty">{t("noArtist", locale)}</div>
+        ) : (
+          <div className="artist-view">
+            <div className="artist-hero">
+              {artistDetail.image_url ? (
+                <img
+                  src={artistDetail.image_url}
+                  alt={artistDetail.name}
+                  className="artist-portrait"
+                />
+              ) : (
+                <div className="artist-portrait artist-portrait-empty" />
               )}
-            </div>
-          </div>
-
-          {artistDetail.top_tracks.length > 0 && (
-            <div className="side-section">
-              <div className="side-section-title">{t("topTracks", locale)}</div>
-              {artistDetail.top_tracks.map((tr, i) => (
-                <div
-                  key={`${tr.id}-${i}`}
-                  className="queue-item is-cover-play-only"
-                >
-                  <div className="queue-cover-wrap">
-                    {tr.cover_url ? (
-                      <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
-                    ) : (
-                      <div className="queue-cover queue-cover-empty" />
-                    )}
-                    <button
-                      type="button"
-                      className="queue-cover-play"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onPlayUri(tr.uri || `spotify:track:${tr.id}`);
-                      }}
-                      aria-label={`播放 ${tr.title}`}
-                    >
-                      <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                    </button>
-                  </div>
-                  <div className="queue-meta">
-                    <div className="queue-title">{tr.title}</div>
-                    <div className="queue-artist">{tr.album}</div>
-                  </div>
-                  <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {artistDetail.releases.length > 0 && (
-            <div className="side-section">
-              <div className="side-section-title">{t("albumsAndSingles", locale)}</div>
-              <div className="release-grid">
-                {artistDetail.releases.slice(0, 6).map((rel) => (
-                  <button
-                    key={rel.id}
-                    type="button"
-                    className="release-card"
-                    onClick={() => openPosterSide("album", rel.id)}
-                  >
-                    <div className="release-cover-wrap">
-                      {rel.cover_url ? (
-                        <img
-                          src={rel.cover_url}
-                          alt={rel.name}
-                          className="release-cover"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <div className="release-cover queue-cover-empty" />
-                      )}
-                    </div>
-                    <div className="release-name">{rel.name}</div>
-                    <div className="release-year">{rel.release_date.slice(0, 4)}</div>
-                  </button>
-                ))}
+              <div className="artist-portrait-fade" />
+              <div className="artist-hero-info">
+                <div className="artist-name">{artistDetail.name}</div>
+                {artistDetail.genres.length > 0 && (
+                  <div className="artist-genres">{artistDetail.genres.join(" · ")}</div>
+                )}
               </div>
             </div>
-          )}
-        </div>
-      )}
-    </SmoothScrollArea>
+
+            {artistDetail.top_tracks.length > 0 && (
+              <div className="side-section">
+                <div className="side-section-title">{t("topTracks", locale)}</div>
+                {artistDetail.top_tracks.map((tr, i) => {
+                  const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
+                  const isSaved = Boolean(trUri && savedTrackUris[trUri]);
+                  return (
+                    <div
+                      key={`${tr.id}-${i}`}
+                      className="queue-item is-cover-play-only"
+                    >
+                      <div className="queue-cover-wrap">
+                        {tr.cover_url ? (
+                          <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+                        ) : (
+                          <div className="queue-cover queue-cover-empty" />
+                        )}
+                        <button
+                          type="button"
+                          className="queue-cover-play"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPlayUri(trUri);
+                          }}
+                          aria-label={`播放 ${tr.title}`}
+                        >
+                          <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                        </button>
+                      </div>
+                      <div className="queue-meta">
+                        <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+                        <ListGlideText className="queue-artist">{tr.album}</ListGlideText>
+                      </div>
+                      {byokStatus.connected &&
+                        trUri &&
+                        (isSaved ? (
+                          <span className="row-saved-indicator" aria-hidden="true">
+                            <CymicCheckCircleIcon size={14} />
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="row-more-btn"
+                            onClick={(e) => openDirectAddForTrack(e, tr)}
+                            aria-label={t("addToPlaylist", locale)}
+                          >
+                            <CirclePlus size={14} strokeWidth={2.05} />
+                          </button>
+                        ))}
+                      <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {artistDetail.releases.length > 0 && (
+              <div className="side-section">
+                <div className="side-section-title">{t("albumsAndSingles", locale)}</div>
+                <div className="release-grid">
+                  {artistDetail.releases.slice(0, 6).map((rel) => (
+                    <button
+                      key={rel.id}
+                      type="button"
+                      className="release-card"
+                      onClick={() => openPosterSide("album", rel.id, undefined, undefined, false, true)}
+                    >
+                      <div className="release-cover-wrap">
+                        {rel.cover_url ? (
+                          <img
+                            src={rel.cover_url}
+                            alt={rel.name}
+                            className="release-cover"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <div className="release-cover queue-cover-empty" />
+                        )}
+                      </div>
+                      <ListGlideText className="release-name">{rel.name}</ListGlideText>
+                      <div className="release-year">{rel.release_date.slice(0, 4)}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </SmoothScrollArea>
+    </div>
   );
 
   // Album Page Side Card
   const renderAlbumSideCard = () => (
-    <SmoothScrollArea className="side-panel-scroll">
-      <div className="side-panel-float-close">
-        <button
-          type="button"
-          className="overlay-icon-btn"
-          onClick={() => setSidePanel("none")}
-          aria-label="关闭专辑页"
-        >
-          <X size={14} />
-        </button>
-      </div>
-
-      {albumLoading && !albumDetail ? (
-        <div className="drawer-empty">{t("loadingAlbum", locale)}</div>
-      ) : !albumDetail ? (
-        <div className="drawer-empty">{t("noAlbum", locale)}</div>
-      ) : (
-        <div className="album-view">
-          <div className="album-header-card">
-            {albumDetail.cover_url ? (
-              <img
-                src={albumDetail.cover_url}
-                alt={albumDetail.name}
-                className="album-side-cover"
-              />
-            ) : (
-              <div className="album-side-cover queue-cover-empty" />
-            )}
-            <div className="album-side-meta">
-              <div className="album-side-name">{albumDetail.name}</div>
-              <button
-                type="button"
-                className="album-side-artist-btn"
-                onClick={() => openPosterSide("artist")}
-                aria-label={`返回 ${albumDetail.artist} 主页`}
-              >
-                <ChevronLeft size={12} strokeWidth={2.2} className="album-artist-chevron" />
-                <span>{albumDetail.artist}</span>
-              </button>
-              <div className="album-side-stats">
-                <span>
-                  {albumDetail.release_date.slice(0, 4)} ·{" "}
-                  {formatTrackCount(albumDetail.total_tracks, locale)}
-                </span>
+    <div className="side-detail-frame">
+      {renderSideDetailChrome(false)}
+      <SmoothScrollArea className="side-panel-scroll">
+        {albumLoading && !albumDetail ? (
+          <div className="drawer-empty">{t("loadingAlbum", locale)}</div>
+        ) : !albumDetail ? (
+          <div className="drawer-empty">{t("noAlbum", locale)}</div>
+        ) : (
+          <div className="album-view">
+            <div className="album-header-card">
+              {albumDetail.cover_url ? (
+                <img
+                  src={albumDetail.cover_url}
+                  alt={albumDetail.name}
+                  className="album-side-cover"
+                />
+              ) : (
+                <div className="album-side-cover queue-cover-empty" />
+              )}
+              <div className="album-side-meta">
+                <div className="album-side-name">{albumDetail.name}</div>
+                <button
+                  type="button"
+                  className="album-side-artist-btn"
+                  onClick={() =>
+                    openPosterSide(
+                      "artist",
+                      undefined,
+                      albumDetail.artist_id || undefined,
+                      albumDetail.artist,
+                      false,
+                      true
+                    )
+                  }
+                  aria-label={`${t("menuViewArtist", locale)} ${albumDetail.artist}`}
+                >
+                  <span>{albumDetail.artist}</span>
+                </button>
+                <div className="album-side-stats">
+                  <span>
+                    {albumDetail.release_date.slice(0, 4)} ·{" "}
+                    {formatTrackCount(albumDetail.total_tracks, locale)}
+                  </span>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="side-section">
-            {albumDetail.tracks.map((tr, idx) => (
-              <div
-                key={`${tr.id}-${idx}`}
-                className="album-track-row"
-                onClick={() => onPlayAlbumTrack(albumDetail.uri, idx)}
-              >
-                <span className="track-num-wrap">
-                  <span className="track-num">{tr.track_number}</span>
-                  <Play size={11} fill="currentColor" className="track-num-play" />
-                </span>
-                <div className="queue-meta">
-                  <div className="queue-title">{tr.title}</div>
-                  {tr.artist && tr.artist !== albumDetail.artist && (
-                    <div className="queue-artist">{tr.artist}</div>
-                  )}
-                </div>
-                <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
-              </div>
-            ))}
+            <div className="side-section">
+              {albumDetail.tracks.map((tr, idx) => {
+                const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
+                const isSaved = Boolean(trUri && savedTrackUris[trUri]);
+                return (
+                  <div
+                    key={`${tr.id}-${idx}`}
+                    className="album-track-row"
+                  >
+                    <button
+                      type="button"
+                      className="track-num-wrap track-num-play-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onPlayAlbumTrack(albumDetail.uri, idx);
+                      }}
+                      aria-label={`播放 ${tr.title}`}
+                    >
+                      <span className="track-num">{tr.track_number}</span>
+                      <Play size={11} fill="currentColor" className="track-num-play" />
+                    </button>
+                    <div className="queue-meta">
+                      <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+                      {tr.artist && tr.artist !== albumDetail.artist && (
+                        <ListGlideText className="queue-artist">{tr.artist}</ListGlideText>
+                      )}
+                    </div>
+                    {byokStatus.connected &&
+                      trUri &&
+                      (isSaved ? (
+                        <span className="row-saved-indicator" aria-hidden="true">
+                          <CymicCheckCircleIcon size={14} />
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="row-more-btn"
+                          onClick={(e) =>
+                            openDirectAddForTrack(e, {
+                              id: tr.id,
+                              uri: trUri,
+                              title: tr.title,
+                              artist: tr.artist || albumDetail.artist,
+                              album: albumDetail.name,
+                              cover_url: albumDetail.cover_url,
+                              duration_sec: tr.duration_sec,
+                            })
+                          }
+                          aria-label={t("addToPlaylist", locale)}
+                        >
+                          <CirclePlus size={14} strokeWidth={2.05} />
+                        </button>
+                      ))}
+                    <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      )}
-    </SmoothScrollArea>
+        )}
+      </SmoothScrollArea>
+    </div>
   );
 
   const sidePanelDissolveKey =
@@ -4462,24 +4877,66 @@ export function DynamicIsland({
               <div className="track-menu-glow" aria-hidden="true" />
               <div className="track-menu-grain" aria-hidden="true" />
               <div className="track-menu-inner">
-                <button
-                  type="button"
-                  className="track-menu-item"
-                  role="menuitem"
-                  onClick={() => {
-                    const cur = trackMenu;
-                    setTrackMenu(null);
-                    setPendingAddTrack({ uri: cur.trackUri, title: cur.title });
-                    if (isPoster) {
-                      openPosterSide("add_playlist", undefined, undefined, undefined, true);
-                    } else {
-                      toggleCompactDrawer("add_playlist", true);
-                    }
-                  }}
-                >
-                  <CirclePlus size={13} strokeWidth={2.15} />
-                  <span>{t("menuAddToPlaylist", locale)}</span>
-                </button>
+                {!trackMenu.playlistId && (
+                  <button
+                    type="button"
+                    className="track-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      const cur = trackMenu;
+                      setTrackMenu(null);
+                      setPendingAddTrack({
+                        uri: cur.trackUri,
+                        title: cur.title,
+                        artist: cur.artistName,
+                      });
+                      if (isPoster) {
+                        openPosterSide("add_playlist", undefined, undefined, undefined, true);
+                      } else {
+                        toggleCompactDrawer("add_playlist", true);
+                      }
+                    }}
+                  >
+                    <CirclePlus size={13} strokeWidth={2.15} />
+                    <span>{t("menuAddToPlaylist", locale)}</span>
+                  </button>
+                )}
+
+                {trackMenu.playlistId && trackMenu.artistId && (
+                  <button
+                    type="button"
+                    className="track-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      const cur = trackMenu;
+                      setTrackMenu(null);
+                      if (cur.artistId) {
+                        openPosterSide("artist", undefined, cur.artistId, cur.artistName, false, true);
+                      }
+                    }}
+                  >
+                    <User size={13} strokeWidth={2.1} />
+                    <span>{t("menuViewArtist", locale)}</span>
+                  </button>
+                )}
+
+                {trackMenu.playlistId && trackMenu.albumId && (
+                  <button
+                    type="button"
+                    className="track-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      const cur = trackMenu;
+                      setTrackMenu(null);
+                      if (cur.albumId) {
+                        openPosterSide("album", cur.albumId, undefined, undefined, false, true);
+                      }
+                    }}
+                  >
+                    <Disc3 size={13} strokeWidth={2.1} />
+                    <span>{t("menuViewAlbum", locale)}</span>
+                  </button>
+                )}
 
                 {trackMenu.playlistId && (
                   <button
@@ -4490,12 +4947,21 @@ export function DynamicIsland({
                       const cur = trackMenu;
                       setTrackMenu(null);
                       if (cur.playlistId) {
-                        void onRemoveFromPlaylist(cur.playlistId, cur.trackUri);
+                        void onRemoveFromPlaylist(
+                          cur.playlistId,
+                          cur.trackUri,
+                          cur.title,
+                          cur.artistName
+                        );
                       }
                     }}
                   >
                     <Trash2 size={13} strokeWidth={2.1} />
-                    <span>{t("menuRemoveFromPlaylist", locale)}</span>
+                    <span>
+                      {trackMenu.playlistId === "__liked__"
+                        ? t("menuRemoveFromLiked", locale)
+                        : t("menuRemoveFromPlaylist", locale)}
+                    </span>
                   </button>
                 )}
               </div>

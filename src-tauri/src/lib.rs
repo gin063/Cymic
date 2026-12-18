@@ -9,7 +9,7 @@ use serde::Serialize;
 use smtc::{MediaStatePayload, SmtcController};
 use spotify_byok::{
     AlbumDetail, ArtistDetail, ByokStatus, DeviceItem, PlaylistDetail, PlaylistItem,
-    QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState,
+    QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState, TrackSavedProbe,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -519,10 +519,12 @@ async fn spotify_remove_from_playlist(
     state: State<'_, AppState>,
     playlist_id: String,
     track_uri: String,
+    track_title: Option<String>,
+    track_artist: Option<String>,
 ) -> Result<(), String> {
     state
         .spotify
-        .remove_from_playlist(playlist_id, track_uri)
+        .remove_from_playlist(playlist_id, track_uri, track_title, track_artist)
         .await
 }
 
@@ -535,11 +537,24 @@ async fn spotify_check_tracks_liked(
 }
 
 #[tauri::command]
+async fn spotify_check_tracks_saved(
+    state: State<'_, AppState>,
+    tracks: Vec<TrackSavedProbe>,
+) -> Result<Vec<bool>, String> {
+    state.spotify.check_tracks_saved_anywhere(tracks).await
+}
+
+#[tauri::command]
 async fn spotify_find_track_playlists(
     state: State<'_, AppState>,
     track_uri: String,
+    track_title: Option<String>,
+    track_artist: Option<String>,
 ) -> Result<Vec<String>, String> {
-    state.spotify.find_playlists_containing_track(track_uri).await
+    state
+        .spotify
+        .find_playlists_containing_track(track_uri, track_title, track_artist)
+        .await
 }
 
 #[tauri::command]
@@ -851,8 +866,35 @@ fn setup_global_shortcuts(app: &tauri::App) {
     });
 }
 
+/// Prevents Windows 11 Task Scheduler from demoting this always-on-top unfocused overlay
+/// into Efficiency Mode (EcoQoS), which otherwise causes periodic multi-second stutters.
+#[cfg(target_os = "windows")]
+fn disable_windows_ecoqos() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    disable_windows_ecoqos();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
@@ -890,7 +932,7 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             smtc.spawn_watcher(app_handle.clone());
-            audio_fft::spawn_audio_spectrum_worker(app_handle);
+            audio_fft::spawn_audio_spectrum_worker(app_handle, Arc::clone(&island_visible));
 
             let bounds_for_poller = Arc::clone(&bounds);
             let geom_for_poller = Arc::clone(&geom);
@@ -977,6 +1019,7 @@ pub fn run() {
             spotify_create_playlist,
             spotify_remove_from_playlist,
             spotify_check_tracks_liked,
+            spotify_check_tracks_saved,
             spotify_find_track_playlists,
             spotify_get_recently_played,
             spotify_search,

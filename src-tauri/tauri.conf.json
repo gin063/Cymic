@@ -23,7 +23,7 @@
         "skipTaskbar": true,
         "resizable": false,
         "focus": false,
-        "additionalBrowserArgs": "--force-high-performance-gpu"
+        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling"
       }
     ],
     "security": {

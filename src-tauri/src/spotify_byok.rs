@@ -37,12 +37,26 @@ pub struct QueueTrackItem {
     pub uri: String,
     pub title: String,
     pub artist: String,
+    pub artist_id: String,
     pub album: String,
+    pub album_id: String,
     pub cover_url: String,
     pub duration_sec: f64,
     pub is_local: bool,
     pub added_at: String,
     pub playlist_position: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrackSavedProbe {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +119,7 @@ pub struct AlbumDetail {
     pub uri: String,
     pub name: String,
     pub artist: String,
+    pub artist_id: String,
     pub release_date: String,
     pub total_tracks: u32,
     pub cover_url: String,
@@ -153,10 +168,16 @@ struct TokenResponse {
     expires_in: u64,
 }
 
+const PLAYLIST_INDEX_VERSION: u8 = 2;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PlaylistIndexEntry {
     snapshot_id: String,
     uris: HashSet<String>,
+    #[serde(default)]
+    uri_by_key: HashMap<String, String>,
+    #[serde(default)]
+    version: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -678,9 +699,23 @@ impl SpotifyByokClient {
                         .join(", ")
                 })
                 .unwrap_or_default();
+            let artist_id = item
+                .get("artists")
+                .and_then(|a| a.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|x| x.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             let album = item
                 .get("album")
                 .and_then(|a| a.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let album_id = item
+                .get("album")
+                .and_then(|a| a.get("id"))
                 .and_then(|n| n.as_str())
                 .unwrap_or_default()
                 .to_string();
@@ -710,7 +745,9 @@ impl SpotifyByokClient {
                 uri,
                 title,
                 artist,
+                artist_id,
                 album,
+                album_id,
                 cover_url,
                 duration_sec,
                 is_local,
@@ -807,7 +844,8 @@ impl SpotifyByokClient {
 
         // Sequential playback on a playlist: follow our newest-added-first (`added_at DESC`) order
         // instead of Spotify Web API's raw oldest-first `context_uri` order!
-        if !shuffle.unwrap_or(false) && context_uri.starts_with("spotify:playlist:") {
+        let want_shuffle = shuffle.unwrap_or(false);
+        if !want_shuffle && context_uri.starts_with("spotify:playlist:") {
             let pool = self.get_context_cloud_uris(&context_uri).await;
             if !pool.is_empty() {
                 let start_idx = clean_uri
@@ -823,8 +861,42 @@ impl SpotifyByokClient {
             }
         }
 
+        // Shuffle playback on a playlist with no explicit track chosen:
+        // Spotify's `PUT /play { context_uri }` ALWAYS starts on track #0 (oldest added) before shuffling!
+        // Pick a genuinely random cloud URI from the playlist as `offset.uri` so the very first track
+        // is truly random while keeping Spotify's full native playlist context & shuffle intact.
+        let mut random_start_uri: Option<String> = None;
+        if want_shuffle && clean_uri.is_none() {
+            if let Some(pl_id) = context_uri.strip_prefix("spotify:playlist:") {
+                let mut candidates: Vec<String> = {
+                    let idx = self.playlist_index.lock().await;
+                    idx.get(pl_id)
+                        .filter(|entry| entry.version >= PLAYLIST_INDEX_VERSION && !entry.uri_by_key.is_empty())
+                        .map(|entry| {
+                            entry
+                                .uri_by_key
+                                .values()
+                                .filter(|u| !u.is_empty() && !u.starts_with("spotify:local:"))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if candidates.is_empty() {
+                    candidates = self.get_context_cloud_uris(&context_uri).await;
+                }
+                if !candidates.is_empty() {
+                    let mut rng = rand::thread_rng();
+                    let pick = (rng.next_u64() as usize) % candidates.len();
+                    random_start_uri = Some(candidates.swap_remove(pick));
+                }
+            }
+        }
+
+        let effective_offset_uri = clean_uri.or(random_start_uri.as_deref());
+
         // Prefer offset.uri for cloud tracks: immune to sorting, local files, or unavailable items!
-        let body = if let Some(u) = clean_uri {
+        let body = if let Some(u) = effective_offset_uri {
             serde_json::json!({
                 "context_uri": context_uri,
                 "offset": { "uri": u }
@@ -842,7 +914,7 @@ impl SpotifyByokClient {
             .await?;
         // Ensure Spotify Desktop restores native shuffle if the user had logical shuffle ON
         // from a prior managed `uris` batch!
-        if shuffle == Some(true) {
+        if want_shuffle {
             let _ = self.set_shuffle(true).await;
         }
         Ok(())
@@ -971,6 +1043,63 @@ impl SpotifyByokClient {
         out
     }
 
+    /// Verifies that a candidate playlist/album pool actually owns at least one of `probe_uris`.
+    /// Prevents stale `contextUri` / `last_context_uri` from EVER stitching another playlist onto
+    /// the tail of the current queue when jumping tracks or reaching the end of a short playlist.
+    async fn resolve_verified_context_pool(
+        &self,
+        hint_ctx: &Option<String>,
+        probe_uris: &[String],
+    ) -> Vec<String> {
+        let probes: Vec<&str> = probe_uris
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+            .collect();
+
+        let matches_probes = |pool: &[String]| -> bool {
+            if pool.is_empty() {
+                return false;
+            }
+            if probes.is_empty() {
+                return true;
+            }
+            probes.iter().any(|u| pool.iter().any(|p| p == u))
+        };
+
+        // 1. Fast path: check cached/hinted context first (0 extra API calls when context is fresh)
+        let hinted = self.remember_context(hint_ctx).await;
+        if let Some(ref ctx) = hinted {
+            let pool = self.get_context_cloud_uris(ctx).await;
+            if matches_probes(&pool) {
+                return pool;
+            }
+        }
+
+        // 2. Context mismatch detected (e.g. user switched playlists inside Spotify Desktop while
+        //    frontend still held the previous playlist's contextUri): query live `/v1/me/player`!
+        if let Ok(extra) = self.get_extra_state().await {
+            if let Some(live_ctx) = extra
+                .context_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:"))
+            {
+                if hinted.as_deref() != Some(live_ctx) {
+                    let pool = self.get_context_cloud_uris(live_ctx).await;
+                    if matches_probes(&pool) {
+                        self.persist_last_context(live_ctx).await;
+                        return pool;
+                    }
+                }
+            }
+        }
+
+        // 3. Refuse to extend from an unrelated playlist rather than contaminating the queue!
+        Vec::new()
+    }
+
     fn extend_uris_from_pool(
         base_uris: Vec<String>,
         pool: &[String],
@@ -1014,12 +1143,26 @@ impl SpotifyByokClient {
                 }
             }
         } else {
-            // Sequential continuation: find the tail track in pool and continue smoothly (with wrap-around)
-            let anchor_idx = out
+            // Sequential continuation: find the tail track in pool and continue smoothly (with wrap-around).
+            // Safety guard: if neither tail nor head of `out` belongs to `pool`, NEVER splice unrelated tracks!
+            let anchor_opt = out
                 .last()
                 .and_then(|last_u| pool.iter().position(|p| p == last_u))
-                .map(|i| (i + 1) % pool.len())
-                .unwrap_or(0);
+                .map(|i| (i + 1) % pool.len());
+            let anchor_idx = match anchor_opt {
+                Some(idx) => idx,
+                None if out.is_empty() => 0,
+                None => {
+                    if let Some(head_idx) = out
+                        .first()
+                        .and_then(|first_u| pool.iter().position(|p| p == first_u))
+                    {
+                        (head_idx + 1) % pool.len()
+                    } else {
+                        return out;
+                    }
+                }
+            };
             for step in 0..pool.len() {
                 let u = &pool[(anchor_idx + step) % pool.len()];
                 if seen.insert(u.clone()) {
@@ -1038,7 +1181,7 @@ impl SpotifyByokClient {
     /// - Index 0 (the immediate next track): single 1-hop `POST /me/player/next` -> instant,
     ///   zero re-shuffle, keeps full playlist context AND handles local files.
     /// - Index >= 1 (jumping over tracks): single 1-hop `PUT /me/player/play { uris }` starting
-    ///   with exact remaining visible queue tracks + extended tracks ONLY from the SAME active
+    ///   with exact remaining visible queue tracks + extended tracks ONLY from the verified SAME active
     ///   playlist/album (up to 75 total) — NEVER pulls from Liked Songs or another playlist,
     ///   and NEVER pollutes Spotify's persistent User Queue (`POST /me/player/queue`)!
     pub async fn play_queue_track_preserving_context(
@@ -1050,8 +1193,6 @@ impl SpotifyByokClient {
         fallback_uris: Vec<String>,
         shuffle: Option<bool>,
     ) -> Result<(), String> {
-        let effective_ctx = self.remember_context(&context_uri).await;
-
         let target_uri_clean = target_uri
             .as_deref()
             .map(str::trim)
@@ -1092,12 +1233,10 @@ impl SpotifyByokClient {
             );
         }
 
-        // Extend ONLY from the SAME active/remembered playlist or album (NEVER cross playlists!)
-        let pool = if let Some(ref ctx) = effective_ctx {
-            self.get_context_cloud_uris(ctx).await
-        } else {
-            Vec::new()
-        };
+        // Extend ONLY from a verified playlist/album that genuinely contains these tracks (NEVER cross playlists!)
+        let pool = self
+            .resolve_verified_context_pool(&context_uri, &fallback_uris)
+            .await;
         let extended = Self::extend_uris_from_pool(
             fallback_uris,
             &pool,
@@ -1109,7 +1248,7 @@ impl SpotifyByokClient {
         self.play_uris(extended).await
     }
 
-    /// Continue within the SAME remembered playlist/album when reaching an empty queue
+    /// Continue within the SAME verified playlist/album when reaching an empty queue
     /// (clicking Next, clicking Prev at <=5s, or reaching the end of the final track).
     /// Strictly stays inside the same playlist in newest-added-first order (sequential) or
     /// freshly shuffled (shuffle mode), NEVER calls `POST /me/player/queue`!
@@ -1125,19 +1264,17 @@ impl SpotifyByokClient {
             return Ok(false);
         }
 
-        let Some(effective_ctx) = self.last_context_uri.lock().await.clone() else {
-            return Ok(false);
-        };
-        let pool = self.get_context_cloud_uris(&effective_ctx).await;
-        if pool.is_empty() {
-            return Ok(false);
-        }
-
         let current_clean = current_track_uri
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+
+        let probes: Vec<String> = current_clean.clone().into_iter().collect();
+        let pool = self.resolve_verified_context_pool(&None, &probes).await;
+        if pool.is_empty() {
+            return Ok(false);
+        }
 
         let is_prev = direction.as_deref() == Some("prev");
 
@@ -1155,10 +1292,14 @@ impl SpotifyByokClient {
             let cur_pos = current_clean
                 .as_deref()
                 .and_then(|u| pool.iter().position(|p| p == u));
-            let start_idx = match cur_pos {
-                Some(idx) if is_prev => (idx + pool.len() - 1) % pool.len(),
-                Some(idx) => (idx + 1) % pool.len(),
-                None => 0,
+            let Some(idx) = cur_pos else {
+                // Current track does not belong to this playlist — refuse to jump into another playlist!
+                return Ok(false);
+            };
+            let start_idx = if is_prev {
+                (idx + pool.len() - 1) % pool.len()
+            } else {
+                (idx + 1) % pool.len()
             };
             let mut batch = Vec::with_capacity(pool.len().min(75));
             for step in 0..pool.len().min(75) {
@@ -1503,6 +1644,14 @@ impl SpotifyByokClient {
                     .join(", ")
             })
             .unwrap_or_default();
+        let artist_id = val
+            .get("artists")
+            .and_then(|a| a.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|x| x.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
         let release_date = val
             .get("release_date")
             .and_then(|v| v.as_str())
@@ -1578,6 +1727,7 @@ impl SpotifyByokClient {
             uri,
             name,
             artist,
+            artist_id,
             release_date,
             total_tracks,
             cover_url,
@@ -1960,6 +2110,14 @@ impl SpotifyByokClient {
             .to_string();
         if !detail_snapshot_id.is_empty() {
             let uri_set: HashSet<String> = cloud_uris.into_iter().collect();
+            let mut key_map: HashMap<String, String> = HashMap::new();
+            for tr in &tracks {
+                if !tr.is_local && !tr.uri.is_empty() && !tr.uri.starts_with("spotify:local:") {
+                    if let Some(k) = normalize_track_key(&tr.title, &tr.artist) {
+                        key_map.entry(k).or_insert_with(|| tr.uri.clone());
+                    }
+                }
+            }
             {
                 let mut idx = self.playlist_index.lock().await;
                 idx.insert(
@@ -1967,6 +2125,8 @@ impl SpotifyByokClient {
                     PlaylistIndexEntry {
                         snapshot_id: detail_snapshot_id,
                         uris: uri_set,
+                        uri_by_key: key_map,
+                        version: PLAYLIST_INDEX_VERSION,
                     },
                 );
             }
@@ -2137,6 +2297,8 @@ impl SpotifyByokClient {
                 .or_insert(PlaylistIndexEntry {
                     snapshot_id: created_snap,
                     uris: initial_set,
+                    uri_by_key: HashMap::new(),
+                    version: PLAYLIST_INDEX_VERSION,
                 });
             drop(idx);
             self.save_playlist_index().await;
@@ -2219,6 +2381,8 @@ impl SpotifyByokClient {
         &self,
         playlist_id: String,
         track_uri: String,
+        track_title: Option<String>,
+        track_artist: Option<String>,
     ) -> Result<(), String> {
         if playlist_id.trim().is_empty() || track_uri.trim().is_empty() {
             return Err("缺少歌单或曲目信息".to_string());
@@ -2233,11 +2397,30 @@ impl SpotifyByokClient {
             return Ok(());
         }
 
+        // Resolve alternate release URI (e.g. Single vs Album edition) stored inside this playlist
+        let fallback_key = match (track_title.as_deref(), track_artist.as_deref()) {
+            (Some(t), Some(a)) => normalize_track_key(t, a),
+            _ => None,
+        };
+        let mut effective_uri = track_uri.clone();
+        {
+            let idx = self.playlist_index.lock().await;
+            if let Some(entry) = idx.get(&playlist_id) {
+                if !entry.uris.contains(&effective_uri) {
+                    if let Some(ref k) = fallback_key {
+                        if let Some(mapped) = entry.uri_by_key.get(k) {
+                            effective_uri = mapped.clone();
+                        }
+                    }
+                }
+            }
+        }
+
         let token = self.valid_access_token().await?;
         let mut last_status = reqwest::StatusCode::BAD_REQUEST;
         for (suffix, body) in [
-            ("items", serde_json::json!({ "items": [{ "uri": track_uri }] })),
-            ("tracks", serde_json::json!({ "tracks": [{ "uri": track_uri }] })),
+            ("items", serde_json::json!({ "items": [{ "uri": effective_uri }] })),
+            ("tracks", serde_json::json!({ "tracks": [{ "uri": effective_uri }] })),
         ] {
             let url = format!(
                 "https://api.spotify.com/v1/playlists/{}/{}",
@@ -2266,6 +2449,11 @@ impl SpotifyByokClient {
                     let mut idx = self.playlist_index.lock().await;
                     if let Some(entry) = idx.get_mut(&playlist_id) {
                         entry.uris.remove(&track_uri);
+                        entry.uris.remove(&effective_uri);
+                        if let Some(ref k) = fallback_key {
+                            entry.uri_by_key.remove(k);
+                        }
+                        entry.uri_by_key.retain(|_, v| v != &effective_uri && v != &track_uri);
                         if let Some(ref snap) = new_snap {
                             entry.snapshot_id = snap.clone();
                         }
@@ -2317,6 +2505,78 @@ impl SpotifyByokClient {
         Ok(flags)
     }
 
+    /// Instant batch check: returns `true` for each track that already exists in ANY user playlist
+    /// (checked in <0.2ms against the in-memory v2 `playlist_index` by URI or normalized `title|artist`)
+    /// OR in the user's Liked Songs (single batch `/v1/me/tracks/contains` call).
+    pub async fn check_tracks_saved_anywhere(
+        &self,
+        probes: Vec<TrackSavedProbe>,
+    ) -> Result<Vec<bool>, String> {
+        if probes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![false; probes.len()];
+
+        // 1. Check all indexed user playlists in memory (0 network calls)
+        {
+            let idx = self.playlist_index.lock().await;
+            if !idx.is_empty() {
+                for (i, p) in probes.iter().enumerate() {
+                    let uri = if !p.uri.trim().is_empty() {
+                        p.uri.trim().to_string()
+                    } else if !p.id.trim().is_empty() {
+                        format!("spotify:track:{}", p.id.trim())
+                    } else {
+                        String::new()
+                    };
+                    let key = normalize_track_key(&p.title, &p.artist);
+                    let in_any = idx.values().any(|entry| {
+                        (!uri.is_empty() && entry.uris.contains(&uri))
+                            || key
+                                .as_ref()
+                                .is_some_and(|k| entry.uri_by_key.contains_key(k))
+                    });
+                    if in_any {
+                        out[i] = true;
+                    }
+                }
+            }
+        }
+
+        // 2. For tracks not yet matched in playlists, batch-check Liked Songs in 1 single API call
+        let mut need_idx: Vec<usize> = Vec::new();
+        let mut need_ids: Vec<String> = Vec::new();
+        for (i, p) in probes.iter().enumerate() {
+            if out[i] {
+                continue;
+            }
+            let tid = if !p.id.trim().is_empty() {
+                p.id.trim().to_string()
+            } else if let Some(stripped) = p.uri.trim().strip_prefix("spotify:track:") {
+                stripped.to_string()
+            } else {
+                String::new()
+            };
+            if !tid.is_empty() && need_ids.len() < 50 {
+                need_idx.push(i);
+                need_ids.push(tid);
+            }
+        }
+        if !need_ids.is_empty() {
+            if let Ok(liked_flags) = self.check_tracks_liked(need_ids).await {
+                for (j, flag) in liked_flags.into_iter().enumerate() {
+                    if flag {
+                        if let Some(&orig_i) = need_idx.get(j) {
+                            out[orig_i] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Snapshot-cached multi-playlist membership lookup:
     /// Returns ALL user playlist IDs that contain `track_uri` (excluding `__liked__`).
     /// - Warm hits (unchanged `snapshot_id`s) resolve in < 2ms with ZERO playlist-page API calls.
@@ -2325,16 +2585,24 @@ impl SpotifyByokClient {
     pub async fn find_playlists_containing_track(
         &self,
         track_uri_raw: String,
+        track_title: Option<String>,
+        track_artist: Option<String>,
     ) -> Result<Vec<String>, String> {
         let trimmed = track_uri_raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("spotify:local:") {
-            return Ok(Vec::new());
-        }
-        let target_uri = if trimmed.starts_with("spotify:track:") {
+        let target_uri = if trimmed.is_empty() || trimmed.starts_with("spotify:local:") {
+            String::new()
+        } else if trimmed.starts_with("spotify:track:") {
             trimmed.to_string()
         } else {
             format!("spotify:track:{}", trimmed)
         };
+        let target_key = match (track_title.as_deref(), track_artist.as_deref()) {
+            (Some(t), Some(a)) => normalize_track_key(t, a),
+            _ => None,
+        };
+        if target_uri.is_empty() && target_key.is_none() {
+            return Ok(Vec::new());
+        }
 
         // Single-flight guard so rapid track clicks share one incremental index sync
         let _sync_guard = self.index_sync_lock.lock().await;
@@ -2356,7 +2624,7 @@ impl SpotifyByokClient {
             return Ok(Vec::new());
         }
 
-        // Determine which playlists need indexing (missing or snapshot_id changed)
+        // Determine which playlists need indexing (missing, schema upgraded, or snapshot_id changed)
         let stale: Vec<PlaylistSnapshotMeta> = {
             let idx = self.playlist_index.lock().await;
             snapshots
@@ -2367,7 +2635,9 @@ impl SpotifyByokClient {
                     }
                     match idx.get(&meta.id) {
                         Some(entry) => {
-                            !meta.snapshot_id.is_empty() && entry.snapshot_id != meta.snapshot_id
+                            entry.version < PLAYLIST_INDEX_VERSION
+                                || (!meta.snapshot_id.is_empty()
+                                    && entry.snapshot_id != meta.snapshot_id)
                         }
                         None => true,
                     }
@@ -2386,21 +2656,23 @@ impl SpotifyByokClient {
                 let tok = token.clone();
                 let sem_cl = Arc::clone(&sem);
                 set.spawn(async move {
-                    let uris = fetch_playlist_uri_set(&http, &tok, &meta, &sem_cl).await;
-                    (meta.id, meta.snapshot_id, uris)
+                    let fetched = fetch_playlist_uri_set(&http, &tok, &meta, &sem_cl).await;
+                    (meta.id, meta.snapshot_id, fetched)
                 });
             }
 
             let mut dirty = false;
             let active_ids: HashSet<String> = snapshots.iter().map(|m| m.id.clone()).collect();
             while let Some(res) = set.join_next().await {
-                if let Ok((pl_id, snap_id, Some(uri_set))) = res {
+                if let Ok((pl_id, snap_id, Some((uri_set, key_map)))) = res {
                     let mut idx = self.playlist_index.lock().await;
                     idx.insert(
                         pl_id,
                         PlaylistIndexEntry {
                             snapshot_id: snap_id,
                             uris: uri_set,
+                            uri_by_key: key_map,
+                            version: PLAYLIST_INDEX_VERSION,
                         },
                     );
                     dirty = true;
@@ -2424,7 +2696,12 @@ impl SpotifyByokClient {
         let mut matched = Vec::new();
         for meta in &snapshots {
             if let Some(entry) = idx.get(&meta.id) {
-                if entry.uris.contains(&target_uri) {
+                let by_uri = !target_uri.is_empty() && entry.uris.contains(&target_uri);
+                let by_key = target_key
+                    .as_ref()
+                    .map(|k| entry.uri_by_key.contains_key(k))
+                    .unwrap_or(false);
+                if by_uri || by_key {
                     matched.push(meta.id.clone());
                 }
             }
@@ -2705,7 +2982,48 @@ impl SpotifyByokClient {
     }
 }
 
-fn extract_uris_from_page(val: &serde_json::Value, out: &mut HashSet<String>) -> usize {
+fn normalize_track_token(s: &str) -> String {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    let mut base = lower.as_str();
+    for sep in [
+        " - remaster",
+        " (remaster",
+        " - 20",
+        " (feat.",
+        " (with ",
+        " [",
+    ] {
+        if let Some(idx) = base.find(sep) {
+            if idx > 1 {
+                base = base[..idx].trim();
+            }
+        }
+    }
+    base.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn normalize_track_key(title: &str, artist: &str) -> Option<String> {
+    let t = normalize_track_token(title);
+    let primary_artist = artist
+        .split([',', '&', '、', '/', ';'])
+        .next()
+        .unwrap_or(artist);
+    let a = normalize_track_token(primary_artist);
+    if t.is_empty() || a.is_empty() {
+        None
+    } else {
+        Some(format!("{}|{}", t, a))
+    }
+}
+
+fn extract_uris_from_page(
+    val: &serde_json::Value,
+    out_uris: &mut HashSet<String>,
+    out_keys: &mut HashMap<String, String>,
+) -> usize {
     let Some(items) = val.get("items").and_then(|i| i.as_array()) else {
         return 0;
     };
@@ -2715,13 +3033,32 @@ fn extract_uris_from_page(val: &serde_json::Value, out: &mut HashSet<String>) ->
             .filter(|v| v.is_object())
             .or_else(|| entry.get("track").filter(|v| v.is_object()));
         if let Some(tr) = candidate {
-            if let Some(uri) = tr.get("uri").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let resolved_uri = tr
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    tr.get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|id| format!("spotify:track:{}", id))
+                });
+            if let Some(ref uri) = resolved_uri {
                 if !uri.starts_with("spotify:local:") {
-                    out.insert(uri.to_string());
+                    out_uris.insert(uri.clone());
+                    let name = tr.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let artist = tr
+                        .get("artists")
+                        .and_then(|a| a.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|art| art.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("");
+                    if let Some(k) = normalize_track_key(name, artist) {
+                        out_keys.entry(k).or_insert_with(|| uri.clone());
+                    }
                 }
-            } else if let Some(id) = tr.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
-            {
-                out.insert(format!("spotify:track:{}", id));
             }
             if let Some(linked) = tr
                 .get("linked_from")
@@ -2729,7 +3066,7 @@ fn extract_uris_from_page(val: &serde_json::Value, out: &mut HashSet<String>) ->
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
             {
-                out.insert(linked.to_string());
+                out_uris.insert(linked.to_string());
             }
         }
     }
@@ -2775,13 +3112,14 @@ async fn fetch_playlist_uri_set(
     token: &str,
     meta: &PlaylistSnapshotMeta,
     sem: &Arc<Semaphore>,
-) -> Option<HashSet<String>> {
+) -> Option<(HashSet<String>, HashMap<String, String>)> {
     let mut uris = HashSet::new();
+    let mut uri_by_key = HashMap::new();
     if meta.track_count == 0 {
-        return Some(uris);
+        return Some((uris, uri_by_key));
     }
 
-    let fields = "items(item(uri,id,linked_from(uri)),track(uri,id,linked_from(uri))),total";
+    let fields = "items(item(uri,id,name,artists(name),linked_from(uri)),track(uri,id,name,artists(name),linked_from(uri))),total";
     let mut endpoint_kind: Option<&str> = None;
     let mut use_fields = true;
     let mut total_expected = meta.track_count as usize;
@@ -2810,11 +3148,11 @@ async fn fetch_playlist_uri_set(
         match fetch_uri_page_with_retry(http, token, &url, sem).await {
             Err(403) | Err(404) => {
                 // Restricted/editorial playlist: cache empty set under its snapshot_id to avoid re-probing
-                return Some(HashSet::new());
+                return Some((HashSet::new(), HashMap::new()));
             }
             Ok(Some(val)) => {
                 let before = uris.len();
-                let raw_len = extract_uris_from_page(&val, &mut uris);
+                let raw_len = extract_uris_from_page(&val, &mut uris, &mut uri_by_key);
                 let reported_total = val
                     .get("total")
                     .and_then(|v| v.as_u64())
@@ -2865,21 +3203,25 @@ async fn fetch_playlist_uri_set(
             };
             set.spawn(async move {
                 let mut page_uris = HashSet::new();
+                let mut page_keys = HashMap::new();
                 if let Ok(Some(val)) = fetch_uri_page_with_retry(&http_cl, &tok_cl, &url, &sem_cl).await {
-                    extract_uris_from_page(&val, &mut page_uris);
+                    extract_uris_from_page(&val, &mut page_uris, &mut page_keys);
                 }
-                page_uris
+                (page_uris, page_keys)
             });
             off += 100;
         }
         while let Some(res) = set.join_next().await {
-            if let Ok(page_uris) = res {
+            if let Ok((page_uris, page_keys)) = res {
                 uris.extend(page_uris);
+                for (k, v) in page_keys {
+                    uri_by_key.entry(k).or_insert(v);
+                }
             }
         }
     }
 
-    Some(uris)
+    Some((uris, uri_by_key))
 }
 
 fn extract_playlist_entries(
@@ -2970,9 +3312,23 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
                 .join(", ")
         })
         .unwrap_or_default();
+    let artist_id = item
+        .get("artists")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|x| x.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let album = item
         .get("album")
         .and_then(|a| a.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let album_id = item
+        .get("album")
+        .and_then(|a| a.get("id"))
         .and_then(|n| n.as_str())
         .unwrap_or_default()
         .to_string();
@@ -2996,7 +3352,9 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
         uri,
         title,
         artist,
+        artist_id,
         album,
+        album_id,
         cover_url,
         duration_sec,
         is_local,

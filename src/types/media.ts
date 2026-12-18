@@ -107,7 +107,9 @@ export interface QueueTrackItem {
   uri?: string;
   title: string;
   artist: string;
+  artist_id?: string;
   album: string;
+  album_id?: string;
   cover_url: string;
   duration_sec: number;
   is_local?: boolean;
@@ -148,6 +150,7 @@ export interface AlbumDetail {
   uri: string;
   name: string;
   artist: string;
+  artist_id?: string;
   release_date: string;
   total_tracks: number;
   cover_url: string;

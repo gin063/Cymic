@@ -232,12 +232,15 @@ mod windows_impl {
         session: &GlobalSystemMediaTransportControlsSession,
         last_track_key: &mut String,
         cached_cover: &mut Option<String>,
-    ) -> Option<MediaStatePayload> {
+        cached_audio: &mut audio_vol::AppAudioState,
+        last_vol_poll: &mut std::time::Instant,
+    ) -> Option<(MediaStatePayload, bool)> {
         let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
         let title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
         let artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
         let album = props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default();
 
+        let mut cover_changed = false;
         let track_key = format!("{}|{}|{}", title, artist, album);
         if *last_track_key != track_key {
             *last_track_key = track_key;
@@ -245,12 +248,17 @@ mod windows_impl {
                 .Thumbnail()
                 .ok()
                 .and_then(|thumb| read_thumbnail_data_uri(&thumb));
+            cover_changed = true;
         } else if cached_cover.is_none() && !title.is_empty() {
             // Spotify occasionally writes title to SMTC before its thumbnail stream is ready
-            *cached_cover = props
+            let fresh = props
                 .Thumbnail()
                 .ok()
                 .and_then(|thumb| read_thumbnail_data_uri(&thumb));
+            if fresh.is_some() {
+                *cached_cover = fresh;
+                cover_changed = true;
+            }
         }
 
         let playback = session.GetPlaybackInfo().ok()?;
@@ -317,22 +325,31 @@ mod windows_impl {
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
         let source_app = friendly_app_name(&aumid);
-        let audio = audio_vol::get_app_audio_state(&source_app);
 
-        Some(MediaStatePayload {
-            title,
-            artist,
-            album,
-            cover_data_uri: cached_cover.clone(),
-            is_playing,
-            position_sec,
-            duration_sec,
-            source_app,
-            volume: audio.volume,
-            muted: audio.muted,
-            shuffle,
-            repeat_mode,
-        })
+        // Poll WASAPI per-app volume at ~2Hz instead of 12.5Hz to avoid constant COM/OpenProcess churn
+        if cover_changed || last_vol_poll.elapsed() >= Duration::from_millis(480) {
+            *cached_audio = audio_vol::get_app_audio_state(&source_app);
+            *last_vol_poll = std::time::Instant::now();
+        }
+        let audio = *cached_audio;
+
+        Some((
+            MediaStatePayload {
+                title,
+                artist,
+                album,
+                cover_data_uri: cached_cover.clone(),
+                is_playing,
+                position_sec,
+                duration_sec,
+                source_app,
+                volume: audio.volume,
+                muted: audio.muted,
+                shuffle,
+                repeat_mode,
+            },
+            cover_changed,
+        ))
     }
 
     pub fn run_watcher_loop(
@@ -348,20 +365,70 @@ mod windows_impl {
 
         let mut last_track_key = String::new();
         let mut cached_cover: Option<String> = None;
+        let mut cached_audio = audio_vol::AppAudioState::default();
+        let mut last_vol_poll = std::time::Instant::now() - Duration::from_secs(5);
+        let mut last_emitted: Option<(MediaStatePayload, std::time::Instant)> = None;
 
         loop {
             let only = spotify_only.load(Ordering::Relaxed);
+            let mut is_playing_now = false;
             if let Some(session) = pick_session(&manager, only) {
-                if let Some(payload) =
-                    snapshot_session(&session, &mut last_track_key, &mut cached_cover)
-                {
+                if let Some((payload, cover_changed)) = snapshot_session(
+                    &session,
+                    &mut last_track_key,
+                    &mut cached_cover,
+                    &mut cached_audio,
+                    &mut last_vol_poll,
+                ) {
+                    is_playing_now = payload.is_playing;
+                    // Keep full snapshot (including cover) in `latest` for `media_get_state`
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(payload.clone());
                     }
-                    let _ = app.emit("media://state", payload);
+
+                    // Diff-gate IPC emission & omit unchanged base64 cover strings:
+                    // Eliminates continuous 3-5 MB/s ExecuteScript JSON floods & V8 Major GC pauses!
+                    let now = std::time::Instant::now();
+                    let should_emit = match &last_emitted {
+                        None => true,
+                        Some((prev, prev_at)) => {
+                            let elapsed_sec = prev_at.elapsed().as_secs_f64();
+                            let expected_pos = if prev.is_playing {
+                                (prev.position_sec + elapsed_sec).min(prev.duration_sec)
+                            } else {
+                                prev.position_sec
+                            };
+                            cover_changed
+                                || prev.title != payload.title
+                                || prev.artist != payload.artist
+                                || prev.album != payload.album
+                                || prev.is_playing != payload.is_playing
+                                || prev.muted != payload.muted
+                                || prev.shuffle != payload.shuffle
+                                || prev.repeat_mode != payload.repeat_mode
+                                || prev.source_app != payload.source_app
+                                || (prev.volume - payload.volume).abs() > 0.005
+                                || (prev.duration_sec - payload.duration_sec).abs() > 0.5
+                                || (payload.position_sec - expected_pos).abs() > 0.85
+                                || (payload.is_playing && elapsed_sec >= 2.0)
+                        }
+                    };
+
+                    if should_emit {
+                        let send_cover = last_emitted.is_none() || cover_changed;
+                        let mut ipc_payload = payload.clone();
+                        if !send_cover {
+                            ipc_payload.cover_data_uri = None;
+                        }
+                        let _ = app.emit("media://state", ipc_payload);
+
+                        let mut stored_prev = payload;
+                        stored_prev.cover_data_uri = None;
+                        last_emitted = Some((stored_prev, now));
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(if is_playing_now { 120 } else { 220 }));
         }
     }
 
