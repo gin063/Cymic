@@ -874,7 +874,7 @@ pub fn run() {
             }
 
             let smtc = SmtcController::new();
-            let lyrics = LyricsCache::new();
+            let lyrics = LyricsCache::new(Some(config_dir.clone()));
             let spotify = SpotifyByokClient::new(config_dir);
             let bounds = Arc::new(Mutex::new(IslandBounds {
                 left: 400.0,
