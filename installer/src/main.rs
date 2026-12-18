@@ -45,7 +45,7 @@ const PAYLOAD_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cymic.exe.gz
 const CYMIC_VERSION: &str = env!("CYMIC_VERSION");
 const CYMIC_PRODUCT_NAME: &str = env!("CYMIC_PRODUCT_NAME");
 const CYMIC_PAYLOAD_BYTES: &str = env!("CYMIC_PAYLOAD_BYTES");
-const INDEX_HTML: &str = include_str!("../ui/index.html");
+const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index_bundled.html"));
 const UNINSTALL_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Cymic";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

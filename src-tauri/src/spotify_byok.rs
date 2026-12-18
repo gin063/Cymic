@@ -2480,8 +2480,9 @@ impl SpotifyByokClient {
             });
         }
         let token = self.valid_access_token().await?;
+        // Spotify Feb 2026 Web API caps `/v1/search` `limit` at 10 (values > 10 return 400 Bad Request)
         let url = format!(
-            "https://api.spotify.com/v1/search?q={}&type=track,artist,album&limit=12",
+            "https://api.spotify.com/v1/search?q={}&type=track,artist,album&limit=10",
             urlencoding::encode(q)
         );
         let resp = self
@@ -2492,7 +2493,22 @@ impl SpotifyByokClient {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("搜索失败 ({})", resp.status()));
+            let status = resp.status();
+            let detail = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty());
+            return Err(match detail {
+                Some(msg) => format!("搜索失败 ({status}: {msg})"),
+                None => format!("搜索失败 ({status})"),
+            });
         }
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
 

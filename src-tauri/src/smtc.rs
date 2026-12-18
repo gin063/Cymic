@@ -39,6 +39,7 @@ impl Default for MediaStatePayload {
     }
 }
 
+#[derive(Clone)]
 pub struct SmtcController {
     latest: Arc<Mutex<Option<MediaStatePayload>>>,
     spotify_only: Arc<AtomicBool>,

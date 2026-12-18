@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 declare const __APP_VERSION__: string;
-import { Droplets, Eye, Globe, Power, RotateCcw } from "lucide-react";
+import { Eye, Globe, Power, RotateCcw } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
 
 export interface TrayMenuState {
@@ -30,6 +30,27 @@ interface TrayMenuCardProps {
 const CARD_WIDTH = 224;
 const CARD_HEIGHT = 288;
 const EDGE_PAD = 10;
+
+function LiquidRippleIcon({ size = 13.5 }: { size?: number }) {
+  // Pure circular concentric ripple: solid center dot + 2 evenly spaced dashed rings
+  // Exact invariant radial gap = 3.275 units between center dot -> inner ring -> outer ring
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="5.9" strokeDasharray="3.0 3.18" />
+      <circle cx="12" cy="12" r="10.825" strokeDasharray="3.3 3.5" strokeOpacity="0.72" />
+    </svg>
+  );
+}
 
 function SpotifyOutlineIcon({ size = 13.5 }: { size?: number }) {
   return (
@@ -67,13 +88,17 @@ export function TrayMenuCard({
 }: TrayMenuCardProps) {
   const locale = useLocale();
   const localePref = useLocalePref();
+  const openedAtRef = useRef(0);
 
   useEffect(() => {
     if (!menu.open) return;
+    openedAtRef.current = performance.now();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     const onBlur = () => {
+      // Ignore spurious Windows taskbar focus handoff right after tray right-click
+      if (performance.now() - openedAtRef.current < 260) return;
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -141,11 +166,9 @@ export function TrayMenuCard({
 
             <div className="tray-menu-inner">
               <div className="tray-menu-header">
-                <div className="tray-brand-row">
+                <div className="tray-brand-row" aria-label="CYMIC">
                   <svg
-                    width="15"
-                    height="15"
-                    viewBox="0 0 64 64"
+                    viewBox="8.1 7.6 42.3 48.8"
                     fill="none"
                     className="tray-brand-mark"
                     aria-hidden="true"
@@ -170,7 +193,7 @@ export function TrayMenuCard({
                       fill={isPlaying ? accent : "currentColor"}
                     />
                   </svg>
-                  <span className="tray-brand-name">CYMIC</span>
+                  <span className="tray-brand-name">YMIC</span>
                 </div>
                 <span className="tray-version-tag">v{__APP_VERSION__}</span>
               </div>
@@ -233,7 +256,7 @@ export function TrayMenuCard({
                 onClick={onToggleLiquid}
               >
                 <span className="tray-item-left">
-                  <Droplets size={13.5} strokeWidth={2.1} />
+                  <LiquidRippleIcon size={13.5} />
                   <span>{t("trayLiquidEffect", locale)}</span>
                 </span>
                 <span className={`tray-pill-switch ${liquidEnabled ? "is-on" : ""}`}>

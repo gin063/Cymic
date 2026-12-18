@@ -1897,15 +1897,35 @@ export function DynamicIsland({
     const maxScroll = Math.max(0, container.scrollHeight - viewH);
     const nextTop = Math.max(0, Math.min(maxScroll, targetCenterInScroll - viewH / 2));
 
+    const rows = Array.from(container.querySelectorAll<HTMLElement>(".lyric-row"));
+    const clipTop = cRect.top;
+    const clipBottom = cRect.top + viewH;
+    const syncClippedRows = () => {
+      for (const el of rows) {
+        if (el === target) {
+          el.classList.remove("is-edge-clipped");
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        // Hide any whole lyric line whose text ink would be sliced at the top or bottom edge
+        // (immune to 2-line/3-line wrapped lyrics on BOTH Small Card and Big Card across all 3 styles!)
+        const clipped = r.top + 4 < clipTop || r.bottom - 4 > clipBottom;
+        el.classList.toggle("is-edge-clipped", clipped);
+      }
+    };
+
     if (justOpened) {
       container.scrollTop = nextTop;
+      syncClippedRows();
       return;
     }
 
     const delta = nextTop - container.scrollTop;
-    if (Math.abs(delta) < 0.5) return;
+    if (Math.abs(delta) < 0.5) {
+      syncClippedRows();
+      return;
+    }
 
-    const rows = Array.from(container.querySelectorAll<HTMLElement>(".lyric-row"));
     const minIdx = Math.max(0, activeLyricIdx - 8);
     const maxIdx = Math.min(rows.length - 1, activeLyricIdx + 10);
     const visible = rows.slice(minIdx, maxIdx + 1);
@@ -1919,6 +1939,9 @@ export function DynamicIsland({
       el.style.transition = "none";
       el.style.transform = "translate3d(0, 0px, 0)";
     }
+
+    // Evaluate final resting visibility while rows sit at exact destination scroll coordinates
+    syncClippedRows();
 
     // 3. INVERT: compensate back to exact previous pixel (0.0px jump, zero dip!)
     const deltas = visible.map((el, i) => {
@@ -2011,6 +2034,12 @@ export function DynamicIsland({
   }, []);
 
   const pauseLyricsAutoScroll = (scheduleReturn: boolean) => {
+    // Reveal all rows cleanly while user manually scrolls/browses lyrics
+    if (lyricsScrollRef.current) {
+      for (const el of lyricsScrollRef.current.querySelectorAll<HTMLElement>(".lyric-row.is-edge-clipped")) {
+        el.classList.remove("is-edge-clipped");
+      }
+    }
     if (lyricReturnTimerRef.current !== null) {
       window.clearTimeout(lyricReturnTimerRef.current);
       lyricReturnTimerRef.current = null;
@@ -3136,8 +3165,8 @@ export function DynamicIsland({
                 )
               ) : searchResults!.albums.length === 0 ? (
                 <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
-              ) : (
-                <div className="release-grid">
+              ) : inSideCard ? (
+                <div className="release-grid is-search-albums">
                   {searchResults!.albums.map((alb) => (
                     <button
                       key={alb.id}
@@ -3154,6 +3183,27 @@ export function DynamicIsland({
                       </div>
                       <div className="release-name">{alb.name}</div>
                       <div className="release-year">{alb.release_date.slice(0, 4)}</div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="catalog-section">
+                  {searchResults!.albums.map((alb) => (
+                    <button
+                      key={alb.id}
+                      type="button"
+                      className="search-album-row"
+                      onClick={() => openPosterSide("album", alb.id)}
+                    >
+                      {alb.cover_url ? (
+                        <img src={alb.cover_url} alt={alb.name} className="search-album-cover" loading="lazy" />
+                      ) : (
+                        <div className="search-album-cover queue-cover-empty" />
+                      )}
+                      <div className="queue-meta">
+                        <div className="queue-title">{alb.name}</div>
+                        <div className="queue-artist">{alb.release_date.slice(0, 4)}</div>
+                      </div>
                     </button>
                   ))}
                 </div>

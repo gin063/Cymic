@@ -221,6 +221,7 @@ interface GravityPhysicsState {
   caps: Float32Array;
   capVel: Float32Array;
   capAlpha: Float32Array;
+  needleH: Float32Array;
 }
 
 const MAX_COLS = 44;
@@ -234,6 +235,7 @@ function createPhysicsState(): GravityPhysicsState {
     caps: new Float32Array(MAX_COLS),
     capVel: new Float32Array(MAX_COLS),
     capAlpha,
+    needleH: new Float32Array(MAX_COLS),
   };
 }
 
@@ -422,17 +424,21 @@ export function ExpandedSpectrum({
         drawVfdMatrix(ctx, cssW, cssH, count, phys, c1, c2, playing);
       } else {
         const count = 40;
-        stepPhysics(dt, sp.bins, count, playing);
-        drawMirroredNeedles(ctx, cssW, cssH, count, phys, c1, c2, playing);
+        drawMirroredNeedles(ctx, cssW, cssH, count, dt, sp.bins, phys, c1, c2, playing);
       }
 
       ctx.restore();
 
-      // Auto-sleep to 0fps when paused and all gravity caps & phosphor alphas have settled
+      // Auto-sleep to 0fps when paused and all gravity caps, phosphor alphas & needles have settled
       if (!playing) {
         let settled = true;
         for (let i = 0; i < 40; i++) {
-          if (phys.bars[i] > 0.002 || phys.caps[i] > 0.002 || Math.abs(phys.capAlpha[i] - 0.14) > 0.015) {
+          if (
+            phys.bars[i] > 0.002 ||
+            phys.caps[i] > 0.002 ||
+            Math.abs(phys.capAlpha[i] - 0.14) > 0.015 ||
+            phys.needleH[i] > 0.05
+          ) {
             settled = false;
             break;
           }
@@ -629,13 +635,16 @@ function drawVfdMatrix(
 }
 
 /**
- * 3. Mirrored Center Needles — luminous glass filaments with energy-gated tight micro-glow
+ * 3. Mirrored Center Needles — luminous glass filaments with strictly constant-velocity linear return
+ *    (all 40 needles descend at the exact same px/sec so short needles settle first & tall needles glide home last)
  */
 function drawMirroredNeedles(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   count: number,
+  dt: number,
+  bins: number[],
   phys: GravityPhysicsState,
   c1: [number, number, number],
   c2: [number, number, number],
@@ -645,18 +654,35 @@ function drawMirroredNeedles(
   const needleW = Math.max(2, (w - gap * (count - 1)) / count);
   const actualGap = (w - needleW * count) / Math.max(1, count - 1);
   const midY = h * 0.5;
-  const maxHalf = h * 0.44;
+  const maxHalf = h * 0.45;
+  const binLen = bins.length;
+  const riseAlpha = 1 - Math.exp(-dt * 34);
+  // Strictly uniform descent speed across ALL needles (px/sec) -> natural staggered return!
+  const constFallPx = maxHalf * 1.05 * dt;
 
   for (let i = 0; i < count; i++) {
     const distNorm = Math.abs(i - (count - 1) / 2) / ((count - 1) / 2);
-    // Spread across full bass-to-treble spectrum with smooth interpolation so outer needles stay lively
-    const srcPos = distNorm * (count - 1) * 0.92;
-    const idx0 = Math.floor(srcPos);
-    const idx1 = Math.min(count - 1, idx0 + 1);
-    const frac = srcPos - idx0;
-    const val = phys.bars[idx0] * (1 - frac) + phys.bars[idx1] * frac;
+    let rawVal = 0;
+    if (isPlaying && binLen > 0) {
+      // Spread across full bass-to-treble spectrum with smooth interpolation so outer needles stay lively
+      const srcPos = distNorm * (binLen - 1) * 0.92;
+      const idx0 = Math.floor(srcPos);
+      const idx1 = Math.min(binLen - 1, idx0 + 1);
+      const frac = srcPos - idx0;
+      rawVal = bins[idx0] * (1 - frac) + bins[idx1] * frac;
+    }
     const envelope = 0.42 + 0.58 * Math.pow(Math.sin(((i + 0.5) / count) * Math.PI), 0.26);
-    const halfH = Math.max(1.4, val * envelope * maxHalf);
+    const targetH = rawVal * envelope * maxHalf;
+
+    const prevH = phys.needleH[i];
+    const nextH =
+      targetH > prevH
+        ? prevH + (targetH - prevH) * riseAlpha
+        : Math.max(targetH, prevH - constFallPx);
+    phys.needleH[i] = nextH < 0.04 ? 0 : nextH;
+
+    const halfH = Math.max(1.4, phys.needleH[i]);
+    const val = Math.min(1, phys.needleH[i] / Math.max(1, maxHalf));
 
     const x = i * (needleW + actualGap);
     const t = i / Math.max(1, count - 1);

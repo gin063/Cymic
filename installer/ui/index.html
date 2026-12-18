@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Cymic Setup</title>
 <style>
+  @font-face {
+    font-family: "Michroma";
+    src: url("data:font/woff2;base64,__MICHROMA_WOFF2_B64__") format("woff2");
+    font-weight: 400 700;
+    font-style: normal;
+    font-display: block;
+  }
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 100%;
@@ -414,12 +421,12 @@
     gap: 9px;
   }
   .time-label {
-    font-family: "Consolas", "Segoe UI", monospace;
-    font-size: 9.5px;
-    letter-spacing: 0.04em;
+    font-family: "Michroma", "Consolas", "Segoe UI", monospace;
+    font-size: 9px;
+    letter-spacing: 0.03em;
     font-variant-numeric: tabular-nums;
     color: rgba(255, 255, 255, 0.56);
-    min-width: 32px;
+    min-width: 34px;
   }
   .time-label.is-right { text-align: right; }
   .progress-track {
@@ -518,15 +525,17 @@
     background: rgba(255, 255, 255, 0.78);
   }
 
-  .stage-caption {
+  /* Bottom-left quiet architectural version mark */
+  .corner-ver {
     position: absolute;
-    bottom: 20px;
-    left: 0;
-    right: 0;
-    text-align: center;
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    color: rgba(255, 255, 255, 0.24);
+    left: 26px;
+    bottom: 24px;
+    z-index: 10;
+    font-family: "Michroma", "Consolas", monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.12em;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.30);
     pointer-events: none;
   }
 
@@ -552,30 +561,23 @@
   .brand-left {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 4px;
   }
   .brand-mark {
-    width: 26px;
-    height: 26px;
+    width: 17.8px;
+    height: 20.5px;
     color: #ffffff;
     flex-shrink: 0;
-  }
-  .brand-title-wrap {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
+    display: block;
+    transform: translateY(1.5px);
   }
   .brand-name {
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: 0.18em;
+    font-family: "Michroma", "Inter", sans-serif;
+    font-size: 25px;
+    font-weight: 400;
+    letter-spacing: 0.14em;
+    line-height: 1;
     color: #ffffff;
-  }
-  .brand-ver {
-    font-family: "Consolas", monospace;
-    font-size: 10.5px;
-    letter-spacing: 0.04em;
-    color: rgba(255, 255, 255, 0.38);
   }
 
   .step-stage {
@@ -650,6 +652,13 @@
   }
   .path-row:hover {
     background: rgba(255, 255, 255, 0.085);
+  }
+  .path-size-hint {
+    font-family: "Consolas", monospace;
+    font-size: 10.5px;
+    color: rgba(255, 255, 255, 0.34);
+    padding-left: 24px;
+    margin-top: -1px;
   }
   .path-text {
     flex: 1;
@@ -1070,22 +1079,19 @@
         </div>
       </div>
 
-      <div class="stage-caption" id="stageCaption">点击左侧卡片可预览 3 套实时频谱</div>
+      <span class="corner-ver" id="brandVer">v0.1.0</span>
     </div>
 
     <!-- RIGHT: Seamless Installer Flow -->
     <div class="stage-right">
       <div class="brand-header">
-        <div class="brand-left">
-          <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <div class="brand-left" aria-label="CYMIC">
+          <svg class="brand-mark" viewBox="8.1 7.6 42.3 48.8" fill="none" aria-hidden="true">
             <path d="M47 18C43 13 37.5 11 31 11C19.5 11 11.5 20 11.5 32C11.5 44 19.5 53 31 53C37.5 53 43 51 47 46" stroke="currentColor" stroke-width="6.4" stroke-linecap="round"/>
             <path d="M40 25.5A10 10 0 1 0 40 38.5" stroke="currentColor" stroke-opacity="0.46" stroke-width="5.4" stroke-linecap="round"/>
             <circle cx="33" cy="32" r="4.5" fill="currentColor"/>
           </svg>
-          <div class="brand-title-wrap">
-            <span class="brand-name">CYMIC</span>
-            <span class="brand-ver" id="brandVer">v0.1.0</span>
-          </div>
+          <span class="brand-name">YMIC</span>
         </div>
       </div>
 
@@ -1101,6 +1107,7 @@
               <span class="path-text" id="installPathText">C:\Users\Local\Cymic</span>
               <button type="button" class="browse-btn" id="btnBrowse" data-i18n="browse">更改</button>
             </div>
+            <span class="path-size-hint" id="pathSizeHint">23.0 MB</span>
           </div>
 
           <div class="check-list">
@@ -1172,7 +1179,7 @@
       </div>
 
       <div class="footer-bar">
-        <span class="footer-meta" id="footerMeta">23.0 MB</span>
+        <span class="footer-meta" id="footerMeta"></span>
         <div class="footer-actions" id="footerActions">
           <button type="button" class="btn-primary" id="mainCtaBtn">立即安装</button>
         </div>
@@ -1323,7 +1330,6 @@
       const k = el.getAttribute("data-i18n");
       if (dict[k]) el.textContent = dict[k];
     });
-    document.getElementById("stageCaption").textContent = dict.caption;
     document.getElementById("btnLangToggle").textContent = curLang === "zh" ? "EN" : "中";
     renderFooter();
   }
@@ -1333,14 +1339,14 @@
     const meta = document.getElementById("footerMeta");
     const actions = document.getElementById("footerActions");
     if (curStep === "welcome") {
-      meta.textContent = payloadMb;
+      meta.textContent = "";
       actions.innerHTML = `<button type="button" class="btn-primary" id="btnStartInstall">${d.ctaInstall}</button>`;
       document.getElementById("btnStartInstall").onclick = startInstall;
     } else if (curStep === "installing") {
       meta.textContent = "Windows x64";
       actions.innerHTML = `<button type="button" class="btn-primary" disabled>${d.ctaInstalling}</button>`;
     } else if (curStep === "done") {
-      meta.textContent = `v${appVersion}`;
+      meta.textContent = "";
       if (launchedOnDone) {
         actions.innerHTML = `<button type="button" class="btn-primary" id="btnDoneClose">${d.ctaClose}</button>`;
         document.getElementById("btnDoneClose").onclick = () => postIpc({ cmd: "close" });
@@ -1353,7 +1359,7 @@
         document.getElementById("btnLaunchNow").onclick = () => postIpc({ cmd: "launch", path: installPath });
       }
     } else if (curStep === "uninstall") {
-      meta.textContent = `Cymic v${appVersion}`;
+      meta.textContent = "";
       actions.innerHTML = `
         <button type="button" class="btn-ghost" id="btnUnCancel">${d.ctaCancel}</button>
         <button type="button" class="btn-primary" id="btnUnConfirm" ${busy ? "disabled" : ""}>${busy ? d.ctaUninstalling : d.ctaUninstall}</button>
@@ -1361,7 +1367,7 @@
       document.getElementById("btnUnCancel").onclick = () => { if (!busy) postIpc({ cmd: "close" }); };
       document.getElementById("btnUnConfirm").onclick = startUninstall;
     } else if (curStep === "uninstalled") {
-      meta.textContent = `Cymic v${appVersion}`;
+      meta.textContent = "";
       actions.innerHTML = `<button type="button" class="btn-primary" id="btnUnDoneClose">${d.ctaClose}</button>`;
       document.getElementById("btnUnDoneClose").onclick = () => postIpc({ cmd: "close" });
     }
@@ -1417,6 +1423,7 @@
       payloadMb = cfg.payloadMb || "23.0 MB";
       installPath = cfg.defaultDir || "";
       document.getElementById("brandVer").textContent = `v${appVersion}`;
+      document.getElementById("pathSizeHint").textContent = payloadMb;
       document.getElementById("installPathText").textContent = installPath;
       document.getElementById("installPathText").title = installPath;
       applyLang(cfg.lang || "zh");

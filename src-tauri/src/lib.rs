@@ -11,11 +11,53 @@ use spotify_byok::{
     AlbumDetail, ArtistDetail, ByokStatus, DeviceItem, PlaylistDetail, PlaylistItem,
     QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, State, WebviewWindow};
+use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Lock-free cached physical origin & DPI scale of the main overlay window so the 50Hz hover poller
+/// and system tray right-click callback NEVER dispatch blocking cross-thread Win32 round-trips.
+struct OverlayGeom {
+    pos_x: AtomicI32,
+    pos_y: AtomicI32,
+    scale_bits: AtomicU64,
+}
+
+impl OverlayGeom {
+    fn new() -> Self {
+        Self {
+            pos_x: AtomicI32::new(0),
+            pos_y: AtomicI32::new(0),
+            scale_bits: AtomicU64::new(1.0_f64.to_bits()),
+        }
+    }
+
+    fn set_pos(&self, x: i32, y: i32) {
+        self.pos_x.store(x, Ordering::Relaxed);
+        self.pos_y.store(y, Ordering::Relaxed);
+    }
+
+    fn set_scale(&self, scale: f64) {
+        self.scale_bits.store(scale.max(0.5).to_bits(), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> (i32, i32, f64) {
+        let x = self.pos_x.load(Ordering::Relaxed);
+        let y = self.pos_y.load(Ordering::Relaxed);
+        let s = f64::from_bits(self.scale_bits.load(Ordering::Relaxed)).max(0.5);
+        (x, y, s)
+    }
+}
 
 struct IslandBounds {
     left: f64,
@@ -30,7 +72,9 @@ struct AppState {
     lyrics: LyricsCache,
     spotify: SpotifyByokClient,
     bounds: Arc<Mutex<IslandBounds>>,
+    geom: Arc<OverlayGeom>,
     tray_menu_open: Arc<AtomicBool>,
+    tray_last_closed_ms: Arc<AtomicU64>,
     island_visible: Arc<AtomicBool>,
 }
 
@@ -123,23 +167,35 @@ async fn media_toggle_play(
 }
 
 #[tauri::command]
-fn media_next(state: State<'_, AppState>) -> Result<(), String> {
-    state.smtc.next_track()
+async fn media_next(state: State<'_, AppState>) -> Result<(), String> {
+    let smtc = state.smtc.clone();
+    tauri::async_runtime::spawn_blocking(move || smtc.next_track())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn media_prev(state: State<'_, AppState>) -> Result<(), String> {
-    state.smtc.prev_track()
+async fn media_prev(state: State<'_, AppState>) -> Result<(), String> {
+    let smtc = state.smtc.clone();
+    tauri::async_runtime::spawn_blocking(move || smtc.prev_track())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn media_seek(state: State<'_, AppState>, position_sec: f64) -> Result<(), String> {
-    state.smtc.seek(position_sec)
+async fn media_seek(state: State<'_, AppState>, position_sec: f64) -> Result<(), String> {
+    let smtc = state.smtc.clone();
+    tauri::async_runtime::spawn_blocking(move || smtc.seek(position_sec))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn media_set_volume(state: State<'_, AppState>, volume: f32) -> Result<VolumeReply, String> {
-    let audio = state.smtc.set_volume(volume)?;
+async fn media_set_volume(state: State<'_, AppState>, volume: f32) -> Result<VolumeReply, String> {
+    let smtc = state.smtc.clone();
+    let audio = tauri::async_runtime::spawn_blocking(move || smtc.set_volume(volume))
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(VolumeReply {
         volume: audio.volume,
         muted: audio.muted,
@@ -147,8 +203,11 @@ fn media_set_volume(state: State<'_, AppState>, volume: f32) -> Result<VolumeRep
 }
 
 #[tauri::command]
-fn media_set_mute(state: State<'_, AppState>, muted: bool) -> Result<VolumeReply, String> {
-    let audio = state.smtc.set_mute(muted)?;
+async fn media_set_mute(state: State<'_, AppState>, muted: bool) -> Result<VolumeReply, String> {
+    let smtc = state.smtc.clone();
+    let audio = tauri::async_runtime::spawn_blocking(move || smtc.set_mute(muted))
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(VolumeReply {
         volume: audio.volume,
         muted: audio.muted,
@@ -536,8 +595,13 @@ fn tray_menu_set_open(window: WebviewWindow, state: State<'_, AppState>, open: b
     state.tray_menu_open.store(open, Ordering::Relaxed);
     if open {
         let _ = window.set_ignore_cursor_events(false);
-    } else if !state.island_visible.load(Ordering::Relaxed) {
-        let _ = window.set_ignore_cursor_events(true);
+    } else {
+        state
+            .tray_last_closed_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+        if !state.island_visible.load(Ordering::Relaxed) {
+            let _ = window.set_ignore_cursor_events(true);
+        }
     }
 }
 
@@ -553,7 +617,7 @@ fn tray_action_toggle_island(app: tauri::AppHandle, state: State<'_, AppState>) 
 fn tray_action_reset_position(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.island_visible.store(true, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("main") {
-        fit_overlay_to_work_area(&win);
+        fit_overlay_to_work_area(&win, &state.geom);
     }
     let _ = app.emit("app://set-island-vis", true);
     let _ = app.emit("app://reset-position", ());
@@ -582,7 +646,7 @@ fn tray_action_quit(app: tauri::AppHandle) {
 /// Sizes the transparent click-through overlay to cover the entire monitor work area (never covering
 /// the Windows taskbar), so the island drags, snaps, rebounds, and morphs purely on GPU inside
 /// one single coordinate space with ZERO Win32 SetWindowPos calls and ZERO 1-frame ghosting!
-fn fit_overlay_to_work_area(window: &WebviewWindow) {
+fn fit_overlay_to_work_area(window: &WebviewWindow, geom: &OverlayGeom) {
     let monitor = window
         .current_monitor()
         .ok()
@@ -592,15 +656,26 @@ fn fit_overlay_to_work_area(window: &WebviewWindow) {
         let area = m.work_area();
         let _ = window.set_position(area.position);
         let _ = window.set_size(area.size);
+        geom.set_pos(area.position.x, area.position.y);
+        geom.set_scale(m.scale_factor());
+    } else {
+        if let Ok(pos) = window.outer_position() {
+            geom.set_pos(pos.x, pos.y);
+        }
+        if let Ok(scale) = window.scale_factor() {
+            geom.set_scale(scale);
+        }
     }
 }
 
 /// Watches cursor position relative to the exact logical island rect (scaled by monitor DPI)
-/// so clicks everywhere outside the island pass straight through to the desktop & other apps.
+/// using lock-free cached geometry (ZERO cross-thread Win32 dispatches per tick!) so clicks
+/// everywhere outside the island pass straight through without ever saturating the main UI thread.
 #[cfg(target_os = "windows")]
 fn spawn_hover_wake_poller(
     window: WebviewWindow,
     bounds: Arc<Mutex<IslandBounds>>,
+    geom: Arc<OverlayGeom>,
     tray_menu_open: Arc<AtomicBool>,
     island_visible: Arc<AtomicBool>,
 ) {
@@ -630,9 +705,7 @@ fn spawn_hover_wake_poller(
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
             }
-            let (Ok(pos), Ok(scale)) = (window.outer_position(), window.scale_factor()) else {
-                continue;
-            };
+            let (pos_x, pos_y, scale) = geom.load();
 
             let (b_left, b_top, b_w, b_h, is_dragging) = bounds
                 .lock()
@@ -649,10 +722,10 @@ fn spawn_hover_wake_poller(
 
             // Exact screen hitbox of the island + subtle 8px forgiving entry halo
             let halo = 8.0;
-            let left = pos.x + ((b_left - halo) * scale).round() as i32;
-            let top = pos.y + ((b_top - halo) * scale).round() as i32;
-            let right = pos.x + ((b_left + b_w + halo) * scale).round() as i32;
-            let bottom = pos.y + ((b_top + b_h + halo) * scale).round() as i32;
+            let left = pos_x + ((b_left - halo) * scale).round() as i32;
+            let top = pos_y + ((b_top - halo) * scale).round() as i32;
+            let right = pos_x + ((b_left + b_w + halo) * scale).round() as i32;
+            let bottom = pos_y + ((b_top + b_h + halo) * scale).round() as i32;
 
             let inside = pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
             if inside != last_inside {
@@ -698,23 +771,30 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 } => {
                     let state = app.state::<AppState>();
                     let was_open = state.tray_menu_open.load(Ordering::Relaxed);
-                    let next_open = !was_open;
-                    state.tray_menu_open.store(next_open, Ordering::Relaxed);
-
-                    let mut local_x = 0.0;
-                    let mut local_y = 0.0;
-                    if let Some(win) = app.get_webview_window("main") {
-                        if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
-                            local_x = (position.x - pos.x as f64) / scale.max(0.5);
-                            local_y = (position.y - pos.y as f64) / scale.max(0.5);
-                        }
-                        if next_open {
-                            let _ = win.show();
-                            let _ = win.set_ignore_cursor_events(false);
-                            let _ = win.set_focus();
-                        }
+                    // If menu was just dismissed by MouseDown blur on the tray icon (<260ms ago),
+                    // treat this MouseUp as a clean dismiss instead of flickering it back open.
+                    let just_closed = !was_open
+                        && now_epoch_ms()
+                            .saturating_sub(state.tray_last_closed_ms.load(Ordering::Relaxed))
+                            < 260;
+                    if just_closed {
+                        return;
                     }
 
+                    let next_open = !was_open;
+                    state.tray_menu_open.store(next_open, Ordering::Relaxed);
+                    if !next_open {
+                        state
+                            .tray_last_closed_ms
+                            .store(now_epoch_ms(), Ordering::Relaxed);
+                    }
+
+                    // Lock-free coordinate conversion (zero blocking outer_position/scale_factor calls!)
+                    let (pos_x, pos_y, scale) = state.geom.load();
+                    let local_x = (position.x - pos_x as f64) / scale;
+                    let local_y = (position.y - pos_y as f64) / scale;
+
+                    // Emit event FIRST so React renders on the very next frame without waiting on Win32 focus
                     let _ = app.emit(
                         "app://tray-menu",
                         TrayMenuEventPayload {
@@ -725,6 +805,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                             spotify_only: state.smtc.is_spotify_only(),
                         },
                     );
+
+                    if next_open {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.set_ignore_cursor_events(false);
+                            let _ = win.set_focus();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -796,7 +883,9 @@ pub fn run() {
                 height: 48.0,
                 dragging: false,
             }));
+            let geom = Arc::new(OverlayGeom::new());
             let tray_menu_open = Arc::new(AtomicBool::new(false));
+            let tray_last_closed_ms = Arc::new(AtomicU64::new(0));
             let island_visible = Arc::new(AtomicBool::new(true));
 
             let app_handle = app.handle().clone();
@@ -804,6 +893,8 @@ pub fn run() {
             audio_fft::spawn_audio_spectrum_worker(app_handle);
 
             let bounds_for_poller = Arc::clone(&bounds);
+            let geom_for_poller = Arc::clone(&geom);
+            let geom_for_events = Arc::clone(&geom);
             let tray_for_poller = Arc::clone(&tray_menu_open);
             let vis_for_poller = Arc::clone(&island_visible);
             app.manage(AppState {
@@ -811,15 +902,30 @@ pub fn run() {
                 lyrics,
                 spotify,
                 bounds,
+                geom: Arc::clone(&geom),
                 tray_menu_open,
+                tray_last_closed_ms,
                 island_visible,
             });
 
             if let Some(window) = app.get_webview_window("main") {
-                fit_overlay_to_work_area(&window);
+                fit_overlay_to_work_area(&window, &geom);
+                window.on_window_event(move |ev| match ev {
+                    WindowEvent::Moved(pos) => geom_for_events.set_pos(pos.x, pos.y),
+                    WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        geom_for_events.set_scale(*scale_factor);
+                    }
+                    _ => {}
+                });
                 let _ = window.set_ignore_cursor_events(true);
                 #[cfg(target_os = "windows")]
-                spawn_hover_wake_poller(window, bounds_for_poller, tray_for_poller, vis_for_poller);
+                spawn_hover_wake_poller(
+                    window,
+                    bounds_for_poller,
+                    geom_for_poller,
+                    tray_for_poller,
+                    vis_for_poller,
+                );
             }
 
             let _ = setup_tray(app);

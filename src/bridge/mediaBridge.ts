@@ -211,7 +211,6 @@ async function extractPaletteFromImage(
       try {
         // High-precision 64x64 cover decode for exact icon-footprint pixel contrast analysis
         const SIZE = 64;
-        const MARGIN = 4;
         const canvas = document.createElement("canvas");
         canvas.width = SIZE;
         canvas.height = SIZE;
@@ -445,19 +444,30 @@ async function extractPaletteFromImage(
         const bins = Array.from({ length: BINS }, (_, idx) => ({
           idx,
           count: 0,
+          vividCount: 0,
           sumW: 0,
           sumR: 0,
           sumG: 0,
           sumB: 0,
           sumSat: 0,
           sumLum: 0,
+          vividSumW: 0,
+          vividSumR: 0,
+          vividSumG: 0,
+          vividSumB: 0,
+          vividSumSat: 0,
+          vividSumLum: 0,
         }));
 
         let totalInterior = 0;
         let totalChromatic = 0;
+        let nearBlackCount = 0;
+        // Sample every pixel (margin 2px -> 60x60 = 3600px) so edge-placed emblems/typography
+        // on dark covers (e.g. Dr. Dre "2001" green text/leaf, Marian Hill gold hands) are never skipped.
+        const SAMPLE_MARGIN = 2;
 
-        for (let y = MARGIN; y < SIZE - MARGIN; y += 2) {
-          for (let x = MARGIN; x < SIZE - MARGIN; x += 2) {
+        for (let y = SAMPLE_MARGIN; y < SIZE - SAMPLE_MARGIN; y++) {
+          for (let x = SAMPLE_MARGIN; x < SIZE - SAMPLE_MARGIN; x++) {
             const p = (y * SIZE + x) * 4;
             const r = data[p];
             const g = data[p + 1];
@@ -465,7 +475,11 @@ async function extractPaletteFromImage(
             const [h, s, l] = rgbToHsl(r, g, b);
             totalInterior++;
 
-            if (s >= 0.16 && l >= 0.08 && l <= 0.92) {
+            if (l < 0.14 && s < 0.28) {
+              nearBlackCount++;
+            }
+
+            if (s >= 0.16 && l >= 0.07 && l <= 0.92) {
               totalChromatic++;
               const bi = Math.floor(h / 10) % BINS;
               const bin = bins[bi];
@@ -477,12 +491,115 @@ async function extractPaletteFromImage(
               bin.sumB += b * w;
               bin.sumSat += s;
               bin.sumLum += l;
+
+              // Track genuinely vivid intentional accent pixels separately from low-sat grey/skin tints
+              if (s >= 0.34 && l >= 0.10 && l <= 0.85) {
+                const vw = s * s * Math.max(0.25, 1 - Math.abs(l - 0.48) * 0.75);
+                bin.vividCount++;
+                bin.vividSumW += vw;
+                bin.vividSumR += r * vw;
+                bin.vividSumG += g * vw;
+                bin.vividSumB += b * vw;
+                bin.vividSumSat += s;
+                bin.vividSumLum += l;
+              }
             }
           }
         }
 
-        // True monochrome / B&W / near-B&W cover -> clean end-to-end white-to-graphite gradient
+        // Faithful saturation (zero artificial neon boost); gently keep lightness legible on obsidian
+        const calibrateFaithful = (
+          h: number,
+          s: number,
+          l: number,
+          minL: number,
+          maxL: number
+        ): string => {
+          const normS = Math.max(0.05, Math.min(0.84, s));
+          const normL = Math.max(minL, Math.min(maxL, l));
+          return hslToHex(h, normS, normL);
+        };
+
+        // Low overall chromatic share (<12%): distinguish TRUE B&W covers from Dark-Canvas + Vivid Accent
+        // covers (e.g. black+emerald "2001", black+gold "ACT ONE") so intentional focal accents are preserved!
         if (totalInterior === 0 || totalChromatic / totalInterior < 0.12) {
+          const nearBlackRatio = totalInterior > 0 ? nearBlackCount / totalInterior : 0;
+          interface AccentCandidate {
+            h: number;
+            s: number;
+            l: number;
+            vividArea: number;
+            score: number;
+          }
+          let bestAccent: AccentCandidate | null = null;
+
+          if (totalInterior > 0) {
+            for (let i = 0; i < BINS; i++) {
+              const b = bins[i];
+              if (b.vividCount < 10 || b.vividSumW <= 0) continue;
+              const prev = bins[(i - 1 + BINS) % BINS];
+              const next = bins[(i + 1) % BINS];
+              const clusterVividCount = b.vividCount + prev.vividCount + next.vividCount;
+              const vividArea = clusterVividCount / totalInterior;
+
+              // Aggregate RGB across the 3-bin focal peak for crisp hue fidelity
+              const totalVW = b.vividSumW + prev.vividSumW * 0.7 + next.vividSumW * 0.7;
+              const avgR = (b.vividSumR + prev.vividSumR * 0.7 + next.vividSumR * 0.7) / totalVW;
+              const avgG = (b.vividSumG + prev.vividSumG * 0.7 + next.vividSumG * 0.7) / totalVW;
+              const avgB = (b.vividSumB + prev.vividSumB * 0.7 + next.vividSumB * 0.7) / totalVW;
+              const [ah, as, al] = rgbToHsl(avgR, avgG, avgB);
+              const meanSat =
+                (b.vividSumSat + prev.vividSumSat + next.vividSumSat) /
+                Math.max(1, clusterVividCount);
+
+              // Strict intentional-accent gate:
+              // - On dark/black canvases (>=42% near-black), >=0.7% vivid focal emblem/text qualifies
+              // - On non-dark minimalist covers, require >=2.2% vivid focal color
+              // - Must be genuinely chromatic (as >= 0.36 & meanSat >= 0.40) so B&W film grain / skin glints stay B&W
+              const minArea = nearBlackRatio >= 0.42 ? 0.007 : 0.022;
+              if (vividArea >= minArea && as >= 0.36 && meanSat >= 0.40) {
+                const score = Math.pow(vividArea, 0.68) * Math.pow(meanSat, 1.45);
+                if (!bestAccent || score > bestAccent.score) {
+                  bestAccent = { h: ah, s: Math.max(as, meanSat * 0.92), l: al, vividArea, score };
+                }
+              }
+            }
+          }
+
+          if (bestAccent) {
+            const brightHex = calibrateFaithful(
+              bestAccent.h,
+              Math.min(0.84, bestAccent.s),
+              Math.max(0.54, Math.min(0.68, bestAccent.l + 0.14)),
+              0.52,
+              0.68
+            );
+            const coreHex = calibrateFaithful(
+              bestAccent.h,
+              Math.min(0.80, bestAccent.s * 0.92),
+              bestAccent.l,
+              0.40,
+              0.56
+            );
+            const deepHex = calibrateFaithful(
+              bestAccent.h,
+              Math.min(0.72, bestAccent.s * 0.78),
+              Math.max(0.22, bestAccent.l - 0.18),
+              0.24,
+              0.36
+            );
+            return resolve({
+              palette: [brightHex, coreHex, deepHex],
+              spectrumGradient: {
+                left: brightHex,
+                right: deepHex,
+                split: 0.5,
+                isDual: false,
+              },
+              coverCorners,
+            });
+          }
+
           const mono: [string, string, string] = ["#eef1f6", "#9ca4b3", "#4a5160"];
           return resolve({
             palette: mono,
@@ -502,7 +619,7 @@ async function extractPaletteFromImage(
         const clusters: ScoredCluster[] = [];
         for (let i = 0; i < BINS; i++) {
           const b = bins[i];
-          if (b.count < 4 || b.sumW <= 0) continue;
+          if (b.count < 16 || b.sumW <= 0) continue;
           const prev = bins[(i - 1 + BINS) % BINS];
           const next = bins[(i + 1) % BINS];
           // Whole-cover area share (denominator = totalInterior, NOT totalChromatic!)
@@ -538,19 +655,6 @@ async function extractPaletteFromImage(
               c.s >= 0.20 &&
               hueDist(c.h, primary.h) >= 30
           ) ?? null;
-
-        // Faithful saturation (zero artificial neon boost); gently keep lightness legible on obsidian
-        const calibrateFaithful = (
-          h: number,
-          s: number,
-          l: number,
-          minL: number,
-          maxL: number
-        ): string => {
-          const normS = Math.max(0.05, Math.min(0.84, s));
-          const normL = Math.max(minL, Math.min(maxL, l));
-          return hslToHex(h, normS, normL);
-        };
 
         if (secondary) {
           const hexPrimary = calibrateFaithful(primary.h, primary.s, primary.l, 0.46, 0.68);

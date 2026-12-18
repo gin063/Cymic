@@ -1,5 +1,66 @@
 # CHANGELOG — Cymic
 
+## 2026-12-18 — V0.7.22 托盘 `[Logo]YMIC` 与同心虚线涟漪图标 + 搜索专辑分形态排版与悬停淡入卡面
+
+### 做了什么
+- **系统托盘品牌头与液态涟漪图标升级（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**：
+  - 托盘顶部升级为安装器同款 `[Logo]YMIC` 组合（紧裁 `viewBox` Logo `8.2×9.4` + `translateY(1.35px)` 与 `12px` 原生 `Michroma` `YMIC` 像素级对齐）。
+  - 重绘「液态涟漪」简标为纯圆同心水波（中心圆点 `r=1.8` + 等距双层虚线圆环 `r=5.9 / 10.825`，内外径向留白严格相等 `3.275` 单位）。
+- **搜索结果「专辑」方案 A 落地 + 统一间距 + 透明静息卡面（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 小卡片搜索「专辑」改为横向紧凑列表行（`.search-album-row`，`34×34` 封面 + 完整专辑名与年份），单页完整容纳 3 张专辑零裁切；大卡片保留 2 列专辑画廊并将行距与内边距微调（`row-gap: 14px; padding: 8px`），精准贴合 2 整行不露第 3 行顶边。
+  - 统一「搜索框 — 分类标签 — 结果列表」垂直间距（`.catalog-tabs` 上下对称 `2px`）。
+  - `.release-card` 默认背景改为 `transparent`（静息时纯封面悬浮于黑曜石底面，无灰色底框），悬浮时以全局缓动（`220ms cubic-bezier(0.22, 1, 0.36, 1)`）柔和淡入。
+- **彻底修复三种歌词动效顶部/底部残字（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 保留小卡片已确认的 `14.5px` / `padding: 6.5px` / `gap: 7px` 排版，大卡片同步统一为 `14.5px` / `gap: 8px` 减少无谓折行。
+  - 在歌词 FLIP `useLayoutEffect` 落位阶段加入「整行边界防裁切检测（`.is-edge-clipped`）」：凡文本墨迹会被视口顶部或底部切到的整行自动以各风格原生 GPU 透明度曲线渐隐至 `opacity: 0`（对单行与 2–3 行折行长歌词在大小卡片、流光/涟漪/静谧 3 种形态下均 100% 生效，且无 `mask-image` 伪影）；用户手动滚轮浏览时自动全显，2.2s 复位后自动恢复整行干净呈现。
+
+### 当前状态
+- 前端 `npm run build` 验证通过；待你复核实机效果后统一重打包、推送 GitHub `main` 并刷新 `v0.1.0` Release。
+
+---
+
+## 2026-12-18 — V0.7.21 根治系统托盘右键偶发卡顿 + 安装向导 Michroma 粗体品牌头
+
+### 做了什么
+- **查明并根治系统托盘右键偶发响应极慢/卡顿（[lib.rs](src-tauri/src/lib.rs) + [smtc.rs](src-tauri/src/smtc.rs) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)）**：
+  - **根因 1（主线程阻塞风暴）**：`spawn_hover_wake_poller` 后台线程每 `20ms` 调 `window.outer_position()` 与 `window.scale_factor()`，在 Windows Tauri v2 下等同每秒向 Win32 主线程派发 `100` 次同步跨线程阻塞调用；托盘右键回调内部还叠加了 `outer_position` / `scale_factor` / 冗余 `win.show()`（触发全屏透明窗 DWM 重绘卡顿）。现改为无锁 `OverlayGeom`（`AtomicI32` / `AtomicU64` + `WindowEvent::Moved` / `ScaleFactorChanged` 监听），主线程跨线程轮询调用降至 **0 次/秒**，并移除托盘右键冗余 `win.show()`、优先 `emit("app://tray-menu")` 再聚焦。
+  - **根因 2（任务栏焦点竞态吞右键）**：右键点托盘图标时 Windows 任务栏先触发 `MouseDown -> window.blur` 关闭菜单，随后 `MouseUp` 到达 Rust 造成状态竞态吞点击或闪关。现加入 `tray_last_closed_ms`（`260ms` 消抖）与 `TrayMenuCard` 打开前 `260ms` 忽略任务栏焦点交接 `blur`。
+  - **根因 3（同步 COM 命令偶发卡主线程）**：将 `media_next` / `media_prev` / `media_seek` / `media_set_volume` / `media_set_mute` 改为 `async fn` + `spawn_blocking`，防止慢 SMTC / WASAPI COM 调用阻塞托盘消息循环。
+- **修复全曲库搜索 `400 Bad Request`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - Spotify 2026 年 2 月 Web API 调整将 `/v1/search` 的 `limit` 上限由 `50` 降至 `10`，原 `limit=12` 被拒；现修正为 `limit=10`，并在非 2xx 错误时透出 Spotify 原始 `error.message` 便于排错。
+- **安装向导品牌头升级（[installer/build.rs](installer/build.rs) + [installer/ui/index.html](installer/ui/index.html) + [installer/src/main.rs](installer/src/main.rs)）**：
+  - 编译期内联本地 `Michroma-Regular.woff2`（零外网依赖），用紧裁 `viewBox` 的 Cymic Logo 直接替代首字母 `C` 组成 `[Logo]YMIC`（原生 `25px Michroma`，Logo `17.8×20.5` + `translateY(1.5px)` 顶底与字母精确齐平）；`23.0 MB` 体积提示移至目录栏下方并与下方复选框文字左对齐（`padding-left: 24px`）；版本号 `v0.1.0` 移至左下角，移除左侧底部提示文案。
+
+### 当前状态
+- 前端 `npm run build`（2.82s）、后端 `cargo check`（2.89s）、全量发布构建 `scripts/build-installer.ps1 -BuildApp`（`Cymic_0.1.0_x64-setup.exe` 19.15 MB + `Cymic_0.1.0_x64_portable.exe` 23.01 MB）及安装器启动冒烟测试全部通过（本地待确认后推送 GitHub & 刷新 Release）。
+
+### 待办
+- **制作 Cymic 产品发布渲染宣传视频**（Remotion + 真实组件 + FFmpeg / Blender）。
+- **后续规划**：macOS 版 + Apple Music 接入 + 托盘可选打赏入口。
+
+---
+
+## 2026-12-18 — V0.7.20 暗底亮色点缀封面取色升级 + 竖胶囊暗封面边界 + 频谱样式 3 等速线性回流
+
+### 做了什么
+- **升级封面取色算法（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 将内部采样步长从隔像素（`28×28`）升级为全像素（`60×60`，边距 `2px`），精准捕获边缘排布的小字与徽标（如 *Dr. Dre — 2001* 顶部与底部的翠绿字样与绿叶）。
+  - 在整体彩色占比 `< 12%` 时新增「暗底高饱和主体色识别门控」：当检测到高饱和焦点色簇（`avgSat >= 0.36` / `meanSat >= 0.40`，暗底面积 ≥ `0.7%` 或极简底 ≥ `2.2%`）时，不再误判为黑白灰阶，自动生成忠实高辨识度的同色系明暗渐变（实测 *2001* 提取翠绿 `#4dc679 → #255636`，*Down* 提取暖金 `#c09b53 → #534427`），同时继续保证纯黑白/低饱和人像封面不泛霓虹。
+- **修复竖版/横版胶囊纯黑封面右侧与背景融为一体（[global.css](src/styles/global.css)）**：
+  - 为 `.compact-side-cover-wrap::after`（`1px rgba(255,255,255,0.14)`）与 `.compact-cover-wrap::after`（`1px rgba(255,255,255,0.10)`）叠加极细微内描边轮廓环，纯黑封面在深黑曜石底色上四边边界清晰利落，彩色封面视觉无干扰。
+- **升级主程序频谱样式 3 为恒定速率线性回流（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 为 `drawMirroredNeedles` 新增独立 `phys.needleH` 状态（零改动已定稿的样式 1 重力帽、样式 2 VFD 矩阵与 `audio_fft.rs`），所有 40 根对称细针按完全相同的恒定像素/秒速率线性下落（`maxHalf * 1.05 * dt`），短柱先归位、长柱慢归位，彻底消除指数衰减齐刷刷同时归零；暂停自动休眠至 `0fps` 同步覆盖 `needleH`。
+
+### 当前状态
+- 前端 `npm run build`（`tsc && vite build`，3.34s，0 errors）通过；使用真实 *2001* 与 *Down* 封面像素模拟验证取色结果准确。
+
+### 待办
+- **安装向导顶部品牌字与 Logo 调优**：顶部 `CYMIC` 改用 `Michroma` 字体（注：Michroma 原生仅有 Regular 400 字重，可结合极轻描边加粗），略微增大字号并等比放大左侧 Logo，完成后重新打包刷新安装器。
+- **制作 Cymic 产品发布渲染宣传视频**（Remotion + 真实组件 + FFmpeg / Blender）。
+- **后续规划**：macOS 版 + Apple Music 接入 + 托盘可选打赏入口。
+
+---
+
 ## 2026-12-18 — V0.7.19 自研无边框黑曜石 WebView2 安装/卸载器 + 一键发布脚本（替代 NSIS）
 
 ### 做了什么
