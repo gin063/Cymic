@@ -1,5 +1,19 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — V0.7.42 禁用非输入控件焦点环与 Tab 键盘焦点漫游
+
+### 做了什么
+- **根治按系统音量键亮起按钮白圈与空格误触（[App.tsx](src/App.tsx) + [global.css](src/styles/global.css)）**：
+  - 在 `App.tsx` 桌面级护栏中新增 `focusin` 捕获自动失焦（放行 `<input>` / `<textarea>` / `contentEditable`）及 `keydown` 全局拦截 `Tab` 键焦点漫游；
+  - 在 `global.css` 全局移除 `button` / `[role="button"]` / `[tabindex]` 的原生 `:focus` / `:focus-visible` 轮廓环，并清理残留的 `.spectrum-style-btn:focus-visible`、`.row-more-btn:focus-visible` 规则；
+  - 所有搜索框、外链框、新建/编辑歌单框、Client ID 输入框的打字、`Enter`、`Esc` 与弹窗 `Esc` 关闭完整保留。
+- **补入设计规范（[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) §5.4）**：明文沉淀「原生无焦点环规范」。
+
+### 当前状态
+- `npm run build` 0 报错通过。
+
+---
+
 ## 2026-12-19 — V0.7.41 队列/最近与小卡曲库精准整行对齐 + 开发态防锁屏护栏
 
 ### 做了什么

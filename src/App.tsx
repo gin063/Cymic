@@ -79,29 +79,45 @@ export function App() {
     };
   }, [bridge.isTauri]);
 
-  // Permanently block native Chromium HTML5 image/link drag-out AND browser context menu
-  // across non-input UI (preserves right-click copy/paste inside <input> & <textarea>)
+  // Permanently block native Chromium HTML5 image/link drag-out, browser context menu,
+  // Tab focus roaming, and sticky button focus rings across non-input UI
+  // (preserves typing, Enter/Esc, and right-click copy/paste inside <input> & <textarea>)
   useEffect(() => {
+    const isTextInput = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      return (
+        el.tagName === "INPUT" ||
+        el.tagName === "TEXTAREA" ||
+        el.isContentEditable
+      );
+    };
     const preventNativeDrag = (e: DragEvent) => {
       e.preventDefault();
     };
     const preventNativeContextMenu = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (isTextInput(e.target)) return;
       e.preventDefault();
+    };
+    const suppressNonInputFocus = (e: FocusEvent) => {
+      if (isTextInput(e.target)) return;
+      if (e.target instanceof HTMLElement) {
+        e.target.blur();
+      }
+    };
+    const blockTabNavigation = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+      }
     };
     window.addEventListener("dragstart", preventNativeDrag, true);
     window.addEventListener("contextmenu", preventNativeContextMenu, true);
+    window.addEventListener("focusin", suppressNonInputFocus, true);
+    window.addEventListener("keydown", blockTabNavigation, true);
     return () => {
       window.removeEventListener("dragstart", preventNativeDrag, true);
       window.removeEventListener("contextmenu", preventNativeContextMenu, true);
+      window.removeEventListener("focusin", suppressNonInputFocus, true);
+      window.removeEventListener("keydown", blockTabNavigation, true);
     };
   }, []);
 

@@ -80,6 +80,19 @@ select {
   font-family: inherit;
 }
 
+/* Native desktop widget policy: never render Chromium browser focus rings on buttons/controls */
+button,
+button:focus,
+button:focus-visible,
+[role="button"],
+[role="button"]:focus,
+[role="button"]:focus-visible,
+[tabindex],
+[tabindex]:focus,
+[tabindex]:focus-visible {
+  outline: none;
+}
+
 img {
   -webkit-user-drag: none;
   user-select: none;
@@ -1565,8 +1578,7 @@ img {
     color 150ms ease;
 }
 
-.spectrum-style-btn.is-visible,
-.spectrum-style-btn:focus-visible {
+.spectrum-style-btn.is-visible {
   opacity: 1;
   pointer-events: auto;
   transform: translateX(0);
@@ -3126,8 +3138,7 @@ img {
 
 .queue-item:hover .row-more-btn,
 .album-track-row:hover .row-more-btn,
-.row-more-btn.is-open,
-.row-more-btn:focus-visible {
+.row-more-btn.is-open {
   opacity: 1;
   pointer-events: auto;
 }
