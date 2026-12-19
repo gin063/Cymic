@@ -65,6 +65,11 @@ export function App() {
           islandVisible: ev.payload.island_visible,
           spotifyOnly: ev.payload.spotify_only,
         });
+        if (ev.payload.open) {
+          void import("@tauri-apps/api/core").then(({ invoke }) =>
+            invoke("tray_menu_set_open", { open: true }).catch(() => {})
+          );
+        }
       });
       unlistenVis = await listen<boolean>("app://set-island-vis", (ev) => {
         setIslandVisible(Boolean(ev.payload));

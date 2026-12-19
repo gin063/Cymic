@@ -65,6 +65,7 @@ struct IslandBounds {
     width: f64,
     height: f64,
     dragging: bool,
+    drag_updated_ms: u64,
 }
 
 struct AppState {
@@ -74,6 +75,8 @@ struct AppState {
     bounds: Arc<Mutex<IslandBounds>>,
     geom: Arc<OverlayGeom>,
     tray_menu_open: Arc<AtomicBool>,
+    tray_menu_acked: Arc<AtomicBool>,
+    tray_opened_ms: Arc<AtomicU64>,
     tray_last_closed_ms: Arc<AtomicU64>,
     island_visible: Arc<AtomicBool>,
 }
@@ -646,6 +649,9 @@ fn set_island_bounds(
         b.top = top;
         b.width = width.clamp(44.0, 960.0);
         b.height = height.clamp(14.0, 620.0);
+        if b.dragging {
+            b.drag_updated_ms = now_epoch_ms();
+        }
     }
 }
 
@@ -653,6 +659,7 @@ fn set_island_bounds(
 fn set_island_dragging(window: WebviewWindow, state: State<'_, AppState>, dragging: bool) {
     if let Ok(mut b) = state.bounds.lock() {
         b.dragging = dragging;
+        b.drag_updated_ms = if dragging { now_epoch_ms() } else { 0 };
     }
     if dragging {
         let _ = window.set_ignore_cursor_events(false);
@@ -663,8 +670,10 @@ fn set_island_dragging(window: WebviewWindow, state: State<'_, AppState>, draggi
 fn tray_menu_set_open(window: WebviewWindow, state: State<'_, AppState>, open: bool) {
     state.tray_menu_open.store(open, Ordering::Relaxed);
     if open {
+        state.tray_menu_acked.store(true, Ordering::Relaxed);
         let _ = window.set_ignore_cursor_events(false);
     } else {
+        state.tray_menu_acked.store(false, Ordering::Relaxed);
         state
             .tray_last_closed_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
@@ -746,17 +755,36 @@ fn spawn_hover_wake_poller(
     bounds: Arc<Mutex<IslandBounds>>,
     geom: Arc<OverlayGeom>,
     tray_menu_open: Arc<AtomicBool>,
+    tray_menu_acked: Arc<AtomicBool>,
+    tray_opened_ms: Arc<AtomicU64>,
     island_visible: Arc<AtomicBool>,
 ) {
     use std::time::Duration;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+
     std::thread::spawn(move || {
         let mut last_inside = false;
+        let mut drag_btn_released_since: Option<u64> = None;
         loop {
             std::thread::sleep(Duration::from_millis(20));
             if tray_menu_open.load(Ordering::Relaxed) {
+                // Deadman watchdog: if the WebView crashed / unmounted and failed to ACK
+                // opening the tray menu within 900ms, immediately release click-through so
+                // the invisible topmost overlay can NEVER lock the user's desktop.
+                let acked = tray_menu_acked.load(Ordering::Relaxed);
+                let opened_at = tray_opened_ms.load(Ordering::Relaxed);
+                if !acked && opened_at > 0 && now_epoch_ms().saturating_sub(opened_at) > 900 {
+                    tray_menu_open.store(false, Ordering::Relaxed);
+                    last_inside = false;
+                    let _ = window.set_ignore_cursor_events(true);
+                    continue;
+                }
                 if !last_inside {
                     last_inside = true;
                     let _ = window.set_ignore_cursor_events(false);
@@ -782,11 +810,35 @@ fn spawn_hover_wake_poller(
                 .unwrap_or((400.0, 10.0, 300.0, 48.0, false));
 
             if is_dragging {
-                if !last_inside {
-                    last_inside = true;
-                    let _ = window.set_ignore_cursor_events(false);
+                // Deadman watchdog: if WebView missed pointerup (e.g., HMR crash mid-drag)
+                // and physical VK_LBUTTON (0x01) is up for >400ms, auto-heal dragging state.
+                let lbtn_down = (unsafe { GetAsyncKeyState(0x01) } & (0x8000u16 as i16)) != 0;
+                if lbtn_down {
+                    drag_btn_released_since = None;
+                    if !last_inside {
+                        last_inside = true;
+                        let _ = window.set_ignore_cursor_events(false);
+                    }
+                    continue;
+                } else {
+                    let now = now_epoch_ms();
+                    let since = *drag_btn_released_since.get_or_insert(now);
+                    if now.saturating_sub(since) > 400 {
+                        drag_btn_released_since = None;
+                        if let Ok(mut b) = bounds.lock() {
+                            b.dragging = false;
+                            b.drag_updated_ms = 0;
+                        }
+                    } else {
+                        if !last_inside {
+                            last_inside = true;
+                            let _ = window.set_ignore_cursor_events(false);
+                        }
+                        continue;
+                    }
                 }
-                continue;
+            } else {
+                drag_btn_released_since = None;
             }
 
             // Exact screen hitbox of the island + subtle 8px forgiving entry halo
@@ -851,12 +903,16 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
 
                     let next_open = !was_open;
-                    state.tray_menu_open.store(next_open, Ordering::Relaxed);
-                    if !next_open {
+                    if next_open {
+                        state.tray_menu_acked.store(false, Ordering::Relaxed);
+                        state.tray_opened_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    } else {
+                        state.tray_menu_acked.store(false, Ordering::Relaxed);
                         state
                             .tray_last_closed_ms
                             .store(now_epoch_ms(), Ordering::Relaxed);
                     }
+                    state.tray_menu_open.store(next_open, Ordering::Relaxed);
 
                     // Lock-free coordinate conversion (zero blocking outer_position/scale_factor calls!)
                     let (pos_x, pos_y, scale) = state.geom.load();
@@ -875,10 +931,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         },
                     );
 
-                    if next_open {
-                        if let Some(win) = app.get_webview_window("main") {
+                    if let Some(win) = app.get_webview_window("main") {
+                        if next_open {
                             let _ = win.set_ignore_cursor_events(false);
                             let _ = win.set_focus();
+                        } else {
+                            let _ = win.set_ignore_cursor_events(true);
                         }
                     }
                 }
@@ -978,9 +1036,12 @@ pub fn run() {
                 width: 300.0,
                 height: 48.0,
                 dragging: false,
+                drag_updated_ms: 0,
             }));
             let geom = Arc::new(OverlayGeom::new());
             let tray_menu_open = Arc::new(AtomicBool::new(false));
+            let tray_menu_acked = Arc::new(AtomicBool::new(false));
+            let tray_opened_ms = Arc::new(AtomicU64::new(0));
             let tray_last_closed_ms = Arc::new(AtomicU64::new(0));
             let island_visible = Arc::new(AtomicBool::new(true));
 
@@ -992,6 +1053,8 @@ pub fn run() {
             let geom_for_poller = Arc::clone(&geom);
             let geom_for_events = Arc::clone(&geom);
             let tray_for_poller = Arc::clone(&tray_menu_open);
+            let tray_acked_for_poller = Arc::clone(&tray_menu_acked);
+            let tray_opened_for_poller = Arc::clone(&tray_opened_ms);
             let vis_for_poller = Arc::clone(&island_visible);
             app.manage(AppState {
                 smtc,
@@ -1000,6 +1063,8 @@ pub fn run() {
                 bounds,
                 geom: Arc::clone(&geom),
                 tray_menu_open,
+                tray_menu_acked,
+                tray_opened_ms,
                 tray_last_closed_ms,
                 island_visible,
             });
@@ -1020,6 +1085,8 @@ pub fn run() {
                     bounds_for_poller,
                     geom_for_poller,
                     tray_for_poller,
+                    tray_acked_for_poller,
+                    tray_opened_for_poller,
                     vis_for_poller,
                 );
             }

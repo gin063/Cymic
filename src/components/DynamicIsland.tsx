@@ -3154,6 +3154,25 @@ export function DynamicIsland({
     });
   };
 
+  const normLabel = (s?: string | null) => (s ?? "").trim().toLowerCase();
+  const primaryMediaArtist = normLabel(media.artist.split(/[,&/]|feat\.|ft\./i)[0]);
+
+  const isShowingCurrentArtist =
+    sidePanel === "artist" &&
+    (artistDetail
+      ? media.artistId
+        ? artistDetail.id === media.artistId
+        : normLabel(artistDetail.name) === primaryMediaArtist
+      : artistLoading && navStack.length === 0);
+
+  const isShowingCurrentAlbum =
+    sidePanel === "album" &&
+    (albumDetail
+      ? media.albumId
+        ? albumDetail.id === media.albumId
+        : normLabel(albumDetail.name) === normLabel(media.album)
+      : albumLoading && navStack.length === 0);
+
   const openPosterSide = (
     target: SidePanelMode,
     albumIdOverride?: string,
@@ -3173,31 +3192,37 @@ export function DynamicIsland({
     }
     setPosterMode(true);
     setDrawer("none");
-    setSidePanel((cur) => {
-      const forceOpen = Boolean(albumIdOverride || artistIdOverride || preservePendingTrack);
-      const next = cur === target && !forceOpen ? "none" : target;
-      if (next === "queue") {
-        if (queueTab === "recent") {
-          onLoadRecentlyPlayed(recentTracks.length > 0);
-        } else {
-          onRefreshQueue(queue.length > 0);
-        }
-      } else if (next === "lyrics" && lyrics.lines.length === 0 && !lyrics.loading && !lyrics.instrumental) {
-        onRefreshLyrics();
-      } else if (next === "playlists") {
-        onClearPlaylistDetail();
-        onLoadPlaylists(playlists.length > 0);
-      } else if (next === "devices") {
-        onLoadDevices();
-      } else if (next === "add_playlist") {
-        onLoadPlaylists(playlists.length > 0);
-      } else if (next === "artist") {
-        onLoadArtistDetail(artistIdOverride, artistNameOverride);
-      } else if (next === "album") {
-        onLoadAlbumDetail(albumIdOverride);
+    const forceOpen = Boolean(albumIdOverride || artistIdOverride || preservePendingTrack);
+    const shouldToggleClose =
+      !forceOpen &&
+      sidePanel === target &&
+      (target === "artist"
+        ? isShowingCurrentArtist
+        : target === "album"
+          ? isShowingCurrentAlbum
+          : true);
+    const next = shouldToggleClose ? "none" : target;
+    setSidePanel(next);
+    if (next === "queue") {
+      if (queueTab === "recent") {
+        onLoadRecentlyPlayed(recentTracks.length > 0);
+      } else {
+        onRefreshQueue(queue.length > 0);
       }
-      return next;
-    });
+    } else if (next === "lyrics" && lyrics.lines.length === 0 && !lyrics.loading && !lyrics.instrumental) {
+      onRefreshLyrics();
+    } else if (next === "playlists") {
+      onClearPlaylistDetail();
+      onLoadPlaylists(playlists.length > 0);
+    } else if (next === "devices") {
+      onLoadDevices();
+    } else if (next === "add_playlist") {
+      onLoadPlaylists(playlists.length > 0);
+    } else if (next === "artist") {
+      onLoadArtistDetail(artistIdOverride, artistNameOverride);
+    } else if (next === "album") {
+      onLoadAlbumDetail(albumIdOverride);
+    }
   };
 
   const openTrackMenu = (
@@ -4112,33 +4137,50 @@ export function DynamicIsland({
             </div>
 
             <div className={`gpu-search-list-wrap ${playlistSearchOpen ? "is-shifted" : ""}`}>
-              <SmoothScrollArea className="queue-scroll">
-                {playlistDetailLoading ? (
-                  <div className="drawer-empty">{t("loadingTracks", locale)}</div>
-                ) : playlistDetail.tracks.length === 0 ? (
-                  <div className="drawer-empty">
-                    {playlistDetail.id.startsWith("37i9d")
-                      ? t("editorialTracksHint", locale)
-                      : t("emptyPlaylistTracks", locale)}
-                  </div>
-                ) : filteredTracks.length === 0 ? (
-                  <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
-                ) : (
-                  <PlaylistDetailTrackList
-                    tracks={filteredTracks}
-                    playlistId={playlistDetail.id}
-                    playlistUri={playlistDetail.uri}
-                    activeMenuTrackId={
-                      trackMenu && trackMenu.playlistId === playlistDetail.id
-                        ? trackMenu.trackId
-                        : null
+              <div className="panel-dissolve-stage">
+                <AnimatePresence mode="sync" initial={false}>
+                  <motion.div
+                    key={
+                      playlistSearchOpen && playlistSearchQuery.trim().length > 0
+                        ? "pl-search-results"
+                        : "pl-track-list"
                     }
-                    localTag={t("localTag", locale)}
-                    onPlayTrack={stablePlayPlaylistTrack}
-                    onOpenMenu={stableOpenTrackMenu}
-                  />
-                )}
-              </SmoothScrollArea>
+                    className="panel-dissolve-layer"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={PANEL_DISSOLVE_TRANSITION}
+                  >
+                    <SmoothScrollArea className="queue-scroll">
+                      {playlistDetailLoading ? (
+                        <div className="drawer-empty">{t("loadingTracks", locale)}</div>
+                      ) : playlistDetail.tracks.length === 0 ? (
+                        <div className="drawer-empty">
+                          {playlistDetail.id.startsWith("37i9d")
+                            ? t("editorialTracksHint", locale)
+                            : t("emptyPlaylistTracks", locale)}
+                        </div>
+                      ) : filteredTracks.length === 0 ? (
+                        <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+                      ) : (
+                        <PlaylistDetailTrackList
+                          tracks={filteredTracks}
+                          playlistId={playlistDetail.id}
+                          playlistUri={playlistDetail.uri}
+                          activeMenuTrackId={
+                            trackMenu && trackMenu.playlistId === playlistDetail.id
+                              ? trackMenu.trackId
+                              : null
+                          }
+                          localTag={t("localTag", locale)}
+                          onPlayTrack={stablePlayPlaylistTrack}
+                          onOpenMenu={stableOpenTrackMenu}
+                        />
+                      )}
+                    </SmoothScrollArea>
+                  </motion.div>
+                </AnimatePresence>
+              </div>
             </div>
           </div>
         </>
@@ -4403,7 +4445,17 @@ export function DynamicIsland({
                   : ""
             }`}
           >
-            <SmoothScrollArea className="queue-scroll">
+            <div className="panel-dissolve-stage">
+              <AnimatePresence mode="sync" initial={false}>
+                <motion.div
+                  key={!byokStatus.connected ? "lib-byok" : hasCatalogQuery ? "lib-search" : "lib-home"}
+                  className="panel-dissolve-layer"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={PANEL_DISSOLVE_TRANSITION}
+                >
+                  <SmoothScrollArea className="queue-scroll">
           {!byokStatus.connected ? (
             <div className="byok-card">
               <div className="byok-desc">{t("connectInPlaylistsHint", locale)}</div>
@@ -4808,7 +4860,10 @@ export function DynamicIsland({
               )}
             </div>
           )}
-            </SmoothScrollArea>
+                  </SmoothScrollArea>
+                </motion.div>
+              </AnimatePresence>
+            </div>
           </div>
         </div>
       </>
@@ -5695,7 +5750,7 @@ export function DynamicIsland({
                         />
                         <HoverGlideText
                           text={media.artist}
-                          className={`poster-artist-link ${sidePanel === "artist" ? "is-active" : ""}`}
+                          className={`poster-artist-link ${isShowingCurrentArtist ? "is-active" : ""}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             openPosterSide("artist");
@@ -5704,7 +5759,7 @@ export function DynamicIsland({
                         {media.album && (
                           <HoverGlideText
                             text={media.album}
-                            className={`poster-album-link ${sidePanel === "album" ? "is-active" : ""}`}
+                            className={`poster-album-link ${isShowingCurrentAlbum ? "is-active" : ""}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               openPosterSide("album");

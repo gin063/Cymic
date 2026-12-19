@@ -1,5 +1,45 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.0 正式版里程碑发布
+
+### 做了什么
+- **全仓库版本升级至 `v1.0.0`**：同步 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`installer/Cargo.toml`、`installer/build.rs`、`installer/ui/index.html`、`vite.config.ts`、`src-tauri/src/lyrics.rs`、`README.md`、`docs/USER_GUIDE.md`、`docs/DESIGN_SYSTEM.md`；托盘右键菜单与安装向导左下角同步展示 `v1.0.0`，Windows 应用列表 `DisplayVersion` 同步写入 `1.0.0`。
+- 整合 V0.7.43（搜索清空回退交叉溶解、歌手/专辑加载态竞态修复与文案优化）与 V0.7.44（全屏透明窗 900ms 托盘 ACK 看门狗 + 拖拽物理左键自愈 + React `AppErrorBoundary` 自愈 + 播放区歌手/专辑智能切换）。
+
+### 当前状态
+- `npm run build` 与 `cargo test --lib` 全部通过，发布 `v1.0.0`。
+
+---
+
+## 2026-12-20 — V0.7.44 全屏透明窗防死锁双层看门狗 + React 崩溃自愈 + 播放区歌手/专辑智能切换
+
+### 做了什么
+- **根治全屏透明覆盖窗「浮岛消失 + 锁死桌面鼠标」隐患（[lib.rs](src-tauri/src/lib.rs) + [App.tsx](src/App.tsx) + [main.tsx](src/main.tsx)）**：
+  - **Rust 侧 900ms 托盘 ACK 看门狗**：新增 `tray_menu_acked` + `tray_opened_ms`，前端收到 `app://tray-menu (open: true)` 立刻回发 ACK；若 WebView2 白屏/崩溃超过 900ms 未应答，20ms 轮询线程自动复位 `tray_menu_open = false` 并强制恢复鼠标穿透；右键二次点击托盘关闭时同步立即恢复穿透。
+  - **Rust 侧拖拽死人开关**：轮询检测物理鼠标左键 `GetAsyncKeyState(VK_LBUTTON)`，若 `dragging == true` 但物理左键已松开超过 400ms，自动清除卡死拖拽态并恢复穿透。
+  - **前端 `AppErrorBoundary` 自愈护栏**：任何 React 渲染异常（含开发态 HMR 增删 Hook 错位）第一时间调用 Tauri 释放鼠标穿透、关闭托盘/拖拽状态，并在 4 秒防循环冷却下自动重载恢复浮岛。
+- **播放界面歌手名 / 专辑名智能判定（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 点击播放区歌手名/专辑名时，仅当右侧当前展示的**正好是正在播放歌曲的歌手/专辑**才收起侧栏；若右侧为其他歌手/专辑或空态，直接交叉溶解切换至当前歌曲的歌手/专辑并清空旧返回栈；`.is-active` 亮白高亮同步对齐。
+
+### 当前状态
+- `npm run build`（0 报错）与 `cargo test --lib`（2 passed / 0 failed）全部通过；已终止卡死的旧 debug `cymic.exe` 进程。
+
+---
+
+## 2026-12-20 — V0.7.43 搜索清空回退交叉溶解 + 修复歌手/专辑加载态误显「暂无信息」
+
+### 做了什么
+- **搜索结果 ↔ 曲库/歌单双态交叉溶解（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 为曲库搜索（`lib-search <-> lib-home`）与歌单内搜索（`pl-search-results <-> pl-track-list`）的列表视图补齐 `.panel-dissolve-stage` + `AnimatePresence mode="sync"`（`380ms` 全局 S 曲线交叉溶解）；按 `×` 或 `Esc` 清空搜索词回到原曲库/歌单时不再瞬间硬切，搜索输入过程中同 key 零闪烁。
+- **根治歌手/专辑加载时误显「暂无信息」的竞态 Bug + 文案优化（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [src/i18n/index.ts](src/i18n/index.ts)）**：
+  - 根因：`openPosterSide` 在 `setSidePanel` updater 内部调用加载器，叠加 `mediaBridge.ts` 中重复请求提前 `return` 仍落入 `finally` 将 `artistLoading/albumLoading` 误清为 `false`，导致网络拉取期间界面提前显示「暂无歌手/专辑信息」。
+  - 修复：将副作用移出 `setSidePanel` updater；缓存未命中时同步置空旧详情并立即置 `loading = true`，新增请求序号 `artistReqSeqRef` / `albumReqSeqRef` 与 `skippedForInFlight` 保护；加载中文案优化为「正在加载歌手信息... / 正在加载专辑信息...」（EN: `Loading artist...` / `Loading album...`），仅真实拉取失败或无数据时才显示「暂无歌手/专辑信息」。
+
+### 当前状态
+- `npm run build` 0 报错通过；第 3 项（播放界面歌手/专辑按钮智能切换 vs 收起）已输出评估待用户确认。
+
+---
+
 ## 2026-12-20 — V0.7.42 禁用非输入控件焦点环与 Tab 键盘焦点漫游
 
 ### 做了什么

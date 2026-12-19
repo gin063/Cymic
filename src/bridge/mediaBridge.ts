@@ -1100,7 +1100,9 @@ export function useMediaBridge(): MediaBridgeApi {
   const albumCacheRef = useRef<Map<string, AlbumDetail>>(new Map());
   const likedCacheRef = useRef<Map<string, { liked: boolean; ts: number }>>(new Map());
   const artistInFlightRef = useRef<string | null>(null);
+  const artistReqSeqRef = useRef(0);
   const albumInFlightRef = useRef<string | null>(null);
+  const albumReqSeqRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -2266,12 +2268,32 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
 
+      const initialArtistId = artistIdOverride || cur.artistId;
+      if (initialArtistId) {
+        const fastCached = lruGet(artistCacheRef.current, initialArtistId);
+        if (fastCached) {
+          artistReqSeqRef.current += 1;
+          setArtistDetail(fastCached);
+          setArtistLoading(false);
+          return;
+        }
+        if (artistInFlightRef.current === initialArtistId) {
+          setArtistLoading(true);
+          return;
+        }
+      }
+
+      const reqSeq = ++artistReqSeqRef.current;
+      setArtistDetail(null);
+      setArtistLoading(true);
+
       (async () => {
+        let acquiredId: string | null = null;
+        let skippedForInFlight = false;
         try {
-          let artistId = artistIdOverride || cur.artistId;
+          let artistId = initialArtistId;
           const nameHint = artistNameOverride || cur.artist;
           if (!artistId) {
-            setArtistLoading(true);
             const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
             if (extra?.artist_id) {
               artistId = extra.artist_id;
@@ -2285,32 +2307,45 @@ export function useMediaBridge(): MediaBridgeApi {
             }
           }
           if (!artistId) {
-            showToast(t("missingArtistIdToast"));
+            if (artistReqSeqRef.current === reqSeq) {
+              showToast(t("missingArtistIdToast"));
+            }
             return;
           }
           const cached = lruGet(artistCacheRef.current, artistId);
           if (cached) {
-            setArtistDetail(cached);
-            setArtistLoading(false);
+            if (artistReqSeqRef.current === reqSeq) {
+              setArtistDetail(cached);
+            }
             return;
           }
-          if (artistInFlightRef.current === artistId) return;
+          if (artistInFlightRef.current === artistId) {
+            skippedForInFlight = true;
+            return;
+          }
           artistInFlightRef.current = artistId;
-          setArtistDetail(null);
-          setArtistLoading(true);
+          acquiredId = artistId;
           const detail = await invokeTauri<ArtistDetail>("spotify_get_artist_detail", {
             artistId,
             artistName: nameHint,
           });
           if (detail) {
             lruSet(artistCacheRef.current, artistId, detail, 20);
-            setArtistDetail(detail);
+            if (artistReqSeqRef.current === reqSeq) {
+              setArtistDetail(detail);
+            }
           }
         } catch (e) {
-          showToast(String(e));
+          if (artistReqSeqRef.current === reqSeq) {
+            showToast(String(e));
+          }
         } finally {
-          artistInFlightRef.current = null;
-          setArtistLoading(false);
+          if (acquiredId && artistInFlightRef.current === acquiredId) {
+            artistInFlightRef.current = null;
+          }
+          if (!skippedForInFlight && artistReqSeqRef.current === reqSeq) {
+            setArtistLoading(false);
+          }
         }
       })();
     },
@@ -2347,11 +2382,31 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
 
+      const initialAlbumId = albumIdOverride || cur.albumId;
+      if (initialAlbumId) {
+        const fastCached = lruGet(albumCacheRef.current, initialAlbumId);
+        if (fastCached) {
+          albumReqSeqRef.current += 1;
+          setAlbumDetail(fastCached);
+          setAlbumLoading(false);
+          return;
+        }
+        if (albumInFlightRef.current === initialAlbumId) {
+          setAlbumLoading(true);
+          return;
+        }
+      }
+
+      const reqSeq = ++albumReqSeqRef.current;
+      setAlbumDetail(null);
+      setAlbumLoading(true);
+
       (async () => {
+        let acquiredId: string | null = null;
+        let skippedForInFlight = false;
         try {
-          let albumId = albumIdOverride || cur.albumId;
+          let albumId = initialAlbumId;
           if (!albumId) {
-            setAlbumLoading(true);
             const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
             if (extra?.album_id) {
               albumId = extra.album_id;
@@ -2365,31 +2420,44 @@ export function useMediaBridge(): MediaBridgeApi {
             }
           }
           if (!albumId) {
-            showToast("未获取到当前专辑 ID");
+            if (albumReqSeqRef.current === reqSeq) {
+              showToast(t("missingAlbumIdToast"));
+            }
             return;
           }
           const cached = lruGet(albumCacheRef.current, albumId);
           if (cached) {
-            setAlbumDetail(cached);
-            setAlbumLoading(false);
+            if (albumReqSeqRef.current === reqSeq) {
+              setAlbumDetail(cached);
+            }
             return;
           }
-          if (albumInFlightRef.current === albumId) return;
+          if (albumInFlightRef.current === albumId) {
+            skippedForInFlight = true;
+            return;
+          }
           albumInFlightRef.current = albumId;
-          setAlbumDetail(null);
-          setAlbumLoading(true);
+          acquiredId = albumId;
           const detail = await invokeTauri<AlbumDetail>("spotify_get_album_detail", {
             albumId,
           });
           if (detail) {
             lruSet(albumCacheRef.current, albumId, detail, 20);
-            setAlbumDetail(detail);
+            if (albumReqSeqRef.current === reqSeq) {
+              setAlbumDetail(detail);
+            }
           }
         } catch (e) {
-          showToast(String(e));
+          if (albumReqSeqRef.current === reqSeq) {
+            showToast(String(e));
+          }
         } finally {
-          albumInFlightRef.current = null;
-          setAlbumLoading(false);
+          if (acquiredId && albumInFlightRef.current === acquiredId) {
+            albumInFlightRef.current = null;
+          }
+          if (!skippedForInFlight && albumReqSeqRef.current === reqSeq) {
+            setAlbumLoading(false);
+          }
         }
       })();
     },

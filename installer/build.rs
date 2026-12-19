@@ -34,7 +34,7 @@ fn main() {
         .expect("Failed to read src-tauri/tauri.conf.json");
     let conf_json: serde_json::Value =
         serde_json::from_str(&conf_raw).expect("Invalid JSON in tauri.conf.json");
-    let version = conf_json["version"].as_str().unwrap_or("0.1.0");
+    let version = conf_json["version"].as_str().unwrap_or("1.0.0");
     let product_name = conf_json["productName"].as_str().unwrap_or("Cymic");
 
     println!("cargo:rustc-env=CYMIC_VERSION={version}");

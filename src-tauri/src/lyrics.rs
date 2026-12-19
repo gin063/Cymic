@@ -110,7 +110,7 @@ pub struct LyricsCache {
 impl LyricsCache {
     pub fn new(config_dir: Option<PathBuf>) -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("Cymic/0.1.0 (desktop acoustic companion)")
+            .user_agent("Cymic/1.0.0 (desktop acoustic companion)")
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_default();

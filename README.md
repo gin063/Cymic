@@ -23,10 +23,10 @@
 
 ## 下载与运行（Windows 10 / 11 x64）
 
-前往本仓库 **[Releases](../../releases)** 下载 `v0.1.0` 产物：
+前往本仓库 **[Releases](../../releases)** 下载 `v1.0.0` 产物：
 
-- **安装版（推荐）**：`Cymic_0.1.0_x64-setup.exe`（定制无边框黑曜石 WebView2 安装器，支持自定义目录、桌面/开始菜单快捷方式、系统标准应用卸载）
-- **便携版（免安装）**：`Cymic_0.1.0_x64_portable.exe`（双击即跑，不写注册表，适合试玩或放 U 盘）
+- **安装版（推荐）**：`Cymic_1.0.0_x64-setup.exe`（定制无边框黑曜石 WebView2 安装器，支持自定义目录、桌面/开始菜单快捷方式、系统标准应用卸载）
+- **便携版（免安装）**：`Cymic_1.0.0_x64_portable.exe`（双击即跑，不写注册表，适合试玩或放 U 盘）
 
 > 首次运行需系统具备 Microsoft Edge WebView2 Runtime（Windows 11 默认内置，Windows 10 若缺失可按系统提示自动安装）。
 
