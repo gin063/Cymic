@@ -210,6 +210,7 @@ interface ExtractedCoverPalette {
   palette: [string, string, string];
   spectrumGradient: SpectrumGradientSpec;
   coverCorners: CoverCornerContrast;
+  coverFitScale: number;
 }
 
 /**
@@ -455,6 +456,62 @@ async function extractPaletteFromImage(
         // - Top-left Cymic logo: left 11..30px, top 10..29px -> x: 2..7, y: 2..7
         // - Top-right Pin/Minimize: right 10..56px, top 10..29px -> x: 52..62, y: 2..7
         // - Bottom-left Small Card badge: left 4..18px, bottom 4..18px -> x: 4..22, y: 42..60
+        // Auto-detect baked-in solid dark/white letterbox strips (common in SMTC thumbnails & CD scans)
+        // on all 4 sides of the 64x64 cover so `.poster-hero-img` always fills edge-to-edge cleanly.
+        const isUniformBorderStrip = (isCol: boolean, idx: number): boolean => {
+          let sumL = 0;
+          let sumL2 = 0;
+          let sumR = 0;
+          let sumG = 0;
+          let sumB = 0;
+          let count = 0;
+          for (let k = 6; k < SIZE - 6; k++) {
+            const px = isCol ? idx : k;
+            const py = isCol ? k : idx;
+            const p = (py * SIZE + px) * 4;
+            const r = data[p];
+            const g = data[p + 1];
+            const b = data[p + 2];
+            const l = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+            sumL += l;
+            sumL2 += l * l;
+            sumR += r;
+            sumG += g;
+            sumB += b;
+            count++;
+          }
+          if (count === 0) return false;
+          const meanL = sumL / count;
+          const variance = Math.max(0, sumL2 / count - meanL * meanL);
+          const stdL = Math.sqrt(variance);
+          const avgR = sumR / count;
+          const avgG = sumG / count;
+          const avgB = sumB / count;
+          const maxC = Math.max(avgR, avgG, avgB);
+          const minC = Math.min(avgR, avgG, avgB);
+          const isNearNeutral = maxC - minC < 16;
+          // Near-black or near-white uniform strip with ultra-low luminance variance
+          return isNearNeutral && stdL < 0.032 && (meanL < 0.095 || meanL > 0.945);
+        };
+        const MAX_STRIP = 8; // up to 12.5% per edge
+        let leftStrip = 0;
+        while (leftStrip < MAX_STRIP && isUniformBorderStrip(true, leftStrip)) leftStrip++;
+        let rightStrip = 0;
+        while (rightStrip < MAX_STRIP && isUniformBorderStrip(true, SIZE - 1 - rightStrip)) rightStrip++;
+        let topStrip = 0;
+        while (topStrip < MAX_STRIP && isUniformBorderStrip(false, topStrip)) topStrip++;
+        let bottomStrip = 0;
+        while (bottomStrip < MAX_STRIP && isUniformBorderStrip(false, SIZE - 1 - bottomStrip)) bottomStrip++;
+        // Only treat as letterbox if opposite edges both show border strips (avoids cropping intentional dark sky/bottom)
+        const horizStrip = leftStrip > 0 && rightStrip > 0 ? Math.max(leftStrip, rightStrip) : 0;
+        const vertStrip = topStrip > 0 && bottomStrip > 0 ? Math.max(topStrip, bottomStrip) : 0;
+        const maxBorderPx = Math.max(horizStrip, vertStrip);
+        // Baseline 1.025 eliminates 1-3px SMTC edge bleed & subpixel zoom seams; scales up cleanly for wider bars
+        const coverFitScale =
+          maxBorderPx > 0
+            ? Math.min(1.24, Math.max(1.025, 1 / Math.max(0.76, 1 - (2 * (maxBorderPx + 0.6)) / SIZE)))
+            : 1.025;
+
         const coverCorners: CoverCornerContrast = {
           topLeft: pickAdaptiveCornerInk(1, 1, 9, 9),
           topRight: pickAdaptiveCornerInk(49, 1, 63, 9),
@@ -618,6 +675,7 @@ async function extractPaletteFromImage(
                 isDual: false,
               },
               coverCorners,
+              coverFitScale,
             });
           }
 
@@ -626,6 +684,7 @@ async function extractPaletteFromImage(
             palette: mono,
             spectrumGradient: { left: mono[0], right: mono[2], split: 0.5, isDual: false },
             coverCorners,
+            coverFitScale,
           });
         }
 
@@ -664,6 +723,7 @@ async function extractPaletteFromImage(
             palette: mono,
             spectrumGradient: { left: mono[0], right: mono[2], split: 0.5, isDual: false },
             coverCorners,
+            coverFitScale,
           });
         }
 
@@ -699,6 +759,7 @@ async function extractPaletteFromImage(
               isDual: true,
             },
             coverCorners,
+            coverFitScale,
           });
         } else {
           // Single dominant hue (or restrained low-sat cover like The Fame): cohesive bright -> deep tonal sweep
@@ -726,6 +787,7 @@ async function extractPaletteFromImage(
               isDual: false,
             },
             coverCorners,
+            coverFitScale,
           });
         }
       } catch {
@@ -843,8 +905,21 @@ export interface MediaBridgeApi {
   playQueueTrack: (index: number) => void;
   loadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
   loadAlbumDetail: (albumIdOverride?: string) => void;
-  loadPlaylists: (silent?: boolean) => void;
-  loadPlaylistDetail: (playlistId: string) => void;
+  loadAlbumByTrackId: (trackId: string) => void;
+  loadPlaylists: (silent?: boolean, force?: boolean) => void;
+  loadPlaylistDetail: (
+    playlistId: string,
+    fallbackMeta?: { name?: string; cover_url?: string },
+    force?: boolean
+  ) => void;
+  followPlaylist: (playlistId: string) => Promise<boolean>;
+  unfollowPlaylist: (playlistId: string) => Promise<boolean>;
+  updatePlaylist: (
+    playlistId: string,
+    name: string,
+    description: string,
+    isPublic: boolean
+  ) => Promise<boolean>;
   clearPlaylistDetail: () => void;
   loadDevices: () => void;
   transferDevice: (deviceId: string, deviceName: string) => void;
@@ -873,6 +948,7 @@ export interface MediaBridgeApi {
   disconnectByok: () => Promise<void>;
   selectDemoTrack: (index: number) => void;
   syncIslandBounds: (left: number, top: number, width: number, height: number) => void;
+  showToast: (msg: string) => void;
   clearToast: () => void;
 }
 
@@ -1018,8 +1094,13 @@ export function useMediaBridge(): MediaBridgeApi {
   const extraSyncTimersRef = useRef<number[]>([]);
   const playlistCacheRef = useRef<Map<string, PlaylistDetail>>(new Map());
   const playlistLoadSeqRef = useRef<number>(0);
+  const playlistsInFlightRef = useRef(false);
+  const playlistsLastFetchRef = useRef(0);
   const artistCacheRef = useRef<Map<string, ArtistDetail>>(new Map());
   const albumCacheRef = useRef<Map<string, AlbumDetail>>(new Map());
+  const likedCacheRef = useRef<Map<string, { liked: boolean; ts: number }>>(new Map());
+  const artistInFlightRef = useRef<string | null>(null);
+  const albumInFlightRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1332,6 +1413,7 @@ export function useMediaBridge(): MediaBridgeApi {
                 palette: extracted.palette,
                 spectrumGradient: extracted.spectrumGradient,
                 coverCorners: extracted.coverCorners,
+                coverFitScale: extracted.coverFitScale,
               }));
             }
           });
@@ -2212,6 +2294,8 @@ export function useMediaBridge(): MediaBridgeApi {
             setArtistLoading(false);
             return;
           }
+          if (artistInFlightRef.current === artistId) return;
+          artistInFlightRef.current = artistId;
           setArtistDetail(null);
           setArtistLoading(true);
           const detail = await invokeTauri<ArtistDetail>("spotify_get_artist_detail", {
@@ -2225,6 +2309,7 @@ export function useMediaBridge(): MediaBridgeApi {
         } catch (e) {
           showToast(String(e));
         } finally {
+          artistInFlightRef.current = null;
           setArtistLoading(false);
         }
       })();
@@ -2289,6 +2374,8 @@ export function useMediaBridge(): MediaBridgeApi {
             setAlbumLoading(false);
             return;
           }
+          if (albumInFlightRef.current === albumId) return;
+          albumInFlightRef.current = albumId;
           setAlbumDetail(null);
           setAlbumLoading(true);
           const detail = await invokeTauri<AlbumDetail>("spotify_get_album_detail", {
@@ -2301,6 +2388,7 @@ export function useMediaBridge(): MediaBridgeApi {
         } catch (e) {
           showToast(String(e));
         } finally {
+          albumInFlightRef.current = null;
           setAlbumLoading(false);
         }
       })();
@@ -2378,7 +2466,7 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const loadPlaylists = useCallback(
-    (silent = false) => {
+    (silent = false, force = false) => {
       if (!isTauri) {
         setPlaylists([
           {
@@ -2404,14 +2492,28 @@ export function useMediaBridge(): MediaBridgeApi {
         showToast(t("needByokPlaylistsToast"));
         return;
       }
-      const showSpinner = !silent && playlistsRef.current.length === 0;
+      if (playlistsInFlightRef.current) return;
+      const now = Date.now();
+      // Keep cached playlists for 5 min on routine drawer open/close to protect Dev Mode quota;
+      // user can click the manual Refresh button (`force = true`) anytime to sync desktop/web edits.
+      if (!force && playlistsRef.current.length > 0 && now - playlistsLastFetchRef.current < 300000) {
+        return;
+      }
+      playlistsInFlightRef.current = true;
+      const showSpinner = force || (!silent && playlistsRef.current.length === 0);
       if (showSpinner) setPlaylistsLoading(true);
       void invokeTauri<PlaylistItem[]>("spotify_get_playlists")
         .then((list) => {
-          if (list) setPlaylists(list);
+          if (list) {
+            setPlaylists(list);
+            playlistsLastFetchRef.current = Date.now();
+          }
         })
-        .catch((e) => showToast(String(e)))
+        .catch((e) => {
+          if (!silent || force) showToast(String(e));
+        })
         .finally(() => {
+          playlistsInFlightRef.current = false;
           if (showSpinner) setPlaylistsLoading(false);
         });
     },
@@ -2419,47 +2521,60 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const loadPlaylistDetail = useCallback(
-    (playlistId: string) => {
+    (
+      playlistId: string,
+      fallbackMeta?: { name?: string; cover_url?: string },
+      force = false
+    ) => {
       const seq = ++playlistLoadSeqRef.current;
 
       if (!isTauri) {
         setPlaylistDetail({
           id: playlistId,
           uri: `spotify:playlist:${playlistId}`,
-          name: "Late Night Synthwave",
+          name: fallbackMeta?.name || "Late Night Synthwave",
           owner: "Levi",
-          cover_url: DEMO_TRACKS[0].coverUrl,
-          tracks: DEMO_TRACKS.map((d) => ({
-            id: d.id,
-            uri: `spotify:track:${d.id}`,
-            title: d.title,
-            artist: d.artist,
-            album: d.album,
-            cover_url: d.coverUrl,
-            duration_sec: d.durationSec,
-          })),
+          cover_url: fallbackMeta?.cover_url || DEMO_TRACKS[0].coverUrl,
+          tracks: playlistId.startsWith("37i9d")
+            ? []
+            : DEMO_TRACKS.map((d) => ({
+                id: d.id,
+                uri: `spotify:track:${d.id}`,
+                title: d.title,
+                artist: d.artist,
+                album: d.album,
+                cover_url: d.coverUrl,
+                duration_sec: d.durationSec,
+              })),
         });
         return;
       }
 
       const meta = playlistsRef.current.find((p) => p.id === playlistId);
-      const cached = lruGet(playlistCacheRef.current, playlistId);
+      if (force) {
+        playlistCacheRef.current.delete(playlistId);
+      }
+      const cached = force ? undefined : lruGet(playlistCacheRef.current, playlistId);
+      const resolvedName = fallbackMeta?.name || meta?.name || "歌单";
+      const resolvedCover = fallbackMeta?.cover_url || meta?.cover_url || "";
 
-      // 1. 0ms instant navigation into detail view (cached tracks immediately, or lightweight shell)
+      // 1. 0ms instant navigation into detail view — if cached and not forced, skip redundant API
+      //    refetch to protect Dev Mode 429 quota (manual Refresh button passes `force = true`).
       if (cached) {
         setPlaylistDetail(cached);
         setPlaylistDetailLoading(false);
-      } else {
-        setPlaylistDetail({
-          id: playlistId,
-          uri: meta?.uri || `spotify:playlist:${playlistId}`,
-          name: meta?.name || "歌单",
-          owner: meta?.owner || "",
-          cover_url: meta?.cover_url || "",
-          tracks: [],
-        });
-        setPlaylistDetailLoading(true);
+        return;
       }
+
+      setPlaylistDetail({
+        id: playlistId,
+        uri: meta?.uri || `spotify:playlist:${playlistId}`,
+        name: resolvedName,
+        owner: meta?.owner || "",
+        cover_url: resolvedCover,
+        tracks: [],
+      });
+      setPlaylistDetailLoading(true);
 
       let fullResolved = false;
 
@@ -2488,15 +2603,67 @@ export function useMediaBridge(): MediaBridgeApi {
           });
       }
 
-      // 3. Full concurrent fetch + cache update
+      // 3. Full concurrent fetch (or official public Embed fetch for 37i9d... playlists) + cache update
       void invokeTauri<PlaylistDetail>("spotify_get_playlist_detail", { playlistId })
-        .then((detail) => {
+        .then((rawDetail) => {
           fullResolved = true;
-          if (!detail) return;
+          if (!rawDetail) return;
+          const detail: PlaylistDetail = {
+            ...rawDetail,
+            name:
+              rawDetail.name && rawDetail.name !== "Spotify 歌单"
+                ? rawDetail.name
+                : resolvedName,
+            cover_url: rawDetail.cover_url || resolvedCover,
+          };
           lruSet(playlistCacheRef.current, playlistId, detail, 12);
           if (seq === playlistLoadSeqRef.current) {
             setPlaylistDetail(detail);
             setPlaylistDetailLoading(false);
+          }
+
+          // 4. Zero-Web-API-quota progressive enrichment for public Embed playlists (`37i9d...`):
+          //    Resolves individual track album covers & primary artist_id via Spotify's public Embed CDN
+          const needEnrichIds = detail.tracks
+            .filter((tr) => tr.id && (!tr.artist_id || tr.cover_url === detail.cover_url))
+            .map((tr) => tr.id);
+          if (needEnrichIds.length > 0) {
+            void (async () => {
+              const CHUNK = 24;
+              for (let offset = 0; offset < needEnrichIds.length; offset += CHUNK) {
+                if (seq !== playlistLoadSeqRef.current) break;
+                const batch = needEnrichIds.slice(offset, offset + CHUNK);
+                const enriched = await invokeTauri<
+                  Array<{ id: string; cover_url: string; artist_id: string }>
+                >("spotify_enrich_embed_tracks", { trackIds: batch }).catch(() => null);
+                if (!enriched || enriched.length === 0) continue;
+                const byId = new Map(enriched.map((x) => [x.id, x]));
+                const patchTracks = (tracks: QueueTrackItem[]) =>
+                  tracks.map((tr) => {
+                    const hit = tr.id ? byId.get(tr.id) : undefined;
+                    if (!hit) return tr;
+                    return {
+                      ...tr,
+                      cover_url: hit.cover_url || tr.cover_url,
+                      artist_id: hit.artist_id || tr.artist_id,
+                    };
+                  });
+                const cachedPl = playlistCacheRef.current.get(playlistId);
+                if (cachedPl) {
+                  playlistCacheRef.current.set(playlistId, {
+                    ...cachedPl,
+                    tracks: patchTracks(cachedPl.tracks),
+                  });
+                }
+                if (seq === playlistLoadSeqRef.current) {
+                  setPlaylistDetail((prev) =>
+                    prev && prev.id === playlistId
+                      ? { ...prev, tracks: patchTracks(prev.tracks) }
+                      : prev
+                  );
+                }
+              }
+            })();
           }
         })
         .catch((e) => {
@@ -2515,6 +2682,146 @@ export function useMediaBridge(): MediaBridgeApi {
     setPlaylistDetail(null);
     setPlaylistDetailLoading(false);
   }, []);
+
+  const followPlaylist = useCallback(
+    async (playlistId: string): Promise<boolean> => {
+      if (!isTauri) {
+        showToast(t("savedToLibraryToast"));
+        return true;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokPlaylistsToast"));
+        return false;
+      }
+      try {
+        await invokeTauri("spotify_follow_playlist", { playlistId });
+        showToast(t("savedToLibraryToast"));
+        window.setTimeout(() => void loadPlaylists(true, true), 500);
+        return true;
+      } catch (e) {
+        showToast(String(e));
+        return false;
+      }
+    },
+    [isTauri, invokeTauri, showToast, loadPlaylists]
+  );
+
+  const unfollowPlaylist = useCallback(
+    async (playlistId: string): Promise<boolean> => {
+      if (!playlistId || playlistId === "__liked__") return false;
+      if (!isTauri) {
+        setPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
+        showToast(t("playlistRemovedFromLibraryToast"));
+        return true;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokPlaylistsToast"));
+        return false;
+      }
+      try {
+        await invokeTauri("spotify_unfollow_playlist", { playlistId });
+        setPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
+        setPlaylistDetail((prev) => (prev && prev.id === playlistId ? null : prev));
+        playlistCacheRef.current.delete(playlistId);
+        showToast(t("playlistRemovedFromLibraryToast"));
+        return true;
+      } catch (e) {
+        showToast(String(e));
+        return false;
+      }
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const updatePlaylist = useCallback(
+    async (
+      playlistId: string,
+      name: string,
+      description: string,
+      isPublic: boolean
+    ): Promise<boolean> => {
+      const cleanName = name.trim();
+      if (!playlistId || playlistId === "__liked__") return false;
+      if (!cleanName) {
+        showToast(t("enterPlaylistNameToast"));
+        return false;
+      }
+      const cleanDesc = description.trim();
+      if (!isTauri) {
+        setPlaylists((prev) =>
+          prev.map((p) =>
+            p.id === playlistId
+              ? { ...p, name: cleanName, description: cleanDesc, is_public: isPublic }
+              : p
+          )
+        );
+        showToast(t("playlistUpdatedToast"));
+        return true;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokPlaylistsToast"));
+        return false;
+      }
+      try {
+        await invokeTauri("spotify_update_playlist", {
+          playlistId,
+          name: cleanName,
+          description: cleanDesc,
+          isPublic,
+        });
+        setPlaylists((prev) =>
+          prev.map((p) =>
+            p.id === playlistId
+              ? { ...p, name: cleanName, description: cleanDesc, is_public: isPublic }
+              : p
+          )
+        );
+        setPlaylistDetail((prev) =>
+          prev && prev.id === playlistId ? { ...prev, name: cleanName } : prev
+        );
+        const cached = playlistCacheRef.current.get(playlistId);
+        if (cached) {
+          playlistCacheRef.current.set(playlistId, { ...cached, name: cleanName });
+        }
+        showToast(t("playlistUpdatedToast"));
+        return true;
+      } catch (e) {
+        showToast(String(e));
+        return false;
+      }
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  const loadAlbumByTrackId = useCallback(
+    (trackId: string) => {
+      if (!trackId) return;
+      if (!isTauri) {
+        loadAlbumDetail();
+        return;
+      }
+      if (!byokRef.current.connected) {
+        showToast(t("needByokAlbumToast"));
+        return;
+      }
+      setAlbumDetail(null);
+      setAlbumLoading(true);
+      void invokeTauri<string>("spotify_get_track_album_id", { trackId })
+        .then((albumId) => {
+          if (albumId) {
+            loadAlbumDetail(albumId);
+          } else {
+            setAlbumLoading(false);
+            showToast(t("missingAlbumIdToast"));
+          }
+        })
+        .catch((e) => {
+          setAlbumLoading(false);
+          showToast(String(e));
+        });
+    },
+    [isTauri, invokeTauri, loadAlbumDetail, showToast]
+  );
 
   const loadDevices = useCallback(() => {
     if (!isTauri) {
@@ -2601,7 +2908,9 @@ export function useMediaBridge(): MediaBridgeApi {
           if (mediaRef.current.trackId === tid) {
             setMedia((prev) => ({ ...prev, isLiked: true }));
           }
-          showToast(t("likedToast"));
+          showToast(
+            `${t("addedToPlaylistPrefix")}${t("likedSongs")}${t("addedToPlaylistSuffix")}`
+          );
           return true;
         } catch (e) {
           showToast(String(e));
@@ -2666,10 +2975,11 @@ export function useMediaBridge(): MediaBridgeApi {
           const tid = trackUri.startsWith("spotify:track:")
             ? trackUri.slice("spotify:track:".length)
             : trackUri;
+          if (tid) likedCacheRef.current.set(tid, { liked: false, ts: Date.now() });
           if (mediaRef.current.trackId === tid) {
             setMedia((prev) => ({ ...prev, isLiked: false }));
           }
-          showToast(t("unlikedToast"));
+          showToast(t("removedFromPlaylistToast"));
         } else {
           showToast(t("removedFromPlaylistToast"));
         }
@@ -2686,7 +2996,15 @@ export function useMediaBridge(): MediaBridgeApi {
     async (trackId: string, forceFresh = false): Promise<boolean> => {
       if (!trackId) return false;
       if (!forceFresh && mediaRef.current.trackId === trackId) {
-        return Boolean(mediaRef.current.isLiked);
+        const curLiked = Boolean(mediaRef.current.isLiked);
+        likedCacheRef.current.set(trackId, { liked: curLiked, ts: Date.now() });
+        return curLiked;
+      }
+      if (!forceFresh) {
+        const hit = likedCacheRef.current.get(trackId);
+        if (hit && Date.now() - hit.ts < 120000) {
+          return hit.liked;
+        }
       }
       if (!isTauri || !byokRef.current.connected) return false;
       try {
@@ -2694,6 +3012,7 @@ export function useMediaBridge(): MediaBridgeApi {
           trackIds: [trackId],
         });
         const liked = Boolean(res?.[0]);
+        likedCacheRef.current.set(trackId, { liked, ts: Date.now() });
         if (mediaRef.current.trackId === trackId) {
           setMedia((prev) => (prev.isLiked === liked ? prev : { ...prev, isLiked: liked }));
         }
@@ -2743,19 +3062,19 @@ export function useMediaBridge(): MediaBridgeApi {
     ): Promise<string[]> => {
       if (!isTauri || !byokRef.current.connected) return [];
       let uri = (trackUri ?? "").trim();
-      // For currently playing track (`trackUri` omitted), always query live Spotify playback state
-      // first so stale `media.trackUri` from a previous song NEVER produces false negatives!
+      // Fast path: reuse already-synced live `media.trackUri` (0ms vs ~450ms `/v1/me/player` RTT!)
+      // Only fall back to `syncSpotifyExtra()` if current track URI is genuinely missing.
+      if (!uri) {
+        uri = (
+          mediaRef.current.trackUri ||
+          (mediaRef.current.trackId ? `spotify:track:${mediaRef.current.trackId}` : "")
+        ).trim();
+      }
       if (!uri) {
         const extra = await syncSpotifyExtra();
         uri =
           extra?.track_uri ??
           (extra?.track_id ? `spotify:track:${extra.track_id}` : "");
-        if (!uri) {
-          uri = (
-            mediaRef.current.trackUri ||
-            (mediaRef.current.trackId ? `spotify:track:${mediaRef.current.trackId}` : "")
-          ).trim();
-        }
       }
       const title = (trackTitle ?? (!trackUri ? mediaRef.current.title : "")).trim();
       const artist = (trackArtist ?? (!trackUri ? mediaRef.current.artist : "")).trim();
@@ -2781,7 +3100,11 @@ export function useMediaBridge(): MediaBridgeApi {
         if (mediaRef.current.trackId === trackId) {
           setMedia((prev) => ({ ...prev, isLiked: nextLike }));
         }
-        showToast(nextLike ? t("likedToast") : t("unlikedToast"));
+        showToast(
+          nextLike
+            ? `${t("addedToPlaylistPrefix")}${t("likedSongs")}${t("addedToPlaylistSuffix")}`
+            : t("removedFromPlaylistToast")
+        );
         return true;
       }
       if (!byokRef.current.connected) {
@@ -2790,6 +3113,7 @@ export function useMediaBridge(): MediaBridgeApi {
       }
       try {
         await invokeTauri<boolean>("spotify_toggle_like", { trackId, like: nextLike });
+        likedCacheRef.current.set(trackId, { liked: nextLike, ts: Date.now() });
         playlistCacheRef.current.delete("__liked__");
         if (mediaRef.current.trackId === trackId) {
           setMedia((prev) => ({ ...prev, isLiked: nextLike }));
@@ -2801,7 +3125,11 @@ export function useMediaBridge(): MediaBridgeApi {
               : p
           )
         );
-        showToast(nextLike ? t("likedToast") : t("unlikedToast"));
+        showToast(
+          nextLike
+            ? `${t("addedToPlaylistPrefix")}${t("likedSongs")}${t("addedToPlaylistSuffix")}`
+            : t("removedFromPlaylistToast")
+        );
         return true;
       } catch (e) {
         showToast(String(e));
@@ -3084,9 +3412,13 @@ export function useMediaBridge(): MediaBridgeApi {
     playQueueTrack,
     loadArtistDetail,
     loadAlbumDetail,
+    loadAlbumByTrackId,
     loadPlaylists,
     loadPlaylistDetail,
     clearPlaylistDetail,
+    followPlaylist,
+    unfollowPlaylist,
+    updatePlaylist,
     loadDevices,
     transferDevice,
     addCurrentToPlaylist,
@@ -3099,6 +3431,7 @@ export function useMediaBridge(): MediaBridgeApi {
     disconnectByok,
     selectDemoTrack,
     syncIslandBounds,
+    showToast,
     clearToast,
   };
 }

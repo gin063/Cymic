@@ -435,6 +435,60 @@ async fn spotify_play_context(
 }
 
 #[tauri::command]
+async fn spotify_resolve_playlist_shortcut(
+    state: State<'_, AppState>,
+    raw_input: String,
+) -> Result<spotify_byok::PlaylistShortcutMeta, String> {
+    state.spotify.resolve_playlist_shortcut(raw_input).await
+}
+
+#[tauri::command]
+async fn spotify_follow_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<(), String> {
+    state.spotify.follow_playlist(playlist_id).await
+}
+
+#[tauri::command]
+async fn spotify_unfollow_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<(), String> {
+    state.spotify.unfollow_playlist(playlist_id).await
+}
+
+#[tauri::command]
+async fn spotify_update_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    name: String,
+    description: String,
+    is_public: bool,
+) -> Result<(), String> {
+    state
+        .spotify
+        .update_playlist(playlist_id, name, description, is_public)
+        .await
+}
+
+#[tauri::command]
+async fn spotify_enrich_embed_tracks(
+    state: State<'_, AppState>,
+    track_ids: Vec<String>,
+) -> Result<Vec<spotify_byok::EmbedTrackEnrich>, String> {
+    Ok(state.spotify.enrich_embed_tracks(track_ids).await)
+}
+
+#[tauri::command]
+async fn spotify_get_track_album_id(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<String, String> {
+    state.spotify.get_track_album_id(track_id).await
+}
+
+#[tauri::command]
 async fn spotify_get_artist_detail(
     state: State<'_, AppState>,
     artist_id: String,
@@ -1008,6 +1062,12 @@ pub fn run() {
             spotify_play_queue_track,
             spotify_replenish_queue,
             spotify_play_context,
+            spotify_resolve_playlist_shortcut,
+            spotify_follow_playlist,
+            spotify_unfollow_playlist,
+            spotify_update_playlist,
+            spotify_enrich_embed_tracks,
+            spotify_get_track_album_id,
             spotify_get_artist_detail,
             spotify_get_album_detail,
             spotify_get_playlists,

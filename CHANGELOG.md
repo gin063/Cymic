@@ -1,5 +1,304 @@
 # CHANGELOG — Cymic
 
+## 2026-12-19 — V0.7.41 队列/最近与小卡曲库精准整行对齐 + 开发态防锁屏护栏
+
+### 做了什么
+- **小卡片曲库 4 整行防底边裁切（[global.css](src/styles/global.css)）**：
+  - 仅针对 `.playlist-list-compact` 调整 `gap: 4px → 6px`、行内 `padding: 4px 6px → 5px 6px`，4 整行总高精准落在 `210px`，将第 5 个歌单封面彻底压出可视区外，不改字号且不影响其他列表页。
+- **小卡片 & 大卡片队列 / 最近精准整行对齐（[global.css](src/styles/global.css)）**：
+  - 小卡片队列 / 最近（`.island-drawer .queue-list-inner`）：`gap: 3px`、行内 `padding: 3px 6px`，5 整行总高 `212px` 完整落入 `214px` 画布，第 6 行从 `215px` 起隐出画布；
+  - 大卡片队列 / 最近（`.poster-side-panel .queue-list-inner`）：`gap: 5px`、行内 `padding: 5px 6px`，9 整行总高 `436px` 完整铺满 `436–438px` 画布，第 10 行从 `441px` 起隐出画布；
+  - 大卡片曲库双列网格保持现状（保留自然可滚动提示，避免行间断层）。
+- **Vite 开发态禁用全屏报错遮罩（[vite.config.ts](vite.config.ts)）**：
+  - 新增 `server.hmr.overlay: false`，避免热更新瞬态语法报错时全屏透明覆盖窗卡死桌面交互。
+
+### 当前状态
+- `npm run build` 0 报错通过，待用户实测视觉对齐效果。
+
+---
+
+## 2026-12-19 — V0.7.40 角标斜切命中区防挡音量条 + 歌单详情 memo 隔离(P0) + 全站零重排表单(P1) + 死代码清理
+
+### 做了什么
+- **缩放角标斜切命中区优化（[global.css](src/styles/global.css)）**：
+  - 给 `.island-resize-handle` 加入 `clip-path: polygon(100% 10%, 100% 100%, 10% 100%)` 并贴角至 `right/bottom: 2px`，同时将大小卡音量区 `padding-right` 增至 `6px`——保留完整视觉三微点，彻底消除左上盲区对音量条右端的悬浮遮挡。
+- **P0 性能优化：抽离 `PlaylistDetailTrackList` `memo()` 组件（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 将 500–653 首歌单详情行与 `filteredPlaylistTracks` 隔离出主渲染树，250ms 播放时间更新不再每秒 4 次全量 Diff 歌单曲目。
+- **P1 性能优化：全站表单全面升级为零重排 GPU 动效（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 编辑歌单与新建歌单均迁入 `.gpu-search-stage`（`translate3d(0, 88px, 0)` + `opacity`），全站彻底消灭 `height: 0 <-> auto` 重排动画并移除 `INLINE_COLLAPSE_TRANSITION` 与 `.inline-dissolve-collapse`。
+- **冗余代码清理（[global.css](src/styles/global.css) + [src/i18n/index.ts](src/i18n/index.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 移除已废弃的 `.row-saved-indicator`、`.shortcut-row-del` 样式，以及已移除喜欢/取消喜欢体系的 6 组中英文僵尸 i18n 键。
+
+### 当前状态
+- `npm run build` 0 报错通过。
+
+---
+
+## 2026-12-19 — V0.7.39 全形态双缓冲切歌交叉溶解 + 缩放角标两段式对称入出场状态机
+
+### 做了什么
+- **全形态（大卡片 / 小卡片 / 胶囊态）封面与曲目信息双缓冲无缝交叉溶解（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 仅在 `trackDissolveKey (title|artist|album)` 真正变化时触发，同曲内 SMTC 缩略图升级 Spotify 高清封面时静默直换不二次闪烁；
+  - 固定双缓冲槽（`prev` + `cur` 零 DOM 堆叠）：封面底层保持 `opacity: 1`、顶层 `0 -> 1`（`380ms` S 曲线）避免透明混合暗坑；歌名/歌手/专辑文本双向交叉溶解 `260ms`，切歌时保留完整点击交互与悬停左滑，0 影响频谱帧率。
+- **右下角缩放角标严格两段式对称入出场状态机（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 入场两段：移入画布缓慢浮现淡角标（`0 -> 0.36`，`380ms`），移上角标缓慢变亮（`0.36 -> 0.96`，`340ms`）；
+  - 出场分场景：移离角标但仍在画布内时柔和退回淡角标（`0.96 -> 0.36`，`380ms`）并驻留；直接从角标滑出画布外先退回淡角标（`380ms` + `420ms` 驻留）再缓慢消失（`0.36 -> 0`，`680ms`）；途中移回实时打断衔接。
+
+### 当前状态
+- `npm run build` 0 报错通过。
+
+---
+
+## 2026-12-19 — V0.7.38 零重排 GPU 搜索框动效 + 托盘交叉溶解修复 + 角标缓淡出 + 缩放放宽至 75%~125%
+
+### 做了什么
+- **曲库与歌单内页搜索/外链框升级为零重排 120fps GPU 动效（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：旧版 `height: 0 <-> 28px` 动画每帧触发下方 500+ 首歌单行全量重排导致卡顿；
+  - 新方案 `.gpu-search-stage`：搜索条以纯 GPU `opacity + translate3d` 浮现，下方滚动列表以纯 GPU `translate3d(0, 34px, 0)` 平滑下移，全程 **0 次 Layout 重排**，无论 10 首还是 653 首歌单均满帧线性丝滑。
+- **修复托盘断开连接交叉溶解与警示红生效问题（[global.css](src/styles/global.css)）**：
+  - 提高 `.tray-menu-item.tray-disconnect-item.tray-item-danger-armed`（含 `:hover` / `:active` / `svg`）选择器权重，避免被通用 `:hover` 覆盖；统一改用 `380ms cubic-bezier(0.32, 0.08, 0.24, 1)` S 曲线（与面板交叉溶解一致），文字、图标与警示红底同步平滑交叉溶解。
+- **右下角缩放角标延长淡出停留时间（[global.css](src/styles/global.css)）**：
+  - 移出卡片改为 `450ms` 驻留 + `720ms` 缓淡出（总计约 `1.17s` 反应窗口），移入卡片保持 `240ms` 零延迟即时唤醒。
+- **缩放比放宽至 `75% ~ 125%`（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 更新 `MIN_UI_SCALE = 0.75`、`MAX_UI_SCALE = 1.25`，并补齐基于实时屏幕可用宽高的 `maxFitScale` 安全夹紧，防止小屏溢出。
+
+### 当前状态
+- `npm run build` 0 报错通过；第 1 项「主播放界面封面与歌名/歌手/专辑交叉溶解」评估已回报待确认。
+
+---
+
+## 2026-12-19 — V0.7.37 修复图钉形态切换重锁 + 大小卡等比图标体系 + 托盘交叉溶解 + 曲库暗色按钮微调
+
+### 做了什么
+- **修复图钉解锁后切形态自动重锁 Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - `connectSpotifyTick` 的 `useEffect` 原先依赖了 `posterMode`，导致托盘点过一次连接后，后续每次大小卡切换都重跑 `setPinned(true)`；现改用 `posterModeRef` + `lastConnectTickRef` 仅响应新点击，图钉状态在大小卡间 100% 共享同步。
+- **大小卡片分档等比设定图标尺寸（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 小卡片内部统一：抽屉顶栏 `12.5px`、顶部辅助钮 `13.5px`、主加歌钮 `14.5px`、底栏工具组 `13.5px`；
+  - 大卡片在小卡基础上等比放大 ~`1.11×`：侧栏顶栏 `14px`、顶部辅助钮 `15px`、主加歌钮 `16px`、底栏工具组 `15px`。
+- **托盘断开连接改为真交叉溶解（Cross-Dissolve，[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**：
+  - 双层重叠 `inline-grid` 同步反向淡入淡出，彻底消除 `mode="wait"` 的空白闪烁期，与警示红变色同曲线（入 `260ms` / 退 `380ms`）。
+- **大卡曲库歌单封面 `...` 菜单钮回退暗色半透明并微调对比度（[global.css](src/styles/global.css)）**：
+  - 回退 `22×22px` 深烟灰半透明圆（`rgba(28, 28, 36, 0.78)` + 亮白三点 `0.94` + 柔和暗影），与右下角白色播放钮拉开层次同时在暗色封面上清晰可见。
+
+### 当前状态
+- `npm run build` 0 报错通过；缩放范围评估（`85%~120%` vs `75%~125%`）与全站淡入淡出清单已回报。
+
+---
+
+## 2026-12-19 — V0.7.36 全站按钮图标像素对齐审计 + 歌单顶栏去播放重排 + 暗色封面高对比菜单钮 + 托盘断开淡入淡出
+
+### 做了什么
+- **右下角缩放角标恢复大尺寸并等比随 UI 缩放（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 恢复 `32×32px` 热区 + `24×24px` 三微点弧，保留 `transform: scale(var(--ui-scale))` 随整体等比缩放及滚动条/音量区/底行防碰撞留白。
+- **简化「查看专辑」SVG 简标（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 移除斜向反光弧，改为极简双同心圆唱片（外圈 `r=9.2` + 内孔 `r=2.9`）。
+- **托盘断开连接文本与警示红变色接入设计规范淡入淡出（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**：
+  - 文本切换与红/白变色均采用 `260ms cubic-bezier(0.22, 1, 0.36, 1)` 入场与 `420ms cubic-bezier(0.4, 0, 0.2, 1)` 回退。
+- **歌单内页移除顶部播放按钮并重排（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 右侧操作组统一为 `搜索 — 刷新 — 关闭`（普通歌单与外链歌单一致）。
+- **全站图标像素级对齐与尺寸归一化（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**：
+  - 全局按钮内 SVG 强制 `display: block; flex-shrink: 0`、`padding: 0; line-height: 0` 消除行内基线偏移；
+  - 面板顶栏全统一 `13px / 2.05`；大小卡底栏左右工具组全统一 `14px / 1.95`；小大卡顶部辅助钮统一 `14px`、主加歌钮统一 `15px`；`...` 菜单统一 `13px`；托盘菜单统一 `13.5px`。
+- **优化大卡曲库暗色封面 `...` 菜单钮可见度（[global.css](src/styles/global.css)）**：
+  - `.shortcut-remove-btn` 升级为 `24×24px` 柔白实圆（`rgba(255,255,255,0.92)` + `#09090b` 图标 + `0 4px 12px rgba(0,0,0,0.54)` 阴影），与右下角白色播放钮统一，在暗色与纯白封面上均清晰醒目。
+
+### 当前状态
+- `npm run build` 0 报错通过。
+
+---
+
+## 2026-12-19 — V0.7.35 缩放角标防碰撞 + 毫秒级收录判定 + 外链歌单零配额独立封面/菜单 + 托盘连接入口
+
+### 做了什么
+- **右下角缩放角标全比例防碰撞（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 修复角标挂在 `.island-content` 外未跟随 `--ui-scale` 缩放导致 85% 比例偏大撞击音量条/滚动条/时长的根因；
+  - 收缩并贴角重排为 `20×20px` 热区 + `16×16px` 三微点弧，绑定 `transform: scale(var(--ui-scale))`，同时给 `.smooth-scroll-rail`（`bottom: 20px`）、`.queue-scroll`/`.side-panel-scroll`（`padding-bottom: 16px`）及大小卡音量区留足安全边距。
+- **彻底解决歌曲收录状态延迟与灰色遮罩闪烁（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 主卡点击 `+` 时直接复用已同步的 `media.trackUri`（不再每次阻塞 450ms 请求 `/v1/me/player`）；
+  - `checkTrackLiked` 新增 2 分钟内存缓存（同步写入喜欢/取消喜欢变动），`playlist_snapshots` 温缓存由 45s 提至 5 分钟；
+  - 取消立即灰罩，仅在冷同步超过 90ms 时才轻示同步态，常规温命中 `< 5ms` 零闪烁直接显示真实勾号。
+- **外链官方歌单零配额恢复独立专辑封面 + 完整 `...` 菜单（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增 `spotify_enrich_embed_tracks` 并发走公开 Embed CDN（`open.spotify.com/embed/track/{id}`，0 Spotify Web API 配额）渐进回填每首歌真实封面与 `artist_id`；
+  - 新增 `spotify_get_track_album_id` 供点击「查看专辑」时按需单曲解析。
+- **曲库按钮互换 + 歌单超长标题左滑 + 专辑简标重绘 + 托盘未连接入口**：
+  - 曲库顶栏右侧搜索与外链互换为 `搜索 — 外链 — 关闭`；歌单详情标题升级为 `ListGlideText`；
+  - 重绘 13px 清晰黑胶唱片 `AlbumDiscIcon` 替换模糊 `Disc3`；
+  - 托盘未连接态新增「连接 Spotify」直达项（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [App.tsx](src/App.tsx)）。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过；第 2 项中歌单内页刷新/播放按钮排布待用户拍板。
+
+---
+
+## 2026-12-19 — V0.7.34 全局纯三点菜单 + 曲库最近播放排序 + 封面自动去黑边 + 歌手限流防护 + 托盘警示红确认
+
+### 做了什么
+- **全站曲目行隐藏外部 `+` / `✓`，统一纯悬浮 `...` 菜单（方案 A，[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [global.css](src/styles/global.css)）**：
+  - 队列、最近播放、曲库搜索、歌手主页、专辑详情、歌单详情全部统一为行尾悬浮 `...`（主播放器右上角 `+` 按钮保留）；
+  - 停止切页/滚动时批量调 `onCheckTracksSaved` 轮询，改为点击某首歌 `...` 时按需单曲判定，大幅降低 Spotify Dev Mode 配额消耗；
+  - 非歌单页 `...` 未收录显示 `查看歌手 / 查看专辑 / 加入歌单`，已收录追加 `移出歌单`（点进勾选页自动将已收录歌单置顶，点 `+` 添加、点 `✓` 移出）；
+  - 歌单详情页 `...` 统一提供 `查看歌手 / 查看专辑 / 加入歌单 / 移出歌单`；
+  - 移除独立「喜欢 / 取消喜欢」文案，「已点赞」详情与提示统一归入歌单交互；
+  - 勾选页仅列本人可写歌单 +「已点赞」，并在状态同步完成前锁定防误触（`is-syncing`）。
+- **曲库与「加入/移出歌单」按最近播放歌单排序（含「已点赞」，[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 0 额外接口消耗：合并 `/recently-played` 返回的 `context.uri + played_at`、实时 `media.contextUri` 与本地点击播放时间持久化到 `cymic_playlist_recent_ts_v1`。
+- **修复大卡封面边缘暗隙（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 在 64×64 封面解码阶段自动检测 SMTC / 老版扫描封面自带的对称黑/白边条，动态计算 `--cover-fit-scale`（基准 `1.025`，检测到边条自动放大至最高 `1.24`），静态与悬浮均 100% 满框无隙。
+- **歌手/专辑接口限流加固（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - `get_artist_detail` 接入 `catalog` 分桶冷却与 `get_with_retry`，避免冷却期间仍并发 3 请求；前端为 `loadArtistDetail` / `loadAlbumDetail` 补齐在途去重锁 `artistInFlightRef` / `albumInFlightRef`。
+- **托盘「再次点击确认断开」改为警示红（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过；第 3 项 Client ID 入口评估已回报待确认。
+
+---
+
+## 2026-12-19 — V0.7.33 曲库歌单菜单 + 托盘断开连接（方案 5B）+ 队列/最近播放线性平滑动效
+
+### 做了什么
+- **队列与最近播放升级为全距离线性 GPU FLIP 滑移（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增通用 `useLinearFlipList` Hook，按行 `data-flip-key` 记录 `offsetTop`，并在 `requestAnimationFrame` 释放反转位移，修复 Blink 同帧合并导致手动跳歌瞬间上移的问题，同时支持任意跨度跳歌与最近播放顶部新插入滑落。
+- **曲库顶栏精简 + 断开 Spotify 迁入托盘菜单（方案 5B，[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [App.tsx](src/App.tsx)）**：
+  - 曲库顶栏改为左「曲库 + 刷新」、右「外链 / 搜索 / 关闭」；
+  - 托盘右键菜单在已连接 Spotify 时显示「断开 Spotify」，采用 3.5 秒二次点击防误触确认。
+- **曲库歌单接入统一 `...` 菜单（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 后端新增 `spotify_update_playlist`（`PUT /v1/playlists/{id}`）、`spotify_unfollow_playlist`（`DELETE /v1/playlists/{id}/followers`）与 `cached_user_id` 判定 `is_owner`；
+  - 大小卡片除「已点赞」外均显示悬浮 `...`：自有歌单提供「编辑歌单」（复用内联 `.create-pl-form`，无 `autoFocus`）+「移出曲库」；收藏歌单提供「移出曲库」（走底部二次确认）。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过；第 2、3、4、5、6 项待用户确认设计方案后实施。
+
+---
+
+## 2026-12-19 — V0.7.32 歌单更名为「曲库」+ 底部 Toast/确认卡统一为 `...` 菜单黑曜石材质
+
+### 做了什么
+- **页面更名（[src/i18n/index.ts](src/i18n/index.ts)）**：
+  - 将 `playlists` 统一更名为「曲库」（英文 `Library`），`refreshPlaylists` 更名为「刷新曲库」（`Refresh Library`）。
+- **底部 Toast 与二次确认卡统一为 `.track-menu-card` 视觉材质（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 废除柔白底黑字样式，1:1 复刻 `...` 弹出菜单的 `#0c0c10` 纯色黑曜石底座 + 专辑色/玫瑰红径向柔光层（`.track-menu-glow`）+ 微颗粒纹理层（`.track-menu-grain`）+ 深落影；
+  - 保留无描边、无毛玻璃、无前导图标、`260ms / 420ms` 渐入渐出与大卡侧栏展开时居中右侧卡片的定位规则。
+- 同步更新 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) 与 [GEMINI.md](GEMINI.md)。
+
+### 当前状态
+- `npm run build` 0 报错通过；第 1、2、3、5 项待用户拍板评估方案后实施。
+
+---
+
+## 2026-12-19 — V0.7.31 分桶 429 限流隔离 + 歌单手动刷新兜底 + 修复自有歌单排序/封面污染 + 外链 `...` 菜单
+
+### 做了什么
+- **彻底解决 429 互相连累与配额黑洞（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 实证排查 `cymic_error.log` 发现 `GET /v1/tracks?ids=...` 被 Spotify Dev Mode 罚入 5 小时+（`18,885s`）限流桶，且单全局 `rate_limit_until` 导致一个桶限流把「已点赞」等正常接口一并锁死；
+  - 彻底移除 `embed_enrich_tracks` 的批量 `/v1/tracks` 调用（外链官方歌单 0 Web API 消耗）；
+  - 将限流熔断升级为**分桶冷却 `HashMap<bucket, Instant>`**（`playlists` / `liked` / `catalog` / `player` 完全隔离互不连累）；
+  - 歌单列表与详情常规切页优先命中缓存（5 分钟 TTL + 缓存命中 0 网络请求），大幅降低 Dev Mode 额度消耗。
+- **修复 V0.7.30 引入的自有歌单倒序变正序 + 封面全变歌单封面 Bug（[spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 移除自有歌单遇到 429 时降级去拉公开嵌入页的逻辑，自有歌单始终只走 Spotify Web API 保持 `added_at DESC`（最新添加在前）与每首歌独立专辑封面。
+- **新增歌单列表与歌单详情「手动刷新」按钮（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 歌单列表顶栏（`断开 → 刷新 → 外链 → 搜索 → 关闭`）与歌单详情顶栏（`刷新 → 搜索 → 播放 → 关闭`）均新增 `<RefreshCw />` 手动强刷按钮，用于在 Spotify 桌面/网页端增删歌单或曲目后一键同步。
+- **外链歌单移除按钮升级为统一 `...` 菜单 + 支持收藏路人公开歌单（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增 `spotify_follow_playlist`（`PUT /v1/playlists/{id}/followers`）；
+  - 大小卡片外链歌单均换用 `<MoreHorizontal />` 按钮并复用 `.track-menu-card` 视觉/材质/弹簧动效：Spotify 官方歌单仅显示「移出曲库」，路人公开歌单显示「添加到曲库」+「移出曲库」（移出仍走底部二次确认）。
+- 同步更新 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) 与 [GEMINI.md](GEMINI.md)，并记录待办：**将底部 Toast 替换为 `...` 菜单同款配色与材质**。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过。
+
+---
+
+## 2026-12-19 — V0.7.30 根治 Spotify 429 持续限流 + 放大 3 微点缩放角标 + 外部歌单行对齐
+
+### 做了什么
+- **根治查看自有歌单偶发持续 `429 Too Many Requests`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因定位（来自 `cymic_error.log`）：`loadPlaylists` 存在并发重发，且 `get_with_retry` 把 Spotify 真实 `Retry-After` 强行截断成 `3s` 后立即重撞，同时后台批量补图/检查收藏继续请求 `api.spotify.com`，导致 30s 限流窗口被反复重置延长；
+  - 后端新增全局共享限流熔断器 `rate_limit_until`：遇到 `429` 时记录并遵守 Spotify 真实 `Retry-After`（仅 `≤ 3s` 短限流自动退避重试 1 次，长限流立刻停止撞墙并友好提示剩余等待秒数）；限流冷却期间自动静默跳过 `embed_enrich_tracks`、`check_tracks_liked` 等非核心后台请求；自有公开歌单遇 429 时还可自动走 0 配额公开嵌入页降级展示曲目；
+  - 前端 `loadPlaylists` 新增在途去重锁 `playlistsInFlightRef` 与 `12s` 静默刷新冷却，彻底消灭同秒双发 `GET /v1/me/playlists`。
+- **放大右下角 3 微点缩放角标适配大号 Windows 鼠标光标（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 热区扩大至 `32×32px`、三微点弧线放大至 `24×24px`（中心点 `r=2.35`，侧点 `r=1.85`）；悬浮到卡片任意区域时先以 `0.36` 柔显预览定位，鼠标移上角标再提亮至 `0.96` 纯白，即使使用最大号 Windows 光标也不再遮挡找不着。
+- **对齐小卡片外部歌单行的曲目数与移除按钮位置（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 小卡片外部歌单行第二行改为与曲库歌单一致的 `Spotify` 副标题，右侧 `.queue-dur` 以同款 `Michroma` 字体显示 `100 首`，悬浮移除 `×` 按钮移至曲目数左侧。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过。
+
+---
+
+## 2026-12-19 — V0.7.29 官方公开嵌入页曲目解析 + 底部柔白二次确认条 + 弧形三微点缩放角标
+
+### 做了什么
+- **接入 Spotify 官方公开嵌入页解析，补齐官方歌单曲目列表与曲目数（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 新增 `fetch_public_embed_playlist` 解析 `https://open.spotify.com/embed/playlist/{id}` 的 `__NEXT_DATA__` 结构化数据（最多 100 首曲目、标题、歌手、精确 `spotify:track:...` URI、时长与封面），并通过 `GET /v1/tracks?ids=...`（50 首/批）自动补齐每首歌独立专辑封面、`artist_id` 与 `album_id`；
+  - `resolve_playlist_shortcut` 同步返回 `track_count`，已保存的旧快捷歌单点进详情后自动回填曲目数，外层卡片即可显示真实曲目数（如 `100 首`）；官方只读歌单的曲目菜单改为支持「加入歌单 / 查看歌手 / 查看专辑」，不再显示无效的「移出歌单」；
+  - 无法从公开嵌入页获取的千人千面个性化推荐歌单仍平滑回退到直连播放提示。
+- **高危操作统一接入底部居中二次确认卡片（方案 A）（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - 覆盖「断开 Spotify 连接」「移除快捷歌单」「移出歌单 / 取消喜欢」全部 3 类操作；
+  - 1:1 复用 Toast 的 `#f2f2f5` 柔白无描边平面卡片、方案 C 双层投影、`260ms / 420ms` 非对称淡入淡出与底部居中锚点（大卡片展开侧栏时锁在侧栏底部居中），含「取消」与沉稳暗红 `#b91c1c`「确认」按钮，点击外部或按 `Esc` 立即取消。
+- **右下角缩放角标升级为「方案 3 · 弧形三微点」+ 断开图标光学等比校准（[DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - 换用沿圆角内弧排布的三颗微点矢量图形，与圆角黑曜石卡片及声核设计语言完全协调；
+  - `<Unlink />` 缩至 `size={10.5}`，光学尺寸与同行 `Link2` / `Search` 图标一致。
+- 同步更新 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) 与 [GEMINI.md](GEMINI.md)。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过，待用户本地实测确认。
+
+---
+
+## 2026-12-19 — V0.7.28 外链交互规范对齐 + 缩放角标与缩小时黑边修复 + 频谱 2 互补色发灰断层修复
+
+### 做了什么
+- **歌单页顶栏防误触重排与外链交互规范化（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - 顶栏图标按低频隔离 + 高频靠右重排为：`断开连接 (Unlink)` → `外链 (Link2)` → `搜索 (Search)` → `关闭 (X)`；
+  - 移除外链输入框 `autoFocus`，遵守全站人工单击聚焦标准；
+  - 外链输入与确认按钮 1:1 复用新建歌单的 `.create-pl-row` + `.byok-input` + `.byok-connect-btn`（纯白圆角实心底 + 黑色 `<Check />`）；
+  - 单击已添加的外部歌单卡片不再自动播放（添加链接也不再擅自切歌），改为统一进入歌单详情页（普通公开歌单正常拉取曲目，Spotify 官方 `37i9d...` 歌单 0ms 打开干净详情页并提示点右上角播放）；只有点击播放图标才会起播。
+- **修复右下角缩放角标裁切与 `< 100%` 缩放时右/底多出黑块 Bug（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 角标位置内缩至 `right: 5–6px; bottom: 5–6px`（`22×22px` 热区 + `16×16` 同心圆弧矢量），彻底避开 `.island-shell` 的 `26px / 32px` 圆角裁剪边界，大小卡片均清晰可悬浮；
+  - 为 `zoom` 缩放态下的 `.poster-shell-row` / `.island-expanded` 显式传入基准宽高 `width: baseDims.width, height: baseDims.height`，根除 Blink 在 `< 1.0x` 缩放时对 `width/height: 100%` 重复乘以 `zoom` 导致右侧与底部漏出黑色 `#08080b` 空块的偶发问题。
+- **修复频谱 2 互补色封面出现左右配色断层/右半发灰 Bug（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 将水平双色插值由线性 RGB 改为 **HSL 最短弧色相插值 + 连续饱和度曲线**，彻底消除蓝+黄（如《BORDERS》）等互补色封面在 RGB 中段相消触发 `rawSat <= 0.06` 阈值断崖变灰的现象。
+- 将「禁用 `autoFocus`」「复用 `.byok-connect-btn` 确认按钮」「单击外部歌单进详情不自动播」「顶栏图标防误触排序」全部写入 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) 与 [GEMINI.md](GEMINI.md)。
+
+### 当前状态
+- `npm run build`（`tsc` + Vite）0 报错通过，待用户本地实测确认。
+
+---
+
+## 2026-12-19 — V0.7.27 歌单链接快捷播放入口 + 右下角等比拖拽缩放（0.85x–1.2x）+ 频谱 2 加密至 12 行
+
+### 做了什么
+- **新增「手动粘贴歌单链接快捷播放入口」（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - 后端新增 `spotify_resolve_playlist_shortcut`：支持粘贴任意 Spotify 网页链接（含 `/intl-zh/playlist/...`）、`spotify:playlist:...` URI 或裸歌单 ID，并通过公开 oEmbed 尽力补齐官方歌单标题与封面缩略图；
+  - `play_context` 针对 Spotify 官方/算法歌单（`37i9d...`）自动跳过会被 Dev Mode 404 的曲目拉取，直接发送 `PUT /v1/me/player/play { context_uri }` 供一键实测播放；
+  - 歌单页顶栏新增链接按钮，添加后持久化在本地 `localStorage`（上限 24 条），大小卡片均在「快捷入口」分区展示并支持点击直播与悬浮移除。
+- **新增小卡片与大卡片右下角单角锁定纵横比拖拽缩放（`0.85x ~ 1.2x`，不在托盘加选项）（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 仅在展开态（小卡片 / 大卡片）右下角提供隐形圆弧热区，悬浮显现、拖拽实时跟手（临时停用弹簧延迟与点击穿透）并显示极简 `Michroma` 百分比胶囊，双击热区一键重置为 `100%`，缩放比例持久化至 `localStorage`；
+  - 外壳宽高、圆角、9 宫格吸附与 Win32 点击穿透热区按 `effectiveScale` 精确同步，内部布局采用 WebView2 原生 CSS `zoom` 重栅格（文字/图标零发糊），并同步按缩放倍率校准歌词 `.is-edge-clipped` 整行裁切守卫。
+- **频谱 2（纯净电子 VFD 矩阵）由 9 行加密至 12 行（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 保持 100% 满亮实格、HSL 纯色渐变与施密特防抖滞回不变，将 `VFD_ROWS` 从 `9` 加密至 `12`、`rowGap` 调为 `1.3px`（单格约 `2.56px`），波峰曲线更线性细腻且无残格杂边。
+- 同步更新 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)。
+
+### 当前状态
+- `cargo test --lib` 与 `npm run build` 均 0 报错 0 警告通过，待用户实测 3 项新特性手感。
+
+---
+
+## 2026-12-19 — V0.7.26 频谱 1 单次高阻尼微回弹 + 频谱 2 独立 Hi-Fi VFD 峰值滞留修复
+
+### 做了什么
+- **频谱 1（柱状重力键帽）新增单次高阻尼微回弹（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 完整保留原柱体推升与惯性抛起曲线；新增每列 `capBounced` 状态位，键帽从高处落回柱顶或底面（`v < -1.15`）时按 `0.34`（撞柱）/ `0.31`（落地）轻磕回弹一次（约 `3–4px`），二次触碰立即稳停，杜绝连环碎颤。
+- **重构频谱 2（纯净电子 VFD 矩阵）为无白点逐格荧光粉连续辉度引擎，彻底根治迟钝、掉帧与闪烁（[SpectrumVisualizer.tsx](src/components/SpectrumVisualizer.tsx)）**：
+  - 移除顶部白色峰值点，与样式 1 的重力键帽形成清晰差异化；直取原始封面色相改用纯 HSL 同色相明度渐变（`L: 0.34 → 0.78`，第 9 格最亮，彻底消除旧版 RGB 混白与去饱和导致的顶部发灰，同时自带暗色封面明度归一）；
+  - 点亮逻辑升级为硬件级**施密特触发滞回**（点亮阈值 `+0.62`、熄灭阈值 `+0.18`，留出 `0.44` 格滞回死区 + `55ms` 单格反向抖动锁定，大跨度鼓点 0ms 放行），所有点亮格均 100% 满亮实色绘制——彻底根除顶格因半透明叠加黑底导致的“顶格反而更深”以及阈值边界闪烁；
+  - 保持速升速降电子节拍响应（`barAttack=95 / barDecay=38`），移除每帧多次 `ctx.save / lighter / createRadialGradient` 泛光开销，锁定高帧率与纯净点阵观感。
+- 同步更新 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) 频谱定稿说明。
+
+### 当前状态
+- `npm run build`（`tsc` + Vite）0 报错通过，待用户本地实测手感确认。
+
+---
+
 ## 2026-12-19 — V0.7.25 曲库 API 容错重试加固 + 自轮转本地错误日志
 
 ### 做了什么

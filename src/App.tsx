@@ -35,6 +35,7 @@ export function App() {
   const [islandVisible, setIslandVisible] = useState<boolean>(true);
   const [liquidEnabled, setLiquidEnabled] = useState<boolean>(loadLiquidEnabled);
   const [trayMenu, setTrayMenu] = useState<TrayMenuState>(CLOSED_TRAY_MENU);
+  const [connectSpotifyTick, setConnectSpotifyTick] = useState(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle("tauri-runtime", bridge.isTauri);
@@ -172,6 +173,20 @@ export function App() {
     );
   }, [bridge.isTauri]);
 
+  const handleTrayConnectSpotify = useCallback(() => {
+    if (bridge.isTauri && !islandVisible) {
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke<boolean>("tray_action_toggle_island")
+          .then((vis) => {
+            setIslandVisible(vis);
+            setTrayMenu((cur) => ({ ...cur, islandVisible: vis }));
+          })
+          .catch(() => {})
+      );
+    }
+    setConnectSpotifyTick((n) => n + 1);
+  }, [bridge.isTauri, islandVisible]);
+
   const cycleSpectrumStyle = () => {
     setSpectrumStyle((cur) => {
       const idx = SPECTRUM_ORDER.indexOf(cur);
@@ -210,6 +225,7 @@ export function App() {
       forcedMode={forcedMode}
       spectrumStyle={spectrumStyle}
       liquidEnabled={liquidEnabled}
+      connectSpotifyTick={connectSpotifyTick}
       onCycleSpectrumStyle={cycleSpectrumStyle}
       onTogglePlay={bridge.togglePlay}
       onNext={bridge.nextTrack}
@@ -232,9 +248,13 @@ export function App() {
       onPlayQueueTrack={bridge.playQueueTrack}
       onLoadArtistDetail={bridge.loadArtistDetail}
       onLoadAlbumDetail={bridge.loadAlbumDetail}
+      onLoadAlbumByTrackId={bridge.loadAlbumByTrackId}
       onLoadPlaylists={bridge.loadPlaylists}
       onLoadPlaylistDetail={bridge.loadPlaylistDetail}
       onClearPlaylistDetail={bridge.clearPlaylistDetail}
+      onFollowPlaylist={bridge.followPlaylist}
+      onUnfollowPlaylist={bridge.unfollowPlaylist}
+      onUpdatePlaylist={bridge.updatePlaylist}
       onLoadDevices={bridge.loadDevices}
       onTransferDevice={bridge.transferDevice}
       onAddCurrentToPlaylist={bridge.addCurrentToPlaylist}
@@ -244,7 +264,7 @@ export function App() {
       onPlayAlbumTrack={bridge.playAlbumTrack}
       onPlayContext={bridge.playContext}
       onConnectByok={bridge.connectByok}
-      onDisconnectByok={bridge.disconnectByok}
+      onShowToast={bridge.showToast}
       onClearToast={bridge.clearToast}
       onBoundsChange={bridge.syncIslandBounds}
     />
@@ -259,12 +279,15 @@ export function App() {
           palette={bridge.media.palette}
           isPlaying={bridge.media.isPlaying}
           liquidEnabled={liquidEnabled}
+          byokConnected={bridge.byokStatus.connected}
           onClose={closeTrayMenu}
           onToggleIsland={handleTrayToggleIsland}
           onResetPosition={handleTrayResetPos}
           onToggleSpotifyOnly={handleTrayToggleSpotifyOnly}
           onToggleLiquid={handleTrayToggleLiquid}
           onSelectLocale={handleTraySelectLocale}
+          onConnectSpotify={handleTrayConnectSpotify}
+          onDisconnectByok={bridge.disconnectByok}
           onQuit={handleTrayQuit}
         />
       </div>

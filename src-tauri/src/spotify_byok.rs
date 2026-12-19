@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -44,6 +44,7 @@ pub struct QueueTrackItem {
     pub duration_sec: f64,
     pub is_local: bool,
     pub added_at: String,
+    pub context_uri: String,
     pub playlist_position: Option<u32>,
 }
 
@@ -134,6 +135,25 @@ pub struct PlaylistItem {
     pub owner: String,
     pub track_count: u32,
     pub cover_url: String,
+    pub is_owner: bool,
+    pub description: String,
+    pub is_public: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaylistShortcutMeta {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub cover_url: String,
+    pub track_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbedTrackEnrich {
+    pub id: String,
+    pub cover_url: String,
+    pub artist_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +219,12 @@ pub struct SpotifyByokClient {
     playlist_snapshots: Arc<Mutex<(u64, Vec<PlaylistSnapshotMeta>)>>,
     playlist_index: Arc<Mutex<HashMap<String, PlaylistIndexEntry>>>,
     index_sync_lock: Arc<Mutex<()>>,
+    cached_user_id: Arc<Mutex<Option<String>>>,
+    /// In-memory cache of public embed track metadata: `track_id -> (cover_url, artist_id)` (0 Web API quota)
+    embed_track_cache: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// Per-bucket Spotify Web API 429 cooldown deadlines ("playlists" | "liked" | "catalog" | "player")
+    /// so a rate limit on one endpoint bucket never blocks unrelated endpoints like Liked Songs.
+    rate_limits: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 fn build_spotify_http(accept_lang: &str) -> reqwest::Client {
@@ -284,6 +310,9 @@ impl SpotifyByokClient {
             playlist_snapshots: Arc::new(Mutex::new((0, Vec::new()))),
             playlist_index: Arc::new(Mutex::new(loaded_index)),
             index_sync_lock: Arc::new(Mutex::new(())),
+            cached_user_id: Arc::new(Mutex::new(None)),
+            embed_track_cache: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -361,6 +390,7 @@ impl SpotifyByokClient {
         self.playlist_snapshots.lock().await.1.clear();
         self.playlist_snapshots.lock().await.0 = 0;
         self.playlist_index.lock().await.clear();
+        *self.cached_user_id.lock().await = None;
         let _ = std::fs::remove_file(&self.index_path);
         let guard = self.auth.lock().await;
         ByokStatus {
@@ -527,12 +557,58 @@ impl SpotifyByokClient {
         Ok(guard.access_token.clone())
     }
 
+    fn bucket_for_url(url: &str) -> &'static str {
+        if url.contains("/me/tracks") {
+            "liked"
+        } else if url.contains("/playlists") {
+            "playlists"
+        } else if url.contains("/me/player") {
+            "player"
+        } else {
+            "catalog"
+        }
+    }
+
+    async fn rate_limit_remaining_secs(&self, bucket: &str) -> Option<u64> {
+        let mut guard = self.rate_limits.lock().await;
+        if let Some(&deadline) = guard.get(bucket) {
+            let now = Instant::now();
+            if deadline > now {
+                let rem = deadline.saturating_duration_since(now).as_secs().max(1);
+                return Some(rem);
+            }
+            guard.remove(bucket);
+        }
+        None
+    }
+
+    async fn record_rate_limit(&self, bucket: &str, raw_retry_after: u64) -> u64 {
+        let cool = raw_retry_after.clamp(2, 60);
+        let mut guard = self.rate_limits.lock().await;
+        let next = Instant::now() + Duration::from_secs(cool);
+        let should_update = guard
+            .get(bucket)
+            .map(|&cur| next > cur)
+            .unwrap_or(true);
+        if should_update {
+            guard.insert(bucket.to_string(), next);
+        }
+        cool
+    }
+
     /// Resilient GET helper for library/catalog reads:
     /// - 0ms extra overhead on normal 2xx responses
+    /// - Isolated per-bucket 429 cooldowns so one penalized endpoint never blocks others
     /// - Auto-refreshes token once on unexpected `401` (e.g. post-sleep token invalidation)
-    /// - Auto-retries once with backoff on `429` (`Retry-After`, max 3s) or transient `5xx`
+    /// - Retries once on short `429` (`Retry-After <= 3s`) or transient `5xx`; on longer `429`
+    ///   stops hammering immediately and returns the real wait time
     /// - Logs any final failure (with Spotify's `error.message`) to `cymic_error.log`
     async fn get_with_retry(&self, scope: &str, url: &str) -> Result<reqwest::Response, String> {
+        let bucket = Self::bucket_for_url(url);
+        if let Some(rem) = self.rate_limit_remaining_secs(bucket).await {
+            return Err(format!("Spotify 接口限流，请 {} 秒后重试", rem));
+        }
+
         let mut token = self.valid_access_token().await?;
         let mut refreshed_on_401 = false;
 
@@ -556,20 +632,27 @@ impl SpotifyByokClient {
                 token = self.force_refresh_access_token().await?;
                 continue;
             }
-            if code == 429 && attempt == 0 {
-                let wait_sec = resp
+            if code == 429 {
+                let raw_retry = resp
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 3);
+                    .unwrap_or(5);
+                let cool = self.record_rate_limit(bucket, raw_retry).await;
                 self.log_error(
                     scope,
-                    &format!("url={} status=429 retry_after={}s", url, wait_sec),
+                    &format!(
+                        "bucket={} url={} status=429 raw_retry_after={}s cooldown={}s",
+                        bucket, url, raw_retry, cool
+                    ),
                 );
-                tokio::time::sleep(Duration::from_secs(wait_sec)).await;
-                continue;
+                if attempt == 0 && raw_retry <= 3 {
+                    tokio::time::sleep(Duration::from_secs(raw_retry.max(1))).await;
+                    self.rate_limits.lock().await.remove(bucket);
+                    continue;
+                }
+                return Err(format!("Spotify 接口限流，请 {} 秒后重试", cool));
             }
             if (500..=599).contains(&code) && attempt == 0 {
                 self.log_error(scope, &format!("url={} status={} -> retry", url, code));
@@ -900,6 +983,7 @@ impl SpotifyByokClient {
                 duration_sec,
                 is_local,
                 added_at: String::new(),
+                context_uri: String::new(),
                 playlist_position: None,
             });
         }
@@ -992,8 +1076,11 @@ impl SpotifyByokClient {
 
         // Sequential playback on a playlist: follow our newest-added-first (`added_at DESC`) order
         // instead of Spotify Web API's raw oldest-first `context_uri` order!
+        // Skip track fetch for Spotify editorial/algorithmic (`37i9d...`) playlists since Dev Mode
+        // blocks GET /v1/playlists/{id} with 404, going straight to direct `context_uri` playback.
         let want_shuffle = shuffle.unwrap_or(false);
-        if !want_shuffle && context_uri.starts_with("spotify:playlist:") {
+        let is_spotify_curated = context_uri.starts_with("spotify:playlist:37i9d");
+        if !want_shuffle && !is_spotify_curated && context_uri.starts_with("spotify:playlist:") {
             let pool = self.get_context_cloud_uris(&context_uri).await;
             if !pool.is_empty() {
                 let start_idx = clean_uri
@@ -1014,7 +1101,7 @@ impl SpotifyByokClient {
         // Pick a genuinely random cloud URI from the playlist as `offset.uri` so the very first track
         // is truly random while keeping Spotify's full native playlist context & shuffle intact.
         let mut random_start_uri: Option<String> = None;
-        if want_shuffle && clean_uri.is_none() {
+        if want_shuffle && !is_spotify_curated && clean_uri.is_none() {
             if let Some(pl_id) = context_uri.strip_prefix("spotify:playlist:") {
                 let mut candidates: Vec<String> = {
                     let idx = self.playlist_index.lock().await;
@@ -1066,6 +1153,514 @@ impl SpotifyByokClient {
             let _ = self.set_shuffle(true).await;
         }
         Ok(())
+    }
+
+    /// Fetch public playlist metadata & up to 100 tracks from Spotify's official public Embed page
+    /// (`https://open.spotify.com/embed/playlist/{id}` — zero Web API quota cost).
+    /// NOTE: Intentionally does NOT call batch `GET /v1/tracks?ids=...` because Spotify Dev Mode
+    /// heavily rate-limits batch track lookups with multi-hour 429 penalties.
+    async fn fetch_public_embed_playlist(&self, playlist_id: &str) -> Option<PlaylistDetail> {
+        let embed_url = format!("https://open.spotify.com/embed/playlist/{playlist_id}");
+        let resp = self
+            .client()
+            .get(&embed_url)
+            .timeout(Duration::from_millis(4500))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let html = resp.text().await.ok()?;
+        let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
+        let start = html.find(marker)? + marker.len();
+        let rest = &html[start..];
+        let end = rest.find("</script>")?;
+        let json_str = &rest[..end];
+        let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        let entity = parsed.pointer("/props/pageProps/state/data/entity")?;
+
+        let name = entity
+            .get("name")
+            .or_else(|| entity.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Spotify 歌单")
+            .to_string();
+
+        let cover_url = entity
+            .pointer("/coverArt/sources/0/url")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                entity
+                    .pointer("/visualIdentity/image")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.last())
+                    .and_then(|img| img.get("url"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let owner = entity
+            .pointer("/authors/0/name")
+            .and_then(|v| v.as_str())
+            .or_else(|| entity.get("subtitle").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Spotify")
+            .to_string();
+
+        let cached_embed = self.embed_track_cache.lock().await.clone();
+        let mut tracks: Vec<QueueTrackItem> = Vec::new();
+        if let Some(arr) = entity.get("trackList").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let uri = item
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let id = uri
+                    .strip_prefix("spotify:track:")
+                    .unwrap_or("")
+                    .to_string();
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if title.is_empty() && uri.is_empty() {
+                    continue;
+                }
+                let artist = item
+                    .get("subtitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .replace('\u{00a0}', " ")
+                    .trim()
+                    .to_string();
+                let duration_sec = item
+                    .get("duration")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    / 1000.0;
+                let (track_cover, track_artist_id) = cached_embed
+                    .get(&id)
+                    .map(|(c, a)| {
+                        (
+                            if c.is_empty() { cover_url.clone() } else { c.clone() },
+                            a.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (cover_url.clone(), String::new()));
+                tracks.push(QueueTrackItem {
+                    id,
+                    uri,
+                    title,
+                    artist,
+                    artist_id: track_artist_id,
+                    album: String::new(),
+                    album_id: String::new(),
+                    cover_url: track_cover,
+                    duration_sec,
+                    is_local: false,
+                    added_at: String::new(),
+                    context_uri: String::new(),
+                    playlist_position: Some(idx as u32),
+                });
+            }
+        }
+
+        Some(PlaylistDetail {
+            id: playlist_id.to_string(),
+            uri: format!("spotify:playlist:{playlist_id}"),
+            name,
+            owner,
+            cover_url,
+            tracks,
+        })
+    }
+
+    /// Resolve individual track album covers & primary artist_id via Spotify's public Embed CDN
+    /// (`https://open.spotify.com/embed/track/{id}`) — consumes ZERO Spotify Web API quota!
+    pub async fn enrich_embed_tracks(&self, track_ids: Vec<String>) -> Vec<EmbedTrackEnrich> {
+        let mut out: Vec<EmbedTrackEnrich> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        {
+            let cache = self.embed_track_cache.lock().await;
+            for raw in track_ids {
+                let id = raw.trim().to_string();
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some((cover_url, artist_id)) = cache.get(&id) {
+                    out.push(EmbedTrackEnrich {
+                        id,
+                        cover_url: cover_url.clone(),
+                        artist_id: artist_id.clone(),
+                    });
+                } else {
+                    missing.push(id);
+                }
+            }
+        }
+
+        if missing.is_empty() {
+            return out;
+        }
+
+        let sem = Arc::new(Semaphore::new(6));
+        let mut set = tokio::task::JoinSet::new();
+        for id in missing.into_iter().take(30) {
+            let http = self.client();
+            let sem_cl = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = sem_cl.acquire().await.ok()?;
+                let url = format!("https://open.spotify.com/embed/track/{id}");
+                let resp = http
+                    .get(&url)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                    )
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let html = resp.text().await.ok()?;
+                let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
+                let start = html.find(marker)? + marker.len();
+                let rest = &html[start..];
+                let end = rest.find("</script>")?;
+                let parsed: serde_json::Value = serde_json::from_str(&rest[..end]).ok()?;
+                let entity = parsed.pointer("/props/pageProps/state/data/entity")?;
+                // Pick compact thumbnail (~300px) when available, falling back to first/last
+                let imgs = entity
+                    .pointer("/visualIdentity/image")
+                    .and_then(|v| v.as_array());
+                let cover_url = imgs
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|im| {
+                                im.get("maxWidth")
+                                    .and_then(|w| w.as_u64())
+                                    .is_some_and(|w| w >= 64 && w <= 320)
+                            })
+                            .or_else(|| arr.last())
+                    })
+                    .and_then(|im| im.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let artist_id = entity
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|ar| ar.get("uri"))
+                    .and_then(|u| u.as_str())
+                    .and_then(|u| u.strip_prefix("spotify:artist:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if cover_url.is_empty() && artist_id.is_empty() {
+                    return None;
+                }
+                Some(EmbedTrackEnrich {
+                    id,
+                    cover_url,
+                    artist_id,
+                })
+            });
+        }
+
+        let mut fresh: Vec<EmbedTrackEnrich> = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(item)) = res {
+                fresh.push(item);
+            }
+        }
+        if !fresh.is_empty() {
+            let mut cache = self.embed_track_cache.lock().await;
+            if cache.len() > 600 {
+                cache.clear();
+            }
+            for item in &fresh {
+                cache.insert(
+                    item.id.clone(),
+                    (item.cover_url.clone(), item.artist_id.clone()),
+                );
+            }
+            out.extend(fresh);
+        }
+        out
+    }
+
+    /// Single-track on-demand lookup for `album_id` (ONLY called when user clicks "View Album" on an embed track).
+    pub async fn get_track_album_id(&self, track_id: String) -> Result<String, String> {
+        let clean = track_id.trim();
+        if clean.is_empty() {
+            return Err("缺少曲目 ID".to_string());
+        }
+        let url = format!("https://api.spotify.com/v1/tracks/{clean}");
+        let resp = self.get_with_retry("get_track_album_id", &url).await?;
+        if !resp.status().is_success() {
+            return Err(self
+                .format_and_log_http_err("get_track_album_id", &url, "读取专辑信息失败", resp)
+                .await);
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        val.pointer("/album/id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "未找到专辑信息".to_string())
+    }
+
+    /// Follow (save) an external public user playlist into the current user's Spotify library.
+    pub async fn follow_playlist(&self, playlist_id: String) -> Result<(), String> {
+        let clean = playlist_id.trim();
+        if clean.is_empty() {
+            return Err("缺少歌单 ID".to_string());
+        }
+        let token = self.valid_access_token().await?;
+        let url = format!("https://api.spotify.com/v1/playlists/{clean}/followers");
+        let resp = self
+            .client()
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "public": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(self
+                .format_and_log_http_err("follow_playlist", &url, "收藏歌单失败", resp)
+                .await)
+        }
+    }
+
+    /// Unfollow (remove from library / delete own) a Spotify playlist.
+    pub async fn unfollow_playlist(&self, playlist_id: String) -> Result<(), String> {
+        let clean = playlist_id.trim();
+        if clean.is_empty() || clean == "__liked__" {
+            return Err("无法移除该歌单".to_string());
+        }
+        let token = self.valid_access_token().await?;
+        let url = format!("https://api.spotify.com/v1/playlists/{clean}/followers");
+        let resp = self
+            .client()
+            .delete(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            {
+                let mut snaps = self.playlist_snapshots.lock().await;
+                snaps.1.retain(|m| m.id != clean);
+            }
+            {
+                let mut idx = self.playlist_index.lock().await;
+                if idx.remove(clean).is_some() {
+                    drop(idx);
+                    self.save_playlist_index().await;
+                }
+            }
+            Ok(())
+        } else {
+            Err(self
+                .format_and_log_http_err("unfollow_playlist", &url, "移出曲库失败", resp)
+                .await)
+        }
+    }
+
+    /// Edit own playlist metadata (name, description, public/private).
+    pub async fn update_playlist(
+        &self,
+        playlist_id: String,
+        name: String,
+        description: String,
+        is_public: bool,
+    ) -> Result<(), String> {
+        let clean = playlist_id.trim();
+        let clean_name = name.trim();
+        if clean.is_empty() || clean == "__liked__" {
+            return Err("无法编辑该歌单".to_string());
+        }
+        if clean_name.is_empty() {
+            return Err("请输入歌单名称".to_string());
+        }
+        let token = self.valid_access_token().await?;
+        let url = format!("https://api.spotify.com/v1/playlists/{clean}");
+        let resp = self
+            .client()
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "name": clean_name,
+                "description": description.trim(),
+                "public": is_public
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 403 {
+            return Err("缺少歌单写入权限或无权编辑此歌单".to_string());
+        }
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(self
+                .format_and_log_http_err("update_playlist", &url, "编辑歌单失败", resp)
+                .await)
+        }
+    }
+
+    async fn get_current_user_id(&self, token: &str) -> Option<String> {
+        if let Some(id) = self.cached_user_id.lock().await.clone() {
+            return Some(id);
+        }
+        let resp = self
+            .client()
+            .get("https://api.spotify.com/v1/me")
+            .bearer_auth(token)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let uid = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        *self.cached_user_id.lock().await = Some(uid.clone());
+        Some(uid)
+    }
+
+    /// Parse any pasted Spotify playlist URL / URI / bare ID and resolve its title, cover &
+    /// track count via Spotify's official public Embed page (falling back to oEmbed).
+    pub async fn resolve_playlist_shortcut(
+        &self,
+        raw_input: String,
+    ) -> Result<PlaylistShortcutMeta, String> {
+        let trimmed = raw_input.trim();
+        let id = Self::extract_playlist_id(trimmed)
+            .ok_or_else(|| "无法识别歌单链接或 URI".to_string())?;
+        let uri = format!("spotify:playlist:{id}");
+        let canonical_url = format!("https://open.spotify.com/playlist/{id}");
+
+        let mut name = String::new();
+        let mut cover_url = String::new();
+        let mut track_count: u32 = 0;
+
+        // 1. Official public Embed page gives title + HD cover + track count (up to 100)
+        if let Some(embed) = self.fetch_public_embed_playlist(&id).await {
+            if !embed.name.is_empty() && embed.name != "Spotify 歌单" {
+                name = embed.name;
+            }
+            if !embed.cover_url.is_empty() {
+                cover_url = embed.cover_url;
+            }
+            track_count = embed.tracks.len() as u32;
+        }
+
+        // 2. Fallback to public oEmbed if embed didn't return title/cover
+        if name.is_empty() || cover_url.is_empty() {
+            let oembed_url = format!(
+                "https://open.spotify.com/oembed?url={}",
+                urlencoding::encode(&canonical_url)
+            );
+            if let Ok(resp) = self
+                .client()
+                .get(&oembed_url)
+                .timeout(Duration::from_millis(3500))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        if name.is_empty() {
+                            if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
+                                let clean = t.trim();
+                                if !clean.is_empty() && !clean.eq_ignore_ascii_case("spotify") {
+                                    name = clean.to_string();
+                                }
+                            }
+                        }
+                        if cover_url.is_empty() {
+                            if let Some(thumb) = v.get("thumbnail_url").and_then(|x| x.as_str()) {
+                                cover_url = thumb.trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if name.is_empty() {
+            let tail: String = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+            name = format!("Spotify 歌单 · {tail}");
+        }
+
+        Ok(PlaylistShortcutMeta {
+            id,
+            uri,
+            name,
+            cover_url,
+            track_count,
+        })
+    }
+
+    fn extract_playlist_id(raw: &str) -> Option<String> {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        // Match `spotify:playlist:<id>`
+        if let Some(idx) = clean.find("spotify:playlist:") {
+            let rest = &clean[idx + "spotify:playlist:".len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if id.len() >= 15 && id.len() <= 32 {
+                return Some(id);
+            }
+        }
+        // Match `https://open.spotify.com/.../playlist/<id>?...`
+        if let Some(idx) = clean.find("/playlist/") {
+            let rest = &clean[idx + "/playlist/".len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if id.len() >= 15 && id.len() <= 32 {
+                return Some(id);
+            }
+        }
+        // Match bare Spotify base62 ID (typically 22 chars)
+        if clean.len() >= 18
+            && clean.len() <= 32
+            && clean.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Some(clean.to_string());
+        }
+        None
     }
 
     pub async fn play_context_at_position(
@@ -1572,9 +2167,27 @@ impl SpotifyByokClient {
         artist_id: String,
         artist_name_hint: String,
     ) -> Result<ArtistDetail, String> {
-        let token = self.valid_access_token().await?;
+        if let Some(wait_s) = self.rate_limit_remaining_secs("catalog").await {
+            return Err(format!("Spotify 接口限流，请 {} 秒后重试", wait_s));
+        }
 
         let artist_url = format!("https://api.spotify.com/v1/artists/{}", artist_id);
+        let artist_resp = self
+            .get_with_retry("get_artist_detail", &artist_url)
+            .await?;
+        if !artist_resp.status().is_success() {
+            return Err(self
+                .format_and_log_http_err(
+                    "get_artist_detail",
+                    &artist_url,
+                    "读取歌手信息失败",
+                    artist_resp,
+                )
+                .await);
+        }
+        let a_val: serde_json::Value = artist_resp.json().await.map_err(|e| e.to_string())?;
+        let token = self.valid_access_token().await?;
+
         let albums_url = format!(
             "https://api.spotify.com/v1/artists/{}/albums?include_groups=album,single&limit=8",
             artist_id
@@ -1590,7 +2203,7 @@ impl SpotifyByokClient {
             None
         };
 
-        // Fire all 3 requests concurrently (skips deprecated 2026 /top-tracks 403 hop -> ~3-4x faster!)
+        // Fire albums + top-tracks search concurrently ONLY after artist endpoint succeeded (avoids 3x waste on 429)
         let http_albums = self.client();
         let tok_albums = token.clone();
         let albums_handle = tokio::spawn(async move {
@@ -1607,29 +2220,10 @@ impl SpotifyByokClient {
             }
         });
 
-        let artist_resp = self
-            .client()
-            .get(&artist_url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
         let albums_res = albums_handle
             .await
             .map_err(|e| e.to_string())?;
         let search_opt = search_handle.await.ok().flatten();
-
-        if !artist_resp.status().is_success() {
-            return Err(self
-                .format_and_log_http_err(
-                    "get_artist_detail",
-                    &artist_url,
-                    "读取歌手信息失败",
-                    artist_resp,
-                )
-                .await);
-        }
-        let a_val: serde_json::Value = artist_resp.json().await.map_err(|e| e.to_string())?;
         let name = a_val
             .get("name")
             .and_then(|v| v.as_str())
@@ -1906,6 +2500,9 @@ impl SpotifyByokClient {
             val.get("total").and_then(|v| v.as_u64()).map(|n| n as u32)
         });
 
+        // Resolve current user ID once (cached) so we know which playlists are owned/editable
+        let me_id = self.get_current_user_id(&token).await;
+
         let mut out = Vec::new();
         let mut snapshots = Vec::new();
         let mut next_url = Some("https://api.spotify.com/v1/me/playlists?limit=50".to_string());
@@ -1960,6 +2557,23 @@ impl SpotifyByokClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let owner_id = item
+                        .get("owner")
+                        .and_then(|o| o.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let is_owner = me_id
+                        .as_deref()
+                        .is_some_and(|me| !owner_id.is_empty() && me == owner_id);
+                    let description = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let is_public = item
+                        .get("public")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let track_count = item
                         .get("items")
                         .and_then(|t| t.get("total"))
@@ -1991,6 +2605,9 @@ impl SpotifyByokClient {
                         owner,
                         track_count,
                         cover_url,
+                        is_owner,
+                        description,
+                        is_public,
                     });
                 }
             }
@@ -2025,6 +2642,9 @@ impl SpotifyByokClient {
                     owner: "Spotify".to_string(),
                     track_count: liked_total,
                     cover_url: String::new(),
+                    is_owner: false,
+                    description: String::new(),
+                    is_public: false,
                 },
             );
         }
@@ -2092,10 +2712,35 @@ impl SpotifyByokClient {
             return self.get_liked_songs_detail(&token).await;
         }
 
-        // 1. Fetch playlist metadata + first embedded page
+        // Official Spotify editorial/algorithmic playlists (`37i9d...`) are blocked on Dev Mode
+        // Web API (/v1/playlists/{id} returns 404). Go straight to Spotify's official public Embed
+        // page (zero Web API quota cost).
+        if playlist_id.starts_with("37i9d") {
+            if let Some(detail) = self.fetch_public_embed_playlist(&playlist_id).await {
+                return Ok(detail);
+            }
+            return Ok(PlaylistDetail {
+                id: playlist_id.clone(),
+                uri: format!("spotify:playlist:{playlist_id}"),
+                name: "Spotify 歌单".to_string(),
+                owner: "Spotify".to_string(),
+                cover_url: String::new(),
+                tracks: Vec::new(),
+            });
+        }
+
+        // 1. Fetch user/public playlist metadata + first embedded page directly from Spotify Web API
+        //    (NEVER fall back to public Embed on 429 for user playlists, because Embed returns
+        //     oldest-first ordering & playlist cover instead of newest-first + individual album covers!)
         let meta_url = format!("https://api.spotify.com/v1/playlists/{}", playlist_id);
         let meta_resp = self.get_with_retry("get_playlist_detail", &meta_url).await?;
-        if meta_resp.status().as_u16() == 403 {
+        let meta_status = meta_resp.status().as_u16();
+        if meta_status == 403 || meta_status == 404 {
+            if let Some(detail) = self.fetch_public_embed_playlist(&playlist_id).await {
+                return Ok(detail);
+            }
+        }
+        if meta_status == 403 {
             let _ = self
                 .format_and_log_http_err("get_playlist_detail", &meta_url, "读取歌单受限", meta_resp)
                 .await;
@@ -2463,6 +3108,9 @@ impl SpotifyByokClient {
             owner,
             track_count,
             cover_url: String::new(),
+            is_owner: true,
+            description: description.trim().to_string(),
+            is_public,
         })
     }
 
@@ -2714,7 +3362,7 @@ impl SpotifyByokClient {
                 need_ids.push(tid);
             }
         }
-        if !need_ids.is_empty() {
+        if !need_ids.is_empty() && self.rate_limit_remaining_secs("liked").await.is_none() {
             if let Ok(liked_flags) = self.check_tracks_liked(need_ids).await {
                 for (j, flag) in liked_flags.into_iter().enumerate() {
                     if flag {
@@ -2759,10 +3407,11 @@ impl SpotifyByokClient {
         // Single-flight guard so rapid track clicks share one incremental index sync
         let _sync_guard = self.index_sync_lock.lock().await;
 
-        // Refresh playlist snapshot list if empty or older than 45s
+        // Refresh playlist snapshot list if empty or older than 5 minutes (aligned with Library cache;
+        // add/remove mutations already update snapshot_id in memory immediately -> <2ms warm lookup!)
         let mut snapshots = {
             let g = self.playlist_snapshots.lock().await;
-            if !g.1.is_empty() && now_unix().saturating_sub(g.0) <= 45 {
+            if !g.1.is_empty() && now_unix().saturating_sub(g.0) <= 300 {
                 g.1.clone()
             } else {
                 Vec::new()
@@ -2888,6 +3537,12 @@ impl SpotifyByokClient {
                     last_id = item.id.clone();
                     item.added_at = entry
                         .get("played_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    item.context_uri = entry
+                        .get("context")
+                        .and_then(|c| c.get("uri"))
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
@@ -3490,6 +4145,7 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
         duration_sec,
         is_local,
         added_at: String::new(),
+        context_uri: String::new(),
         playlist_position: None,
     }
 }

@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 declare const __APP_VERSION__: string;
-import { Eye, Globe, Power, RotateCcw } from "lucide-react";
+import { Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
 
 export interface TrayMenuState {
@@ -18,17 +18,19 @@ interface TrayMenuCardProps {
   palette: [string, string, string];
   isPlaying: boolean;
   liquidEnabled: boolean;
+  byokConnected: boolean;
   onClose: () => void;
   onToggleIsland: () => void;
   onResetPosition: () => void;
   onToggleSpotifyOnly: () => void;
   onToggleLiquid: () => void;
   onSelectLocale: (pref: LocalePref) => void;
+  onConnectSpotify: () => void;
+  onDisconnectByok: () => void;
   onQuit: () => void;
 }
 
 const CARD_WIDTH = 224;
-const CARD_HEIGHT = 288;
 const EDGE_PAD = 10;
 
 function LiquidRippleIcon({ size = 13.5 }: { size?: number }) {
@@ -78,20 +80,32 @@ export function TrayMenuCard({
   palette,
   isPlaying,
   liquidEnabled,
+  byokConnected,
   onClose,
   onToggleIsland,
   onResetPosition,
   onToggleSpotifyOnly,
   onToggleLiquid,
   onSelectLocale,
+  onConnectSpotify,
+  onDisconnectByok,
   onQuit,
 }: TrayMenuCardProps) {
   const locale = useLocale();
   const localePref = useLocalePref();
   const openedAtRef = useRef(0);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!menu.open) return;
+    if (!menu.open) {
+      setConfirmDisconnect(false);
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
+      return;
+    }
     openedAtRef.current = performance.now();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -106,9 +120,14 @@ export function TrayMenuCard({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onBlur);
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
     };
   }, [menu.open, onClose]);
 
+  const cardHeight = 322;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
   const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
 
@@ -117,9 +136,9 @@ export function TrayMenuCard({
   const anchorX = menu.x > 0 ? menu.x - CARD_WIDTH + 22 : vw - CARD_WIDTH - EDGE_PAD;
   const left = Math.max(EDGE_PAD, Math.min(vw - CARD_WIDTH - EDGE_PAD, anchorX));
   const rawTop = nearBottom
-    ? (menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD) - CARD_HEIGHT
+    ? (menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD) - cardHeight
     : Math.max(EDGE_PAD, menu.y + 8);
-  const top = Math.max(EDGE_PAD, Math.min(vh - CARD_HEIGHT - EDGE_PAD, rawTop));
+  const top = Math.max(EDGE_PAD, Math.min(vh - cardHeight - EDGE_PAD, rawTop));
 
   const accent = palette[0] || "#c4c9d6";
 
@@ -288,6 +307,57 @@ export function TrayMenuCard({
                   ))}
                 </div>
               </div>
+
+              {byokConnected ? (
+                <button
+                  type="button"
+                  className={`tray-menu-item tray-disconnect-item ${confirmDisconnect ? "tray-item-danger-armed" : ""}`}
+                  role="menuitem"
+                  onClick={() => {
+                    if (!confirmDisconnect) {
+                      setConfirmDisconnect(true);
+                      if (confirmTimerRef.current !== null) {
+                        window.clearTimeout(confirmTimerRef.current);
+                      }
+                      confirmTimerRef.current = window.setTimeout(() => {
+                        setConfirmDisconnect(false);
+                        confirmTimerRef.current = null;
+                      }, 3500);
+                      return;
+                    }
+                    setConfirmDisconnect(false);
+                    onDisconnectByok();
+                    onClose();
+                  }}
+                >
+                  <span className="tray-item-left">
+                    <Unlink size={13.5} strokeWidth={2.05} />
+                    <span className="tray-cross-dissolve">
+                      <span className={`tray-cross-layer ${confirmDisconnect ? "is-out" : "is-in"}`}>
+                        {t("trayDisconnectSpotify", locale)}
+                      </span>
+                      <span className={`tray-cross-layer ${confirmDisconnect ? "is-in" : "is-out"}`}>
+                        {t("trayConfirmDisconnect", locale)}
+                      </span>
+                    </span>
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="tray-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    onConnectSpotify();
+                    onClose();
+                  }}
+                >
+                  <span className="tray-item-left">
+                    <Link2 size={13.5} strokeWidth={2.05} />
+                    <span>{t("trayConnectSpotify", locale)}</span>
+                  </span>
+                </button>
+              )}
 
               <div className="tray-menu-divider" />
 

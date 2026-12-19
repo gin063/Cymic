@@ -220,11 +220,16 @@ interface GravityPhysicsState {
   prevBars: Float32Array;
   caps: Float32Array;
   capVel: Float32Array;
+  capBounced: Uint8Array;
   capAlpha: Float32Array;
+  vfdLitRows: Uint8Array;
+  vfdLastDir: Int8Array;
+  vfdDebounce: Float32Array;
   needleH: Float32Array;
 }
 
 const MAX_COLS = 44;
+const VFD_ROWS = 12;
 
 function createPhysicsState(): GravityPhysicsState {
   const capAlpha = new Float32Array(MAX_COLS);
@@ -234,7 +239,11 @@ function createPhysicsState(): GravityPhysicsState {
     prevBars: new Float32Array(MAX_COLS),
     caps: new Float32Array(MAX_COLS),
     capVel: new Float32Array(MAX_COLS),
+    capBounced: new Uint8Array(MAX_COLS),
     capAlpha,
+    vfdLitRows: new Uint8Array(MAX_COLS),
+    vfdLastDir: new Int8Array(MAX_COLS),
+    vfdDebounce: new Float32Array(MAX_COLS),
     needleH: new Float32Array(MAX_COLS),
   };
 }
@@ -258,6 +267,46 @@ function hexToRgb(hex: string): [number, number, number] {
     Math.round(luma + (r - luma) * 0.72),
     Math.round(luma + (g - luma) * 0.72),
     Math.round(luma + (b - luma) * 0.72),
+  ];
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) * 0.5;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h / 6, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  if (s <= 0.001) {
+    const v = Math.round(l * 255);
+    return [v, v, v];
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  return [
+    Math.round(hue2rgb(h + 1 / 3) * 255),
+    Math.round(hue2rgb(h) * 255),
+    Math.round(hue2rgb(h - 1 / 3) * 255),
   ];
 }
 
@@ -345,16 +394,20 @@ export function ExpandedSpectrum({
         y = y + v * dt - 0.5 * gravity * dt * dt;
         v = v - gravity * dt;
 
-        // 2. Collision with the rising/supporting column (tight push-up + inertial toss + damped micro-bounce)
+        // 2. Collision with the rising/supporting column or floor
+        //    (tight push-up + inertial toss preserved; single damped micro-bounce on drop)
         if (y <= bar) {
           y = bar;
           if (barVel > 0.15) {
             // Transfer controlled upward impulse on drum/note hits so cap coasts naturally to a parabolic apex
             const launchVel = Math.min(1.12, barVel * 0.14);
             v = Math.max(v, launchVel);
-          } else if (v < -0.55) {
-            // Subtle damped micro-bounce when dropping onto a lower bar or floor
-            v = -v * 0.2;
+            phys.capBounced[i] = 0;
+          } else if (!phys.capBounced[i] && v < -1.15) {
+            // Single realistic damped physical micro-bounce (~3-4px on strong drops, zero chatter)
+            const restitution = bar <= 0.004 ? 0.31 : 0.34;
+            v = Math.min(1.32, -v * restitution);
+            phys.capBounced[i] = 1;
           } else {
             v = 0;
           }
@@ -367,11 +420,7 @@ export function ExpandedSpectrum({
         }
         if (y <= 0.0) {
           y = 0.0;
-          if (v < -0.55) {
-            v = -v * 0.16;
-          } else if (v < 0) {
-            v = 0;
-          }
+          if (v < 0) v = 0;
         }
 
         phys.caps[i] = y;
@@ -386,6 +435,63 @@ export function ExpandedSpectrum({
             ? 1 - Math.exp(-dt * 5.8)
             : 1 - Math.exp(-dt * 1.85);
         phys.capAlpha[i] += (targetAlpha - phys.capAlpha[i]) * alphaRate;
+      }
+    };
+
+    const stepVfdPhysics = (dt: number, bins: number[], count: number, playing: boolean) => {
+      const binLen = bins.length;
+      // Snappy modern electronic response: fast rise + brisk crisp fall
+      const barAttack = 1 - Math.exp(-dt * 95);
+      const barDecay = 1 - Math.exp(-dt * 38);
+      // Hardware-style Schmitt Trigger hysteresis (0.44-row deadband) + 55ms 1-cell reversal guard
+      // -> 100% solid full-brightness cells (top cell NEVER darker) + zero boundary jitter flicker
+      const turnOnFrac = 0.62;
+      const turnOffFrac = 0.18;
+      const reversalLockSec = 0.055;
+
+      for (let i = 0; i < count; i++) {
+        let target = 0;
+        if (playing && binLen > 0) {
+          const pos = (i / Math.max(1, count - 1)) * (binLen - 1);
+          const idx0 = Math.floor(pos);
+          const idx1 = Math.min(binLen - 1, idx0 + 1);
+          const frac = pos - idx0;
+          target = bins[idx0] * (1 - frac) + bins[idx1] * frac;
+        }
+
+        const prevBar = phys.bars[i];
+        const nextBar = prevBar + (target - prevBar) * (target > prevBar ? barAttack : barDecay);
+        const bar = nextBar < 0.002 ? 0 : nextBar;
+        phys.bars[i] = bar;
+
+        if (phys.vfdDebounce[i] > 0) {
+          phys.vfdDebounce[i] = Math.max(0, phys.vfdDebounce[i] - dt);
+        }
+
+        const barRows = bar * VFD_ROWS;
+        const cur = phys.vfdLitRows[i];
+        let next = cur;
+
+        while (next < VFD_ROWS && barRows >= next + turnOnFrac) {
+          next++;
+        }
+        while (next > 0 && barRows <= next - 1 + turnOffFrac) {
+          next--;
+        }
+
+        if (next !== cur) {
+          const delta = next - cur;
+          const dir = delta > 0 ? 1 : -1;
+          const isMicroReversal =
+            Math.abs(delta) === 1 &&
+            dir === -phys.vfdLastDir[i] &&
+            phys.vfdDebounce[i] > 0;
+          if (!isMicroReversal) {
+            phys.vfdLitRows[i] = next;
+            phys.vfdLastDir[i] = dir;
+            phys.vfdDebounce[i] = reversalLockSec;
+          }
+        }
       }
     };
 
@@ -420,8 +526,17 @@ export function ExpandedSpectrum({
         drawGravityCaps(ctx, cssW, cssH, count, phys, c1, c2, playing);
       } else if (mode === "matrix") {
         const count = 28;
-        stepPhysics(dt, sp.bins, count, playing);
-        drawVfdMatrix(ctx, cssW, cssH, count, phys, c1, c2, playing);
+        stepVfdPhysics(dt, sp.bins, count, playing);
+        drawVfdMatrix(
+          ctx,
+          cssW,
+          cssH,
+          count,
+          phys,
+          parseHexRgb(pal[0]),
+          parseHexRgb(pal[1]),
+          playing
+        );
       } else {
         const count = 40;
         drawMirroredNeedles(ctx, cssW, cssH, count, dt, sp.bins, phys, c1, c2, playing);
@@ -441,6 +556,14 @@ export function ExpandedSpectrum({
           ) {
             settled = false;
             break;
+          }
+        }
+        if (settled && mode === "matrix") {
+          for (let i = 0; i < 28; i++) {
+            if (phys.vfdLitRows[i] > 0) {
+              settled = false;
+              break;
+            }
           }
         }
         if (settled) {
@@ -557,7 +680,8 @@ function drawGravityCaps(
 }
 
 /**
- * 2. Hi-Fi Segmented VFD Matrix + Quantized Gravity Cap with subtle VFD phosphor bloom
+ * 2. Pure Segmented VFD Matrix — true same-hue HSL dark-to-light gradient (row 9 brightest)
+ *    with 100% solid full-brightness cells + Schmitt Trigger anti-flicker hysteresis
  */
 function drawVfdMatrix(
   ctx: CanvasRenderingContext2D,
@@ -569,62 +693,51 @@ function drawVfdMatrix(
   c2: [number, number, number],
   isPlaying: boolean
 ) {
-  const rows = 9;
+  const rows = VFD_ROWS;
   const colGap = 4.5;
-  const rowGap = 1.9;
+  const rowGap = 1.3;
   const colW = (w - colGap * (count - 1)) / count;
   const cellH = (h - rowGap * (rows - 1) - 1) / rows;
 
+  const [h1, s1] = rgbToHsl(c1[0], c1[1], c1[2]);
+  const [h2, s2] = rgbToHsl(c2[0], c2[1], c2[2]);
+  // Shortest circular hue arc prevents complementary pairs (e.g. blue + yellow) from collapsing to gray
+  let dh = h2 - h1;
+  if (dh > 0.5) dh -= 1;
+  if (dh < -0.5) dh += 1;
+
   for (let i = 0; i < count; i++) {
     const t = i / Math.max(1, count - 1);
-    const colRgb: [number, number, number] = [
-      Math.round(c1[0] + (c2[0] - c1[0]) * t),
-      Math.round(c1[1] + (c2[1] - c1[1]) * t),
-      Math.round(c1[2] + (c2[2] - c1[2]) * t),
-    ];
+    const interpSat = s1 + (s2 - s1) * t;
+    let hue: number;
+    if (s1 > 0.1 && s2 <= 0.06) {
+      hue = h1;
+    } else if (s2 > 0.1 && s1 <= 0.06) {
+      hue = h2;
+    } else {
+      hue = (h1 + dh * t + 1) % 1;
+    }
+    // Smooth continuous chroma boost (eliminates abrupt gray cliff on mixed covers)
+    const vividFactor = Math.min(1, Math.max(0, (interpSat - 0.04) / 0.14));
+    const boostedSat = Math.min(0.92, Math.max(0.48, interpSat * 1.12));
+    const baseSat = interpSat * (1 - vividFactor) + boostedSat * vividFactor;
 
     const x = i * (colW + colGap);
-    const litRows = Math.round(phys.bars[i] * rows);
-    const capRow = phys.caps[i] > 0.03 ? Math.min(rows - 1, Math.floor(phys.caps[i] * rows)) : -1;
-    const capAlpha = Math.max(0.16, Math.min(0.96, phys.capAlpha[i]));
+    const litRows = phys.vfdLitRows[i];
 
     for (let r = 0; r < rows; r++) {
       const y = h - 0.5 - (r + 1) * cellH - r * rowGap;
-      if (r === capRow && capRow >= litRows) {
-        // Tight VFD phosphor micro-halo on peak block
-        const glowStrength = Math.max(0, (capAlpha - 0.22) / 0.74);
-        if (glowStrength > 0.02) {
-          const cx = x + colW * 0.5;
-          const cy = y + cellH * 0.5;
-          const rad = Math.max(5, colW * 1.05);
-          const g = ctx.createRadialGradient(cx, cy, 0.5, cx, cy, rad);
-          g.addColorStop(0, `rgba(255, 255, 255, ${(0.24 * glowStrength).toFixed(3)})`);
-          g.addColorStop(0.5, rgba(colRgb, 0.14 * glowStrength));
-          g.addColorStop(1, rgba(colRgb, 0));
-          ctx.save();
-          ctx.globalCompositeOperation = "lighter";
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-        }
-        ctx.fillStyle = `rgba(255, 255, 255, ${capAlpha.toFixed(3)})`;
-      } else if (r < litRows) {
-        const levelRatio = (r + 1) / rows;
-        // Subtle phosphor halo on top 2 active segments
-        if (isPlaying && r >= litRows - 2 && levelRatio > 0.35) {
-          ctx.save();
-          ctx.globalCompositeOperation = "lighter";
-          ctx.fillStyle = rgba(colRgb, 0.14 * levelRatio);
-          ctx.beginPath();
-          ctx.roundRect(x - 1.2, y - 0.9, colW + 2.4, cellH + 1.8, 2);
-          ctx.fill();
-          ctx.restore();
-        }
-        ctx.fillStyle = rgba(colRgb, isPlaying ? 0.36 + levelRatio * 0.56 : 0.22);
-      } else {
+
+      if (r >= litRows) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+      } else {
+        // Every lit cell renders at 100% full solid opacity -> top lit cell is STRICTLY brightest
+        const yFrac = r / Math.max(1, rows - 1);
+        const light = 0.34 + yFrac * 0.44;
+        const sat = baseSat * (0.94 + yFrac * 0.12);
+        const [rr, gg, bb] = hslToRgb(hue, Math.min(0.95, sat), light);
+        const alpha = isPlaying ? 0.78 + yFrac * 0.20 : 0.26;
+        ctx.fillStyle = `rgba(${rr}, ${gg}, ${bb}, ${alpha.toFixed(3)})`;
       }
 
       ctx.beginPath();

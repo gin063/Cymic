@@ -245,8 +245,21 @@ img {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  padding: 0;
+  line-height: 0;
   cursor: pointer;
   transition: color 160ms ease, opacity 120ms ease;
+}
+
+.flat-icon-btn svg,
+.overlay-icon-btn svg,
+.volume-btn svg,
+.row-more-btn svg,
+.track-menu-item svg,
+.tray-menu-item svg,
+.shortcut-remove-btn svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .flat-icon-btn.compact-cell {
@@ -603,10 +616,11 @@ img {
     rgba(0, 0, 0, 0) 100%
   );
   transition: transform 350ms ease;
+  transform: scale(var(--cover-fit-scale, 1.025));
 }
 
 .poster-hero:hover:not(:has(.poster-top-controls:hover)) .poster-hero-img {
-  transform: scale(1.02);
+  transform: scale(calc(var(--cover-fit-scale, 1.025) * 1.025));
 }
 
 .poster-hero-placeholder {
@@ -832,6 +846,7 @@ img {
   display: flex;
   align-items: center;
   gap: 5px;
+  padding-right: 6px;
 }
 
 /* Right Side Panel (328px wide, subtle dark tint over unified album-tinted smoked glass) */
@@ -909,7 +924,7 @@ img {
   position: absolute;
   top: 4px;
   right: 1px;
-  bottom: 4px;
+  bottom: 20px;
   width: 14px;
   z-index: 14;
   pointer-events: none;
@@ -990,6 +1005,7 @@ img {
 .side-panel-scroll {
   width: 100%;
   position: relative;
+  padding-bottom: 16px;
 }
 
 /* Artist Page View */
@@ -1785,6 +1801,7 @@ img {
   align-items: center;
   gap: 5px;
   width: 98px;
+  padding-right: 6px;
   justify-content: flex-end;
 }
 
@@ -1895,17 +1912,17 @@ img {
   position: relative;
   max-width: 100%;
   border: none;
-  border-radius: 11px;
+  border-radius: 13px;
   padding: 7px 14px;
-  background: #f2f2f5;
+  background: #0c0c10;
+  overflow: hidden;
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
   transform: translateY(4px);
   box-shadow:
-    0 10px 24px -4px rgba(0, 0, 0, 0.72),
-    0 3px 8px -1px rgba(0, 0, 0, 0.48),
-    0 1px 2px rgba(0, 0, 0, 0.35);
+    0 12px 28px -4px rgba(0, 0, 0, 0.78),
+    0 2px 8px rgba(0, 0, 0, 0.48);
   transition:
     opacity 420ms cubic-bezier(0.4, 0, 0.2, 1),
     transform 420ms cubic-bezier(0.4, 0, 0.2, 1);
@@ -1920,11 +1937,23 @@ img {
     transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.island-toast.is-error {
-  background: #f2f2f5;
+.island-toast.is-error .track-menu-glow {
+  background:
+    radial-gradient(
+      140% 95% at 12% 0%,
+      rgba(248, 113, 113, 0.2) 0%,
+      transparent 66%
+    ),
+    radial-gradient(
+      110% 80% at 96% 100%,
+      rgba(248, 113, 113, 0.08) 0%,
+      transparent 64%
+    );
 }
 
 .island-toast-text {
+  position: relative;
+  z-index: 2;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -1933,13 +1962,345 @@ img {
   font-weight: 500;
   font-synthesis: none;
   line-height: 1.4;
-  color: #09090b;
+  color: rgba(255, 255, 255, 0.9);
   letter-spacing: 0.01em;
-  -webkit-font-smoothing: subpixel-antialiased;
 }
 
 .island-toast.is-error .island-toast-text {
-  color: #b91c1c;
+  color: #fca5a5;
+}
+
+/* Secondary Confirmation Bar — shares exact .track-menu-card obsidian surface & Toast anchor */
+.island-confirm-card {
+  position: absolute;
+  bottom: 0;
+  max-width: 100%;
+  border: none;
+  border-radius: 13px;
+  background: #0c0c10;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  box-shadow:
+    0 12px 28px -4px rgba(0, 0, 0, 0.78),
+    0 2px 8px rgba(0, 0, 0, 0.48);
+  transition:
+    opacity 420ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 420ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.island-confirm-card.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.island-confirm-inner {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 13px;
+}
+
+.island-confirm-text {
+  font-size: 12px;
+  font-weight: 500;
+  font-synthesis: none;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.9);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.island-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.island-confirm-cancel,
+.island-confirm-ok {
+  border: none;
+  border-radius: 7px;
+  height: 22px;
+  padding: 0 9px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-synthesis: none;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.island-confirm-cancel {
+  background: transparent;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.island-confirm-cancel:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.island-confirm-ok {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
+.island-confirm-ok:hover {
+  background: rgba(248, 113, 113, 0.28);
+  color: #fee2e2;
+}
+
+/* Bottom-right single-corner aspect-ratio-locked resize handle (0.75x ~ 1.25x)
+   Symmetric 2-stage linear-breathing state machine:
+   - Enter canvas (0 -> 0.36): 640ms gentle linear-breathing rise
+   - Enter handle (0.36 -> 0.96): 520ms smooth brighten
+   - Leave handle inside canvas (0.96 -> 0.36): 620ms gentle dim and hold
+   - Leave canvas from handle: 620ms dim + 420ms hold -> 760ms slow fade to 0
+   - Leave canvas from elsewhere: 420ms hold -> 760ms slow fade to 0 */
+.island-resize-handle {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  z-index: 48;
+  width: 32px;
+  height: 32px;
+  /* Diagonal bottom-right corner triangle: keeps full visual 3-dot arc clickable
+     while making the upper-left area 100% click-through to the volume slider! */
+  clip-path: polygon(100% 10%, 100% 100%, 10% 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: nwse-resize;
+  color: rgba(255, 255, 255, 0.56);
+  opacity: 0;
+  transform: scale(var(--ui-scale, 1));
+  transform-origin: bottom right;
+  will-change: opacity;
+  transition:
+    opacity 760ms cubic-bezier(0.35, 0.12, 0.25, 1),
+    color 520ms cubic-bezier(0.35, 0.12, 0.25, 1);
+}
+
+.island-resize-handle.is-compact-card {
+  right: 2px;
+  bottom: 2px;
+}
+
+.island-resize-handle.is-dim {
+  opacity: 0.36;
+  color: rgba(255, 255, 255, 0.56);
+  transition:
+    opacity 640ms cubic-bezier(0.35, 0.12, 0.25, 1),
+    color 620ms cubic-bezier(0.35, 0.12, 0.25, 1);
+}
+
+.island-resize-handle.is-bright,
+.island-resize-handle.is-resizing {
+  opacity: 0.96;
+  color: #ffffff;
+  transition:
+    opacity 520ms cubic-bezier(0.35, 0.12, 0.25, 1),
+    color 520ms cubic-bezier(0.35, 0.12, 0.25, 1);
+}
+
+/* Double-buffered seamless track cross-dissolve (Big Card, Small Card, Compact Pill):
+   - Covers keep previous opaque image at opacity:1 underneath while incoming fades 0->1 (zero dark dip!)
+   - Metadata text layers cross-dissolve simultaneously in a zero-jump grid cell */
+.cover-dissolve-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.cover-dissolve-box > .is-dissolve-base,
+.cover-dissolve-box > .is-dissolve-in {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.cover-dissolve-box > .is-dissolve-in {
+  will-change: opacity;
+  animation: cymic-cover-dissolve-in 380ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+}
+
+@keyframes cymic-cover-dissolve-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.track-meta-dissolve-host {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  align-items: center;
+}
+
+.track-meta-dissolve-host.is-compact {
+  overflow: hidden;
+}
+
+.track-meta-layer {
+  grid-area: 1 / 1;
+  min-width: 0;
+  width: 100%;
+}
+
+.track-meta-layer.is-dissolve-out {
+  pointer-events: none;
+  will-change: opacity;
+  animation: cymic-text-dissolve-out 260ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+}
+
+.track-meta-layer.is-dissolve-in {
+  will-change: opacity;
+  animation: cymic-text-dissolve-in 260ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+}
+
+.track-meta-clip {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+  max-width: 100%;
+}
+
+@keyframes cymic-text-dissolve-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes cymic-text-dissolve-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.island-resize-arc {
+  display: block;
+  pointer-events: none;
+}
+
+.island-scale-badge {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 49;
+  padding: 4px 9px;
+  border: none;
+  border-radius: 9px;
+  background: #f2f2f5;
+  color: #09090b;
+  font-family: "Michroma", "Inter", sans-serif;
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  box-shadow:
+    0 10px 24px -4px rgba(0, 0, 0, 0.72),
+    0 3px 8px -1px rgba(0, 0, 0, 0.48);
+  transition:
+    opacity 320ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 320ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.island-scale-badge.is-visible {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Playlist Link Shortcuts (Flat borderless Cymic section) */
+.shortcut-section {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shortcut-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.42);
+  letter-spacing: 0.02em;
+  padding: 0 2px;
+}
+
+.shortcut-section-label.is-compact {
+  margin-top: 8px;
+  padding: 2px 6px 2px;
+}
+
+.shortcut-cover-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #16161d;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.shortcut-cover-placeholder.is-sm {
+  border-radius: 6px;
+}
+
+.shortcut-remove-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(28, 28, 36, 0.78);
+  color: rgba(255, 255, 255, 0.94);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  opacity: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.48);
+  transition: opacity 180ms ease, background 150ms ease, color 150ms ease;
+}
+
+.release-card:hover .shortcut-remove-btn,
+.shortcut-remove-btn.is-open {
+  opacity: 1;
+}
+
+.shortcut-remove-btn:hover,
+.shortcut-remove-btn.is-open {
+  background: rgba(42, 42, 52, 0.92);
+  color: #ffffff;
 }
 
 /* =========================================================
@@ -1985,10 +2346,71 @@ img {
   flex-shrink: 0;
 }
 
-.inline-dissolve-collapse {
+/* Zero-reflow 120fps GPU search/shortcut/form stage:
+   Instead of animating `height` (which forces per-frame layout reflow across 500+ track rows!),
+   the bar/form fades & glides in via GPU `opacity + transform` while the scroll list shifts via `translate3d`. */
+.gpu-search-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  flex-shrink: 0;
-  will-change: height, opacity, margin-top;
+}
+
+.gpu-search-bar-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
+  height: 28px;
+  opacity: 0;
+  transform: translate3d(0, -10px, 0);
+  pointer-events: none;
+  will-change: opacity, transform;
+  transition:
+    opacity 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gpu-search-bar-slot.is-form {
+  height: auto;
+}
+
+.gpu-search-bar-slot.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  pointer-events: auto;
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gpu-search-list-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gpu-search-list-wrap.is-shifted {
+  transform: translate3d(0, 34px, 0);
+}
+
+.gpu-search-list-wrap.is-shifted .queue-scroll {
+  padding-bottom: 50px;
+}
+
+.gpu-search-list-wrap.is-shifted-form {
+  transform: translate3d(0, 88px, 0);
+}
+
+.gpu-search-list-wrap.is-shifted-form .queue-scroll {
+  padding-bottom: 104px;
 }
 
 .playlist-search-bar {
@@ -2071,6 +2493,7 @@ img {
   flex-direction: column;
   gap: 4px;
   padding-right: 12px;
+  padding-bottom: 16px;
 }
 
 /* Precision lyric vertical cadence: keeps 5 complete lines in Small Card (210px) and
@@ -2177,6 +2600,15 @@ img {
 
 .add-pl-indicator.is-done {
   color: rgba(255, 255, 255, 0.94);
+}
+
+.queue-item.is-syncing {
+  pointer-events: none;
+  opacity: 0.62;
+}
+
+.add-pl-indicator.is-syncing {
+  opacity: 0.35;
 }
 
 .queue-item:hover .add-pl-indicator.is-done {
@@ -2415,7 +2847,30 @@ img {
 .playlist-list-compact {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+}
+
+/* Precision 4-row cadence in Small Card Library: fills viewport cleanly and pushes the 5th cover >10px offscreen */
+.playlist-list-compact > .queue-item {
+  padding: 5px 6px;
+}
+
+/* Precision 5-row cadence in Small Card Queue / Recent (214px viewport: 5×40 + 4×3 = 212px, Row 6 starts at 215px) */
+.island-drawer .queue-list-inner {
+  gap: 3px;
+}
+
+.island-drawer .queue-list-inner > .queue-item {
+  padding: 3px 6px;
+}
+
+/* Precision 9-row cadence in Big Card Queue / Recent (436–438px viewport: 9×44 + 8×5 = 436px, Row 10 starts at 441px) */
+.poster-side-panel .queue-list-inner {
+  gap: 5px;
+}
+
+.poster-side-panel .queue-list-inner > .queue-item {
+  padding: 5px 6px;
 }
 
 .queue-cover {
@@ -2675,26 +3130,6 @@ img {
 .row-more-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
-}
-
-/* Read-only hover status checkmark for tracks already saved in any playlist / Liked */
-.row-saved-indicator {
-  width: 22px;
-  height: 22px;
-  color: rgba(255, 255, 255, 0.88);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  opacity: 0;
-  pointer-events: none;
-  cursor: default;
-  transition: opacity 150ms ease;
-}
-
-.queue-item:hover .row-saved-indicator,
-.album-track-row:hover .row-saved-indicator {
-  opacity: 1;
 }
 
 .row-more-btn:hover,
@@ -3227,6 +3662,53 @@ img {
 .tray-item-quit:hover {
   background: rgba(255, 255, 255, 0.09);
   color: #ffffff;
+}
+
+.tray-menu-item.tray-disconnect-item {
+  transition:
+    color 380ms cubic-bezier(0.32, 0.08, 0.24, 1),
+    background-color 380ms cubic-bezier(0.32, 0.08, 0.24, 1);
+}
+
+.tray-menu-item.tray-disconnect-item .tray-item-left svg {
+  transition: color 380ms cubic-bezier(0.32, 0.08, 0.24, 1);
+}
+
+.tray-cross-dissolve {
+  display: inline-grid;
+  align-items: center;
+}
+
+.tray-cross-layer {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  will-change: opacity;
+  transition: opacity 380ms cubic-bezier(0.32, 0.08, 0.24, 1);
+}
+
+.tray-cross-layer.is-in {
+  opacity: 1;
+}
+
+.tray-cross-layer.is-out {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tray-menu-item.tray-disconnect-item.tray-item-danger-armed,
+.tray-menu-item.tray-disconnect-item.tray-item-danger-armed:active {
+  color: #ff6b72;
+  background-color: rgba(255, 86, 98, 0.14);
+}
+
+.tray-menu-item.tray-disconnect-item.tray-item-danger-armed:hover {
+  color: #ff8086;
+  background-color: rgba(255, 86, 98, 0.22);
+}
+
+.tray-menu-item.tray-disconnect-item.tray-item-danger-armed .tray-item-left svg,
+.tray-menu-item.tray-disconnect-item.tray-item-danger-armed:hover .tray-item-left svg {
+  color: #ff6b72;
 }
 
 .tray-pill-switch {

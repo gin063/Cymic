@@ -62,6 +62,8 @@ export interface MediaState {
   palette: [string, string, string];
   spectrumGradient?: SpectrumGradientSpec;
   coverCorners?: CoverCornerContrast;
+  /** Auto-detected slight edge-bleed scale (>= 1.025) to eliminate baked-in cover letterbox strips */
+  coverFitScale?: number;
   isPlaying: boolean;
   positionSec: number;
   durationSec: number;
@@ -114,6 +116,7 @@ export interface QueueTrackItem {
   duration_sec: number;
   is_local?: boolean;
   added_at?: string;
+  context_uri?: string;
   playlist_position?: number | null;
 }
 
@@ -164,6 +167,9 @@ export interface PlaylistItem {
   owner: string;
   track_count: number;
   cover_url: string;
+  is_owner?: boolean;
+  description?: string;
+  is_public?: boolean;
 }
 
 export interface PlaylistDetail {

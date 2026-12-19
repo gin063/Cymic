@@ -7,7 +7,6 @@ import {
   Check,
   CirclePlus,
   Copy,
-  Disc3,
   Globe,
   Heart,
   Library,
@@ -20,6 +19,7 @@ import {
   MonitorSpeaker,
   MoreHorizontal,
   Pause,
+  Pencil,
   Pin,
   Play,
   Plus,
@@ -33,7 +33,6 @@ import {
   Smartphone,
   Speaker,
   Trash2,
-  Unlink,
   User,
   Volume2,
   VolumeX,
@@ -93,6 +92,7 @@ interface DynamicIslandProps {
   forcedMode: IslandMode | null;
   spectrumStyle: SpectrumStyle;
   liquidEnabled?: boolean;
+  connectSpotifyTick?: number;
   onCycleSpectrumStyle: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -121,9 +121,22 @@ interface DynamicIslandProps {
   onPlayQueueTrack: (index: number) => void;
   onLoadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
   onLoadAlbumDetail: (albumIdOverride?: string) => void;
-  onLoadPlaylists: (silent?: boolean) => void;
-  onLoadPlaylistDetail: (playlistId: string) => void;
+  onLoadAlbumByTrackId: (trackId: string) => void;
+  onLoadPlaylists: (silent?: boolean, force?: boolean) => void;
+  onLoadPlaylistDetail: (
+    playlistId: string,
+    fallbackMeta?: { name?: string; cover_url?: string },
+    force?: boolean
+  ) => void;
   onClearPlaylistDetail: () => void;
+  onFollowPlaylist: (playlistId: string) => Promise<boolean>;
+  onUnfollowPlaylist: (playlistId: string) => Promise<boolean>;
+  onUpdatePlaylist: (
+    playlistId: string,
+    name: string,
+    description: string,
+    isPublic: boolean
+  ) => Promise<boolean>;
   onLoadDevices: () => void;
   onTransferDevice: (deviceId: string, deviceName: string) => void;
   onAddCurrentToPlaylist: (
@@ -148,7 +161,7 @@ interface DynamicIslandProps {
   onPlayAlbumTrack: (albumUri: string, offsetPosition: number) => void;
   onPlayContext: (contextUri: string, offsetPosition?: number, offsetUri?: string) => void;
   onConnectByok: (clientId: string) => Promise<boolean>;
-  onDisconnectByok: () => Promise<void>;
+  onShowToast: (msg: string) => void;
   onClearToast: () => void;
   onBoundsChange?: (left: number, top: number, width: number, height: number) => void;
 }
@@ -170,6 +183,133 @@ const REBOUND_SPRING = {
 
 const EDGE_MARGIN = 10;
 const POS_STORAGE_KEY = "pulse_island_pos_v2";
+const SCALE_STORAGE_KEY = "cymic_ui_scale_v1";
+const SHORTCUTS_STORAGE_KEY = "cymic_playlist_shortcuts_v1";
+const MIN_UI_SCALE = 0.75;
+const MAX_UI_SCALE = 1.25;
+
+interface PlaylistShortcutItem {
+  id: string;
+  uri: string;
+  name: string;
+  cover_url: string;
+  track_count?: number;
+}
+
+function clampUiScale(val: number): number {
+  if (!Number.isFinite(val)) return 1;
+  return Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE, Math.round(val * 200) / 200));
+}
+
+function loadSavedUiScale(): number {
+  try {
+    const raw = window.localStorage.getItem(SCALE_STORAGE_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return clampUiScale(n);
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+function saveUiScale(scale: number): void {
+  try {
+    window.localStorage.setItem(SCALE_STORAGE_KEY, String(clampUiScale(scale)));
+  } catch {
+    // ignore
+  }
+}
+
+function loadPlaylistShortcuts(): PlaylistShortcutItem[] {
+  try {
+    const raw = window.localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is PlaylistShortcutItem =>
+          Boolean(x) &&
+          typeof x.id === "string" &&
+          typeof x.uri === "string" &&
+          typeof x.name === "string"
+      )
+      .slice(0, 24)
+      .map((x) => ({
+        id: x.id,
+        uri: x.uri,
+        name: x.name,
+        cover_url: typeof x.cover_url === "string" ? x.cover_url : "",
+        track_count:
+          typeof x.track_count === "number" && Number.isFinite(x.track_count) && x.track_count > 0
+            ? x.track_count
+            : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function savePlaylistShortcuts(items: PlaylistShortcutItem[]): void {
+  try {
+    window.localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(items.slice(0, 24)));
+  } catch {
+    // ignore
+  }
+}
+
+function parseLocalPlaylistId(raw: string): string | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  const uriMatch = clean.match(/spotify:playlist:([A-Za-z0-9]{15,32})/);
+  if (uriMatch) return uriMatch[1];
+  const urlMatch = clean.match(/\/playlist\/([A-Za-z0-9]{15,32})/);
+  if (urlMatch) return urlMatch[1];
+  if (/^[A-Za-z0-9]{18,32}$/.test(clean)) return clean;
+  return null;
+}
+
+const RECENT_PL_STORAGE_KEY = "cymic_playlist_recent_ts_v1";
+
+function extractPlaylistIdFromContext(ctx?: string | null): string | null {
+  if (!ctx) return null;
+  if (ctx === "spotify:collection:tracks" || ctx.endsWith(":collection")) {
+    return "__liked__";
+  }
+  const m = ctx.match(/spotify:playlist:([A-Za-z0-9]{15,32})/);
+  return m ? m[1] : null;
+}
+
+function loadRecentPlaylistTs(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(RECENT_PL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveRecentPlaylistTs(map: Record<string, number>): void {
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 120);
+    window.localStorage.setItem(RECENT_PL_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore
+  }
+}
 
 interface DockPositionState {
   dockEdge: DockEdge;
@@ -371,11 +511,6 @@ const PANEL_DISSOLVE_TRANSITION = {
   ease: [0.32, 0.08, 0.24, 1] as const,
 };
 
-const INLINE_COLLAPSE_TRANSITION = {
-  duration: 0.24,
-  ease: [0.22, 1, 0.36, 1] as const,
-};
-
 function getDirectionalMorphVariants(dockEdge: DockEdge) {
   let enterX = 0;
   let enterY = 0;
@@ -526,6 +661,23 @@ function CymicCheckCircleIcon({ size = 14 }: { size?: number }) {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+    </svg>
+  );
+}
+
+/** Crisp 13px minimal vinyl album disc (two clean concentric circles, zero visual clutter) */
+function AlbumDiscIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9.2" strokeWidth="1.95" />
+      <circle cx="12" cy="12" r="2.9" strokeWidth="1.85" />
     </svg>
   );
 }
@@ -1044,77 +1196,293 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
 }
 
 /**
+ * Shared key-matched GPU FLIP hook for Queue & Recently Played lists:
+ * - Captures exact `offsetTop` per row key (immune to CSS `zoom` & scroll offset)
+ * - Releases the inverted transform on `requestAnimationFrame` so Blink/WebView2 never coalesces
+ *   the initial frame — guaranteeing a silky smooth linear slide on ANY skip distance (1..20 rows)
+ *   and on new-item insertion at the top of Recently Played!
+ * - Zero Framer Motion layout reflow overhead -> 0 impact on 60fps spectrum rendering.
+ */
+function useLinearFlipList(
+  listRef: MutableRefObject<HTMLDivElement | null>,
+  keySignature: string
+) {
+  const prevTopsRef = useRef<Map<string, number>>(new Map());
+  const rafRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const listEl = listRef.current;
+    if (!listEl) return;
+
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+
+    const rows = Array.from(listEl.children) as HTMLElement[];
+    // Reset any in-flight inline transform before measuring true resting `offsetTop`
+    for (const el of rows) {
+      el.style.transition = "none";
+      el.style.transform = "";
+      el.style.opacity = "";
+    }
+
+    const prevTops = prevTopsRef.current;
+    const nextTops = new Map<string, number>();
+    const moved: Array<{ el: HTMLElement; delta: number }> = [];
+    const newcomers: HTMLElement[] = [];
+
+    for (const el of rows) {
+      const k = el.dataset.flipKey;
+      if (!k) continue;
+      const top = el.offsetTop;
+      nextTops.set(k, top);
+      const prev = prevTops.get(k);
+      if (prev !== undefined) {
+        const delta = prev - top;
+        if (Math.abs(delta) >= 1) {
+          moved.push({ el, delta: Math.max(-340, Math.min(340, delta)) });
+        }
+      } else if (prevTops.size > 0) {
+        newcomers.push(el);
+      }
+    }
+
+    prevTopsRef.current = nextTops;
+
+    if (moved.length === 0) {
+      for (const el of rows) {
+        el.style.transition = "";
+      }
+      return;
+    }
+
+    // Infer dominant shift direction so newly revealed rows glide in along the exact same vector
+    const dominantDelta = moved[0].delta;
+    const animated: HTMLElement[] = [];
+
+    for (const { el, delta } of moved) {
+      el.style.transition = "none";
+      el.style.transform = `translate3d(0, ${delta.toFixed(1)}px, 0)`;
+      animated.push(el);
+    }
+    for (const el of newcomers) {
+      el.style.transition = "none";
+      el.style.transform = `translate3d(0, ${Math.max(-96, Math.min(96, dominantDelta)).toFixed(1)}px, 0)`;
+      el.style.opacity = "0";
+      animated.push(el);
+    }
+
+    void listEl.offsetHeight;
+
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      for (const el of animated) {
+        el.style.transition =
+          "transform 280ms cubic-bezier(0.25, 0.46, 0.45, 0.94), opacity 240ms linear";
+        el.style.transform = "translate3d(0, 0px, 0)";
+        el.style.opacity = "";
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        for (const el of animated) {
+          el.style.transition = "";
+          el.style.transform = "";
+          el.style.opacity = "";
+        }
+      }, 310);
+    });
+
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      for (const el of animated) {
+        el.style.transition = "";
+        el.style.transform = "";
+        el.style.opacity = "";
+      }
+    };
+  }, [listRef, keySignature]);
+}
+
+/**
  * Isolated memoized Queue list:
- * - Zero React re-renders during 250ms playhead ticks (prevents 4x/sec Framer Motion layout="position"
- *   forced-reflow storms that starved ExpandedSpectrum rAF frames!)
- * - Virtualized offscreen rows (`content-visibility: auto`) + pure GPU FLIP slide-up ONLY on track pop.
+ * - Zero React re-renders during 250ms playhead ticks
+ * - Key-matched GPU FLIP linear glide on manual skip or track pop (any jump distance)
  */
 const QueueTrackList = memo(function QueueTrackList({
   items,
-  addLabel,
-  savedTrackUris,
+  activeMenuUri,
   onPlayTrack,
-  onDirectAdd,
+  onOpenMenu,
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
-  addLabel: string;
-  savedTrackUris: Record<string, boolean>;
+  activeMenuUri: string | null;
   onPlayTrack: (idx: number) => void;
-  onDirectAdd: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
+  onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const prevKeysRef = useRef<string[]>([]);
-
-  useLayoutEffect(() => {
-    const nextKeys = items.slice(0, 12).map((x) => x.key);
-    const prevKeys = prevKeysRef.current;
-    prevKeysRef.current = nextKeys;
-
-    const listEl = listRef.current;
-    if (!listEl || prevKeys.length === 0 || nextKeys.length === 0) return;
-    if (prevKeys[0] === nextKeys[0]) return;
-
-    const shift = prevKeys.indexOf(nextKeys[0]);
-    if (shift <= 0 || shift > 3) return;
-
-    const children = Array.from(listEl.children).slice(0, 12) as HTMLElement[];
-    const rowH = children[0]?.offsetHeight || 46;
-    const offsetY = Math.min(144, shift * (rowH + 2));
-
-    for (const el of children) {
-      el.style.transition = "none";
-      el.style.transform = `translate3d(0, ${offsetY}px, 0)`;
-    }
-    void listEl.offsetHeight;
-    for (const el of children) {
-      el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "translate3d(0, 0px, 0)";
-    }
-
-    // Clear inline transition/transform once glide finishes so CSS hover fade & compositor layers restore cleanly
-    const cleanupTimer = window.setTimeout(() => {
-      for (const el of children) {
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-    }, 240);
-
-    return () => {
-      window.clearTimeout(cleanupTimer);
-      for (const el of children) {
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-    };
-  }, [items]);
+  const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
+  useLinearFlipList(listRef, keySig);
 
   return (
     <div ref={listRef} className="queue-list-inner">
-      {items.map(({ key, item }, idx) => (
-        <div key={key} className="queue-item is-cover-play-only is-virtualized">
+      {items.map(({ key, item }, idx) => {
+        const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+        return (
+          <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
+            <div className="queue-cover-wrap">
+              {item.cover_url ? (
+                <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+              ) : (
+                <div className="queue-cover queue-cover-empty" />
+              )}
+              <button
+                type="button"
+                className="queue-cover-play"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlayTrack(idx);
+                }}
+                aria-label={`播放 ${item.title}`}
+              >
+                <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+              </button>
+            </div>
+            <div className="queue-meta">
+              <ListGlideText className="queue-title">{item.title}</ListGlideText>
+              <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
+            </div>
+            {!item.is_local && trUri && (
+              <button
+                type="button"
+                className={`row-more-btn ${activeMenuUri === trUri ? "is-open" : ""}`}
+                onClick={(e) => onOpenMenu(e, item)}
+                aria-label="更多操作"
+              >
+                <MoreHorizontal size={14} strokeWidth={2.1} />
+              </button>
+            )}
+            <span className="queue-dur">{formatTime(item.duration_sec)}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * Isolated memoized Recently Played list with identical GPU FLIP linear glide
+ */
+const RecentTrackList = memo(function RecentTrackList({
+  items,
+  activeMenuUri,
+  onPlayUri,
+  onOpenMenu,
+}: {
+  items: Array<{ key: string; item: QueueTrackItem }>;
+  activeMenuUri: string | null;
+  onPlayUri: (uri: string) => void;
+  onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
+  useLinearFlipList(listRef, keySig);
+
+  return (
+    <div ref={listRef} className="queue-list-inner">
+      {items.map(({ key, item }) => {
+        const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+        return (
+          <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
+            <div className="queue-cover-wrap">
+              {item.cover_url ? (
+                <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+              ) : (
+                <div className="queue-cover queue-cover-empty" />
+              )}
+              {item.uri && (
+                <button
+                  type="button"
+                  className="queue-cover-play"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlayUri(item.uri!);
+                  }}
+                  aria-label={`播放 ${item.title}`}
+                >
+                  <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                </button>
+              )}
+            </div>
+            <div className="queue-meta">
+              <ListGlideText className="queue-title">{item.title}</ListGlideText>
+              <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
+            </div>
+            {!item.is_local && trUri && (
+              <button
+                type="button"
+                className={`row-more-btn ${activeMenuUri === trUri ? "is-open" : ""}`}
+                onClick={(e) => onOpenMenu(e, item)}
+                aria-label="更多操作"
+              >
+                <MoreHorizontal size={14} strokeWidth={2.1} />
+              </button>
+            )}
+            <span className="queue-dur">{formatTime(item.duration_sec)}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * Isolated memoized Playlist Detail Track List:
+ * Prevents 250ms `media.positionSec` playhead ticks from diffing 500-650+ playlist track rows 4x/sec!
+ */
+const PlaylistDetailTrackList = memo(function PlaylistDetailTrackList({
+  tracks,
+  playlistId,
+  playlistUri,
+  activeMenuTrackId,
+  localTag,
+  onPlayTrack,
+  onOpenMenu,
+}: {
+  tracks: QueueTrackItem[];
+  playlistId: string;
+  playlistUri: string;
+  activeMenuTrackId: string | null;
+  localTag: string;
+  onPlayTrack: (plId: string, plUri: string, tr: QueueTrackItem) => void;
+  onOpenMenu: (
+    e: React.MouseEvent<HTMLButtonElement>,
+    tr: QueueTrackItem,
+    plId: string
+  ) => void;
+}) {
+  return (
+    <>
+      {tracks.map((tr, idx) => (
+        <div
+          key={`${tr.uri || tr.id || tr.title}-${tr.playlist_position ?? idx}`}
+          className="queue-item is-cover-play-only is-virtualized"
+        >
           <div className="queue-cover-wrap">
-            {item.cover_url ? (
-              <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+            {tr.cover_url ? (
+              <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
             ) : (
               <div className="queue-cover queue-cover-empty" />
             )}
@@ -1123,40 +1491,40 @@ const QueueTrackList = memo(function QueueTrackList({
               className="queue-cover-play"
               onClick={(e) => {
                 e.stopPropagation();
-                onPlayTrack(idx);
+                onPlayTrack(playlistId, playlistUri, tr);
               }}
-              aria-label={`播放 ${item.title}`}
+              aria-label={`播放 ${tr.title}`}
             >
               <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
             </button>
           </div>
           <div className="queue-meta">
-            <ListGlideText className="queue-title">{item.title}</ListGlideText>
-            <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
-          </div>
-          {!item.is_local &&
-            (item.uri || item.id) &&
-            (() => {
-              const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
-              return savedTrackUris[trUri] ? (
-                <span className="row-saved-indicator" aria-hidden="true">
-                  <CymicCheckCircleIcon size={14} />
-                </span>
+            <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+            <ListGlideText className="queue-artist">
+              {tr.is_local ? (
+                <>
+                  <span className="local-track-tag">{localTag}</span>
+                  {tr.artist}
+                </>
               ) : (
-                <button
-                  type="button"
-                  className="row-more-btn"
-                  onClick={(e) => onDirectAdd(e, item)}
-                  aria-label={addLabel}
-                >
-                  <CirclePlus size={14} strokeWidth={2.05} />
-                </button>
-              );
-            })()}
-          <span className="queue-dur">{formatTime(item.duration_sec)}</span>
+                tr.artist
+              )}
+            </ListGlideText>
+          </div>
+          {!tr.is_local && (tr.uri || tr.id) && (
+            <button
+              type="button"
+              className={`row-more-btn ${activeMenuTrackId === tr.id ? "is-open" : ""}`}
+              onClick={(e) => onOpenMenu(e, tr, playlistId)}
+              aria-label="更多操作"
+            >
+              <MoreHorizontal size={14} strokeWidth={2.1} />
+            </button>
+          )}
+          <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
         </div>
       ))}
-    </div>
+    </>
   );
 });
 
@@ -1190,6 +1558,7 @@ export function DynamicIsland({
   forcedMode,
   spectrumStyle,
   liquidEnabled = false,
+  connectSpotifyTick = 0,
   onCycleSpectrumStyle,
   onTogglePlay,
   onNext,
@@ -1212,9 +1581,13 @@ export function DynamicIsland({
   onPlayQueueTrack,
   onLoadArtistDetail,
   onLoadAlbumDetail,
+  onLoadAlbumByTrackId,
   onLoadPlaylists,
   onLoadPlaylistDetail,
   onClearPlaylistDetail,
+  onFollowPlaylist,
+  onUnfollowPlaylist,
+  onUpdatePlaylist,
   onLoadDevices,
   onTransferDevice,
   onAddCurrentToPlaylist,
@@ -1224,7 +1597,7 @@ export function DynamicIsland({
   onPlayAlbumTrack,
   onPlayContext,
   onConnectByok,
-  onDisconnectByok,
+  onShowToast,
   onClearToast,
   onBoundsChange,
 }: DynamicIslandProps) {
@@ -1254,6 +1627,54 @@ export function DynamicIsland({
   const [playlistSearchQuery, setPlaylistSearchQuery] = useState("");
   const [catalogSearchOpen, setCatalogSearchOpen] = useState(false);
   const [catalogSearchQuery, setCatalogSearchQuery] = useState("");
+  const [shortcutBarOpen, setShortcutBarOpen] = useState(false);
+  const [shortcutLinkInput, setShortcutLinkInput] = useState("");
+  const [shortcutSubmitting, setShortcutSubmitting] = useState(false);
+  const [playlistShortcuts, setPlaylistShortcuts] =
+    useState<PlaylistShortcutItem[]>(loadPlaylistShortcuts);
+  const [shortcutMenu, setShortcutMenu] = useState<{
+    kind: "shortcut" | "library";
+    id: string;
+    name: string;
+    isOfficial: boolean;
+    isOwner?: boolean;
+    description?: string;
+    isPublic?: boolean;
+    left: number;
+    top: number;
+    openUpward: boolean;
+  } | null>(null);
+  const [editingPlaylist, setEditingPlaylist] = useState<{
+    id: string;
+    name: string;
+    description: string;
+    isPublic: boolean;
+  } | null>(null);
+  const [editPlSubmitting, setEditPlSubmitting] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    message: string;
+    onConfirm: () => unknown;
+  } | null>(null);
+  const lastConfirmMsgRef = useRef<string>("");
+  if (confirmAction?.message) {
+    lastConfirmMsgRef.current = confirmAction.message;
+  }
+  const [uiScale, setUiScale] = useState<number>(loadSavedUiScale);
+  const [resizingScale, setResizingScale] = useState<number | null>(null);
+  const [resizeHandleStage, setResizeHandleStage] = useState<"hidden" | "dim" | "bright">("hidden");
+  const resizeStageRef = useRef<"hidden" | "dim" | "bright">("hidden");
+  const resizeInsideShellRef = useRef(false);
+  const resizeInsideHandleRef = useRef(false);
+  const resizeFadeTimerRef = useRef<number | null>(null);
+  const isResizingRef = useRef(false);
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startScale: number;
+    baseW: number;
+    baseH: number;
+  } | null>(null);
   const [searchTab, setSearchTab] = useState<"tracks" | "artists" | "albums">("tracks");
   const [queueTab, setQueueTab] = useState<"queue" | "recent">("queue");
   const [pendingAddTrack, setPendingAddTrack] = useState<{
@@ -1261,8 +1682,12 @@ export function DynamicIsland({
     title: string;
     artist?: string;
   } | null>(null);
+  const [addSheetMode, setAddSheetMode] = useState<"add" | "remove">("add");
+  const [membershipLoading, setMembershipLoading] = useState(false);
   const [addTargetLiked, setAddTargetLiked] = useState(false);
   const [savedTrackUris, setSavedTrackUris] = useState<Record<string, boolean>>({});
+  const [recentPlaylistTs, setRecentPlaylistTs] =
+    useState<Record<string, number>>(loadRecentPlaylistTs);
   const [navStack, setNavStack] = useState<
     Array<
       | { kind: "playlists"; playlistId?: string }
@@ -1365,23 +1790,33 @@ export function DynamicIsland({
     return () => window.clearTimeout(id);
   }, [catalogSearchOpen, catalogSearchQuery, onSearchCatalog, onClearSearch]);
 
-  // Close floating track menu on panel/mode switches or Escape key
+  // Close floating track/shortcut menus on panel/mode switches or Escape key
   useEffect(() => {
     setTrackMenu(null);
+    setShortcutMenu(null);
   }, [posterMode, drawer, sidePanel, playlistDetail?.id, queueTab]);
 
   useEffect(() => {
-    if (!trackMenu) return;
+    if (!trackMenu && !shortcutMenu) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTrackMenu(null);
+      if (e.key === "Escape") {
+        setTrackMenu(null);
+        setShortcutMenu(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [trackMenu]);
+  }, [trackMenu, shortcutMenu]);
 
   const effectiveMode: IslandMode = forcedMode
     ? forcedMode
-    : pinned || hovered || drawer !== "none" || posterMode || sidePanel !== "none" || inputFocused
+    : pinned ||
+        hovered ||
+        resizingScale !== null ||
+        drawer !== "none" ||
+        posterMode ||
+        sidePanel !== "none" ||
+        inputFocused
       ? "expanded"
       : "compact";
 
@@ -1448,6 +1883,13 @@ export function DynamicIsland({
     setCheckedPlaylists(seedFromContext && ctxPlId ? { [ctxPlId]: true } : {});
 
     let cancelled = false;
+    // Only show syncing dim if resolution actually takes > 90ms (cold index);
+    // warm RAM hits resolve in < 5ms with ZERO gray overlay flash!
+    let settled = false;
+    const dimTimer = window.setTimeout(() => {
+      if (!cancelled && !settled) setMembershipLoading(true);
+    }, 90);
+    const tasks: Array<Promise<unknown>> = [];
 
     if (!targetId) {
       setAddTargetLiked(Boolean(media.isLiked));
@@ -1455,30 +1897,45 @@ export function DynamicIsland({
       if (isCurrentTrack && media.trackId === targetId) {
         setAddTargetLiked(Boolean(media.isLiked));
       }
-      void onCheckTrackLiked(targetId, isCurrentTrack).then((liked) => {
-        if (!cancelled) setAddTargetLiked(liked);
-      });
+      tasks.push(
+        onCheckTrackLiked(targetId, false).then((liked) => {
+          if (!cancelled) setAddTargetLiked(liked);
+        })
+      );
     }
 
     if (byokStatus.connected) {
-      // Pass `undefined` URI for the currently playing track so mediaBridge fetches live Spotify playback state
-      // instead of trusting potentially stale `media.trackUri`, plus title/artist for Single-vs-Album edition matching.
-      void onFindTrackPlaylists(
-        isCurrentTrack ? undefined : targetUri || undefined,
-        targetTitle,
-        targetArtist
-      ).then((matchedIds) => {
-        if (cancelled) return;
-        const next: Record<string, boolean> = {};
-        for (const id of matchedIds) {
-          next[id] = true;
-        }
-        setCheckedPlaylists(next);
-      });
+      tasks.push(
+        onFindTrackPlaylists(
+          targetUri || undefined,
+          targetTitle,
+          targetArtist
+        ).then((matchedIds) => {
+          if (cancelled) return;
+          const next: Record<string, boolean> = {};
+          for (const id of matchedIds) {
+            next[id] = true;
+          }
+          setCheckedPlaylists(next);
+          if (targetUri) {
+            setSavedTrackUris((prev) => ({
+              ...prev,
+              [targetUri]: matchedIds.length > 0 || prev[targetUri] === true,
+            }));
+          }
+        })
+      );
     }
+
+    void Promise.allSettled(tasks).then(() => {
+      settled = true;
+      window.clearTimeout(dimTimer);
+      if (!cancelled) setMembershipLoading(false);
+    });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(dimTimer);
     };
   }, [
     addPanelOpen,
@@ -1498,82 +1955,140 @@ export function DynamicIsland({
     }
   }, [addPanelOpen, pendingAddTrack, media.isLiked]);
 
+  // Tray "Connect Spotify" shortcut: fire ONCE per new tick (never re-pin on Small <-> Big toggle!)
+  const posterModeRef = useRef(posterMode);
+  posterModeRef.current = posterMode;
+  const lastConnectTickRef = useRef(0);
+  useEffect(() => {
+    if (!connectSpotifyTick || connectSpotifyTick === lastConnectTickRef.current) return;
+    lastConnectTickRef.current = connectSpotifyTick;
+    setPinned(true);
+    setHovered(true);
+    onClearPlaylistDetail();
+    if (posterModeRef.current) {
+      setSidePanel("playlists");
+    } else {
+      setDrawer("playlists");
+    }
+  }, [connectSpotifyTick, onClearPlaylistDetail]);
+
   // Reset navigation stack cleanly whenever all side panels & compact drawers are closed
   useEffect(() => {
     if (sidePanel === "none" && drawer === "none") {
       setNavStack([]);
+      setConfirmAction(null);
     }
   }, [sidePanel, drawer]);
 
-  // Batch-check playlist/liked membership for ALL visible track lists (Queue, Recent, Search, Artist, Album)
-  // with bounded map size so long sessions never accumulate unbounded memory.
+  // Auto-backfill track_count & cover onto saved external shortcuts once their detail loads
   useEffect(() => {
-    if (!byokStatus.connected) return;
-    const probeList: Array<{ id?: string; uri?: string; title?: string; artist?: string }> = [];
-    const seen = new Set<string>();
-    const pushProbe = (id?: string, uri?: string, title?: string, artist?: string) => {
-      const k = uri || (id ? `spotify:track:${id}` : "");
-      if (!k || k.startsWith("spotify:local:") || seen.has(k)) return;
-      seen.add(k);
-      probeList.push({ id, uri: k, title, artist });
-    };
-
-    const activeView = isPoster ? sidePanel : drawer;
-    if (activeView === "queue") {
-      const list = queueTab === "recent" ? (recentTracks.length > 0 ? recentTracks : history) : queue;
-      for (const tr of list.slice(0, 40)) {
-        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
-      }
-    }
-    if (searchResults?.tracks?.length) {
-      for (const tr of searchResults.tracks) {
-        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
-      }
-    }
-    if (activeView === "artist" && artistDetail?.top_tracks?.length) {
-      for (const tr of artistDetail.top_tracks) {
-        if (!tr.is_local) pushProbe(tr.id, tr.uri, tr.title, tr.artist);
-      }
-    }
-    if (activeView === "album" && albumDetail?.tracks?.length) {
-      for (const tr of albumDetail.tracks) {
-        pushProbe(tr.id, tr.uri, tr.title, tr.artist || albumDetail.artist);
-      }
-    }
-    if (probeList.length === 0) return;
-
-    let cancelled = false;
-    void onCheckTracksSaved(probeList.slice(0, 50)).then((map) => {
-      if (cancelled || !map) return;
-      setSavedTrackUris((prev) => {
-        const merged = { ...prev, ...map };
-        const keys = Object.keys(merged);
-        if (keys.length <= 400) return merged;
-        const pruned: Record<string, boolean> = {};
-        for (const k of keys.slice(-320)) {
-          pruned[k] = merged[k];
-        }
-        return pruned;
-      });
+    if (!playlistDetail || playlistDetail.tracks.length === 0) return;
+    const targetId = playlistDetail.id;
+    const count = playlistDetail.tracks.length;
+    setPlaylistShortcuts((prev) => {
+      const idx = prev.findIndex((x) => x.id === targetId);
+      if (idx < 0) return prev;
+      const cur = prev[idx];
+      const nextCover = cur.cover_url || playlistDetail.cover_url || "";
+      if (cur.track_count === count && cur.cover_url === nextCover) return prev;
+      const next = [...prev];
+      next[idx] = { ...cur, track_count: count, cover_url: nextCover };
+      savePlaylistShortcuts(next);
+      return next;
     });
-    return () => {
-      cancelled = true;
+  }, [playlistDetail]);
+
+  // Dismiss secondary confirmation bar on Escape or clicking outside the confirm card
+  useEffect(() => {
+    if (!confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setConfirmAction(null);
+      }
     };
-  }, [
-    byokStatus.connected,
-    isPoster,
-    sidePanel,
-    drawer,
-    queueTab,
-    queue,
-    recentTracks,
-    history,
-    searchResults,
-    artistDetail,
-    albumDetail,
-    membershipRefreshTick,
-    onCheckTracksSaved,
-  ]);
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Element && e.target.closest(".island-confirm-card")) {
+        return;
+      }
+      setConfirmAction(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [confirmAction]);
+
+  // Zero-extra-quota recently played playlist tracker:
+  // Combines Spotify's `recently-played` context URIs, live `media.contextUri`, and local Cymic plays.
+  const recordPlaylistPlay = useCallback((ctxOrId?: string | null, atMs?: number) => {
+    if (!ctxOrId) return;
+    const plId =
+      ctxOrId === "__liked__"
+        ? "__liked__"
+        : extractPlaylistIdFromContext(ctxOrId) ??
+          (/^[A-Za-z0-9]{15,32}$/.test(ctxOrId) ? ctxOrId : null);
+    if (!plId) return;
+    const ts = atMs && Number.isFinite(atMs) ? atMs : Date.now();
+    setRecentPlaylistTs((prev) => {
+      if ((prev[plId] ?? 0) >= ts) return prev;
+      const next = { ...prev, [plId]: ts };
+      saveRecentPlaylistTs(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (media.contextUri) {
+      recordPlaylistPlay(media.contextUri);
+    }
+  }, [media.contextUri, recordPlaylistPlay]);
+
+  useEffect(() => {
+    if (recentTracks.length === 0) return;
+    setRecentPlaylistTs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const tr of recentTracks) {
+        const plId = extractPlaylistIdFromContext(tr.context_uri);
+        if (!plId) continue;
+        const parsed = tr.added_at ? Date.parse(tr.added_at) : 0;
+        const ts = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+        if (ts > (next[plId] ?? 0)) {
+          next[plId] = ts;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      saveRecentPlaylistTs(next);
+      return next;
+    });
+  }, [recentTracks]);
+
+  // Sort ALL playlists (including `__liked__`) by most recently played DESC, keeping Spotify order as tiebreaker
+  const sortedPlaylists = useMemo(() => {
+    if (playlists.length <= 1) return playlists;
+    return playlists
+      .map((pl, idx) => ({ pl, idx, ts: recentPlaylistTs[pl.id] ?? 0 }))
+      .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx))
+      .map((x) => x.pl);
+  }, [playlists, recentPlaylistTs]);
+
+  // Writable playlists for the Add/Remove picker (own playlists + Liked Songs only)
+  const writableSortedPlaylists = useMemo(() => {
+    const writable = sortedPlaylists.filter(
+      (pl) => pl.id === "__liked__" || pl.is_owner !== false
+    );
+    if (addSheetMode !== "remove") return writable;
+    // In "Remove from Playlist" mode, pin playlists containing this track to the very top
+    return [...writable].sort((a, b) => {
+      const aIn = a.id === "__liked__" ? addTargetLiked : Boolean(checkedPlaylists[a.id]);
+      const bIn = b.id === "__liked__" ? addTargetLiked : Boolean(checkedPlaylists[b.id]);
+      return Number(bIn) - Number(aIn);
+    });
+  }, [sortedPlaylists, addSheetMode, addTargetLiked, checkedPlaylists]);
   const dockEdge = dockPos.dockEdge;
   const isSideDocked = isTauri && (dockEdge === "left" || dockEdge === "right");
   const isLeftDocked =
@@ -1633,8 +2148,12 @@ export function DynamicIsland({
 
   const displayCover = media.hdCoverUrl || media.coverUrl;
   const keyedQueue = useMemo(() => withStableQueueKeys(queue), [queue]);
+  const keyedRecent = useMemo(
+    () => withStableQueueKeys(recentTracks.length > 0 ? recentTracks : history),
+    [recentTracks, history]
+  );
 
-  const dims = useMemo(() => {
+  const baseDims = useMemo(() => {
     if (effectiveMode === "idle") {
       return { width: 124, height: 14, borderRadius: 999, offsetX: 0 };
     }
@@ -1653,6 +2172,24 @@ export function DynamicIsland({
     }
     return { width: 412, height: 214, borderRadius: 32, offsetX: 0 };
   }, [effectiveMode, isSideDocked, isTauri, isPoster, posterSideOpen, drawerOpen]);
+
+  const maxFitScale = useMemo(() => {
+    const maxW = (viewSize.w - EDGE_MARGIN * 2) / Math.max(1, baseDims.width);
+    const maxH = (viewSize.h - EDGE_MARGIN * 2) / Math.max(1, baseDims.height);
+    return Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE, maxW, maxH));
+  }, [viewSize.w, viewSize.h, baseDims.width, baseDims.height]);
+
+  const effectiveScale = effectiveMode === "expanded" ? Math.min(uiScale, maxFitScale) : 1;
+
+  const dims = useMemo(() => {
+    if (effectiveScale === 1) return baseDims;
+    return {
+      width: Math.round(baseDims.width * effectiveScale),
+      height: Math.round(baseDims.height * effectiveScale),
+      borderRadius: Math.round(baseDims.borderRadius * effectiveScale),
+      offsetX: Math.round(baseDims.offsetX * effectiveScale),
+    };
+  }, [baseDims, effectiveScale]);
 
   const restRect = useMemo(
     () =>
@@ -1921,9 +2458,173 @@ export function DynamicIsland({
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        'button, input, textarea, select, a, [role="slider"], .smooth-scroll-rail, .cover-clickable, .poster-artist-link, .poster-album-link, .expanded-artist-link, .expanded-album-link, .queue-cover-play, .album-track-row, .release-card, .playlist-grid-play-btn, .queue-item.is-playable, .island-toast'
+        'button, input, textarea, select, a, [role="slider"], .smooth-scroll-rail, .cover-clickable, .poster-artist-link, .poster-album-link, .expanded-artist-link, .expanded-album-link, .queue-cover-play, .album-track-row, .release-card, .playlist-grid-play-btn, .queue-item.is-playable, .island-toast, .island-confirm-card, .island-resize-handle'
       )
     );
+  };
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || effectiveMode !== "expanded") return;
+    e.stopPropagation();
+    e.preventDefault();
+    clearTimers();
+    isResizingRef.current = true;
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startScale: uiScale,
+      baseW: baseDims.width,
+      baseH: baseDims.height,
+    };
+    setResizingScale(uiScale);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (isTauri) {
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("set_island_dragging", { dragging: true }).catch(() => {})
+      );
+    }
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = resizeDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const dx = e.clientX - st.startClientX;
+    const dy = e.clientY - st.startClientY;
+    const ratioDelta = (dx / st.baseW + dy / st.baseH) * 0.5;
+    const next = clampUiScale(st.startScale + ratioDelta);
+    if (next !== uiScale) {
+      skipAnimNextRef.current = true;
+      setUiScale(next);
+      setResizingScale(next);
+    }
+  };
+
+  const clearResizeFadeTimer = useCallback(() => {
+    if (resizeFadeTimerRef.current !== null) {
+      window.clearTimeout(resizeFadeTimerRef.current);
+      resizeFadeTimerRef.current = null;
+    }
+  }, []);
+
+  const setResizeStage = useCallback((next: "hidden" | "dim" | "bright") => {
+    resizeStageRef.current = next;
+    setResizeHandleStage(next);
+  }, []);
+
+  const triggerShellLeaveResizeExit = useCallback(() => {
+    clearResizeFadeTimer();
+    if (resizeStageRef.current === "bright") {
+      // Two-stage exit from handle straight outside canvas:
+      // Stage 1: bright (0.96) -> dim (0.36) over 620ms + 420ms hold; Stage 2: dim -> hidden (0) over 760ms
+      setResizeStage("dim");
+      resizeFadeTimerRef.current = window.setTimeout(() => {
+        resizeFadeTimerRef.current = null;
+        if (!resizeInsideShellRef.current && !isResizingRef.current) {
+          setResizeStage("hidden");
+        }
+      }, 1040);
+    } else if (resizeStageRef.current === "dim") {
+      // Linger 420ms at dim (0.36), then slowly fade to hidden (0) over 760ms
+      resizeFadeTimerRef.current = window.setTimeout(() => {
+        resizeFadeTimerRef.current = null;
+        if (!resizeInsideShellRef.current && !isResizingRef.current) {
+          setResizeStage("hidden");
+        }
+      }, 420);
+    }
+  }, [clearResizeFadeTimer, setResizeStage]);
+
+  useEffect(() => {
+    if (effectiveMode !== "expanded") {
+      clearResizeFadeTimer();
+      resizeInsideShellRef.current = false;
+      resizeInsideHandleRef.current = false;
+      setResizeStage("hidden");
+    }
+  }, [effectiveMode, clearResizeFadeTimer, setResizeStage]);
+
+  const finishResizeDrag = (e?: React.PointerEvent<HTMLDivElement>) => {
+    const st = resizeDragRef.current;
+    if (!st) return;
+    if (e && e.currentTarget.hasPointerCapture(st.pointerId)) {
+      e.currentTarget.releasePointerCapture(st.pointerId);
+    }
+    resizeDragRef.current = null;
+    isResizingRef.current = false;
+    setResizingScale(null);
+    saveUiScale(uiScale);
+    if (resizeInsideHandleRef.current) {
+      setResizeStage("bright");
+    } else if (resizeInsideShellRef.current) {
+      setResizeStage("dim");
+    } else {
+      triggerShellLeaveResizeExit();
+    }
+    if (isTauri) {
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("set_island_dragging", { dragging: false }).catch(() => {})
+      );
+    }
+  };
+
+  const handleResizeDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (uiScale !== 1) {
+      setUiScale(1);
+      saveUiScale(1);
+      onShowToast(t("scaleResetToast", locale));
+    }
+  };
+
+  const handleAddPlaylistShortcut = async () => {
+    const raw = shortcutLinkInput.trim();
+    if (!raw || shortcutSubmitting) return;
+    setShortcutSubmitting(true);
+    try {
+      let item: PlaylistShortcutItem | null = null;
+      if (isTauri) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        item = await invoke<PlaylistShortcutItem>("spotify_resolve_playlist_shortcut", {
+          rawInput: raw,
+        });
+      } else {
+        const id = parseLocalPlaylistId(raw);
+        if (!id) throw new Error(t("playlistShortcutInvalidToast", locale));
+        item = {
+          id,
+          uri: `spotify:playlist:${id}`,
+          name: `Spotify · ${id.slice(-6)}`,
+          cover_url: "",
+        };
+      }
+      if (item) {
+        setPlaylistShortcuts((prev) => {
+          const next = [item!, ...prev.filter((x) => x.id !== item!.id)].slice(0, 24);
+          savePlaylistShortcuts(next);
+          return next;
+        });
+        setShortcutLinkInput("");
+        setShortcutBarOpen(false);
+        setInputFocused(false);
+        onShowToast(t("playlistShortcutAddedToast", locale));
+      }
+    } catch {
+      onShowToast(t("playlistShortcutInvalidToast", locale));
+    } finally {
+      setShortcutSubmitting(false);
+    }
+  };
+
+  const handleRemovePlaylistShortcut = (id: string) => {
+    setPlaylistShortcuts((prev) => {
+      const next = prev.filter((x) => x.id !== id);
+      savePlaylistShortcuts(next);
+      return next;
+    });
+    onShowToast(t("playlistShortcutRemovedToast", locale));
   };
 
   const handleShellPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2086,10 +2787,11 @@ export function DynamicIsland({
       return;
     }
 
+    const z = effectiveScale;
     const cRect = container.getBoundingClientRect();
     const tRect = target.getBoundingClientRect();
     const targetCenterInScroll =
-      container.scrollTop + (tRect.top - cRect.top) + tRect.height / 2;
+      container.scrollTop + (tRect.top - cRect.top) / z + tRect.height / (2 * z);
 
     const settledH = isPoster ? 416 : 216;
     const viewH = justOpened ? Math.max(container.clientHeight, settledH) : container.clientHeight;
@@ -2100,7 +2802,8 @@ export function DynamicIsland({
 
     const rows = Array.from(container.querySelectorAll<HTMLElement>(".lyric-row"));
     const clipTop = cRect.top;
-    const clipBottom = cRect.top + viewH;
+    const clipBottom = cRect.top + viewH * z;
+    const clipMargin = 4 * z;
     const syncClippedRows = () => {
       for (const el of rows) {
         if (el === target) {
@@ -2110,7 +2813,7 @@ export function DynamicIsland({
         const r = el.getBoundingClientRect();
         // Hide any whole lyric line whose text ink would be sliced at the top or bottom edge
         // (immune to 2-line/3-line wrapped lyrics on BOTH Small Card and Big Card across all 3 styles!)
-        const clipped = r.top + 4 < clipTop || r.bottom - 4 > clipBottom;
+        const clipped = r.top + clipMargin < clipTop || r.bottom - clipMargin > clipBottom;
         el.classList.toggle("is-edge-clipped", clipped);
       }
     };
@@ -2276,6 +2979,13 @@ export function DynamicIsland({
   const handleMouseEnter = (e: React.MouseEvent<HTMLDivElement>) => {
     clearTimers();
     if (!visible || shellDragRef.current?.active) return;
+    if (effectiveMode === "expanded") {
+      resizeInsideShellRef.current = true;
+      clearResizeFadeTimer();
+      if (!resizeInsideHandleRef.current && !isResizingRef.current) {
+        setResizeStage("dim");
+      }
+    }
     // Reverse design: ONLY hovering inside the album cover expands the Compact Pill;
     // the entire rest of the pill stays compact for effortless free dragging!
     if (effectiveMode === "compact" && !isPillExpandZone(e.target)) return;
@@ -2285,7 +2995,18 @@ export function DynamicIsland({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!visible || effectiveMode !== "compact" || shellDragRef.current?.active) return;
+    if (!visible || shellDragRef.current?.active) return;
+    if (effectiveMode === "expanded") {
+      if (!resizeInsideShellRef.current) {
+        resizeInsideShellRef.current = true;
+        clearResizeFadeTimer();
+        if (!resizeInsideHandleRef.current && !isResizingRef.current) {
+          setResizeStage("dim");
+        }
+      }
+      return;
+    }
+    if (effectiveMode !== "compact") return;
     if (!isPillExpandZone(e.target)) {
       if (enterTimerRef.current !== null) {
         window.clearTimeout(enterTimerRef.current);
@@ -2301,6 +3022,10 @@ export function DynamicIsland({
   };
 
   const handleMouseLeave = () => {
+    resizeInsideShellRef.current = false;
+    resizeInsideHandleRef.current = false;
+    if (isResizingRef.current) return;
+    triggerShellLeaveResizeExit();
     clearTimers();
     if (spectrumBtnVisible) {
       scheduleHideSpectrumBtn(1600);
@@ -2400,6 +3125,7 @@ export function DynamicIsland({
   ) => {
     if (target === "add_playlist" && !preservePendingTrack) {
       setPendingAddTrack(null);
+      setAddSheetMode("add");
     }
     if (pushHistory) {
       pushNavHistory();
@@ -2438,6 +3164,7 @@ export function DynamicIsland({
   ) => {
     if (target === "add_playlist" && !preservePendingTrack) {
       setPendingAddTrack(null);
+      setAddSheetMode("add");
     }
     if (pushHistory) {
       pushNavHistory();
@@ -2473,38 +3200,13 @@ export function DynamicIsland({
     });
   };
 
-  const openDirectAddForTrack = (
-    e: React.MouseEvent<HTMLButtonElement>,
-    track: QueueTrackItem
-  ) => {
-    e.stopPropagation();
-    const trackUri = track.uri || (track.id ? `spotify:track:${track.id}` : "");
-    if (!trackUri || track.is_local || trackUri.startsWith("spotify:local:")) {
-      return;
-    }
-    setTrackMenu(null);
-    setPendingAddTrack({ uri: trackUri, title: track.title, artist: track.artist });
-    if (isPoster) {
-      openPosterSide("add_playlist", undefined, undefined, undefined, true, true);
-    } else {
-      toggleCompactDrawer("add_playlist", true, true);
-    }
-  };
-  const openDirectAddRef = useRef(openDirectAddForTrack);
-  openDirectAddRef.current = openDirectAddForTrack;
-  const stableDirectAddForTrack = useCallback(
-    (e: React.MouseEvent<HTMLButtonElement>, track: QueueTrackItem) => {
-      openDirectAddRef.current(e, track);
-    },
-    []
-  );
-
   const openTrackMenu = (
     e: React.MouseEvent<HTMLButtonElement>,
     track: QueueTrackItem,
     playlistId?: string
   ) => {
     e.stopPropagation();
+    setShortcutMenu(null);
     const trackUri = track.uri || (track.id ? `spotify:track:${track.id}` : "");
     const trackId =
       track.id ||
@@ -2528,13 +3230,16 @@ export function DynamicIsland({
       height: dims.height,
     };
 
-    const showRemove = Boolean(playlistId);
+    const showDirectRemove = Boolean(playlistId && !playlistId.startsWith("37i9d"));
+    const showPickerRemove = !playlistId && Boolean(savedTrackUris[trackUri]);
     const hasArtist = Boolean(track.artist_id);
-    const hasAlbum = Boolean(track.album_id);
+    const hasAlbum = Boolean(track.album_id || (playlistId?.startsWith("37i9d") && trackId));
     const menuW = 140;
-    const itemCount = showRemove
-      ? (hasArtist ? 1 : 0) + (hasAlbum ? 1 : 0) + 1
-      : 1;
+    const itemCount =
+      (hasArtist ? 1 : 0) +
+      (hasAlbum ? 1 : 0) +
+      1 + // 加入歌单
+      (showDirectRemove || showPickerRemove ? 1 : 0);
     const menuH = Math.max(1, itemCount) * 31 + 12;
 
     const rawLeft = btnRect.right - shellRect.left - menuW;
@@ -2557,6 +3262,161 @@ export function DynamicIsland({
       top,
       openUpward,
     });
+
+    // On-demand single-track membership lookup (0 background calls while browsing!)
+    if (!playlistId && byokStatus.connected) {
+      void onCheckTracksSaved([
+        { id: trackId, uri: trackUri, title: track.title, artist: track.artist },
+      ]).then((map) => {
+        if (!map || typeof map[trackUri] !== "boolean") return;
+        setSavedTrackUris((prev) =>
+          prev[trackUri] === map[trackUri] ? prev : { ...prev, [trackUri]: map[trackUri] }
+        );
+      });
+    }
+  };
+  const openTrackMenuRef = useRef(openTrackMenu);
+  openTrackMenuRef.current = openTrackMenu;
+  const stableOpenTrackMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>, track: QueueTrackItem, playlistId?: string) => {
+      openTrackMenuRef.current(e, track, playlistId);
+    },
+    []
+  );
+
+  const playPlaylistTrackRef = useRef((plId: string, plUri: string, tr: QueueTrackItem) => {
+    recordPlaylistPlay(plId);
+    if (tr.is_local) {
+      onPlayContext(plUri, undefined, tr.uri || "spotify:local:unsupported");
+      return;
+    }
+    onPlayContext(
+      plUri,
+      tr.playlist_position ?? undefined,
+      tr.uri || (tr.id ? `spotify:track:${tr.id}` : undefined)
+    );
+  });
+  playPlaylistTrackRef.current = (plId: string, plUri: string, tr: QueueTrackItem) => {
+    recordPlaylistPlay(plId);
+    if (tr.is_local) {
+      onPlayContext(plUri, undefined, tr.uri || "spotify:local:unsupported");
+      return;
+    }
+    onPlayContext(
+      plUri,
+      tr.playlist_position ?? undefined,
+      tr.uri || (tr.id ? `spotify:track:${tr.id}` : undefined)
+    );
+  };
+  const stablePlayPlaylistTrack = useCallback(
+    (plId: string, plUri: string, tr: QueueTrackItem) => {
+      playPlaylistTrackRef.current(plId, plUri, tr);
+    },
+    []
+  );
+
+  const openShortcutMenu = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    sc: PlaylistShortcutItem
+  ) => {
+    e.stopPropagation();
+    setTrackMenu(null);
+    if (shortcutMenu && shortcutMenu.id === sc.id) {
+      setShortcutMenu(null);
+      return;
+    }
+    const isOfficial = sc.id.startsWith("37i9d");
+    const shellEl = shellRef.current;
+    const btnRect = e.currentTarget.getBoundingClientRect();
+    const shellRect = shellEl?.getBoundingClientRect() ?? {
+      left: 0,
+      top: 0,
+      width: dims.width,
+      height: dims.height,
+    };
+    const menuW = 140;
+    const itemCount = isOfficial ? 1 : 2;
+    const menuH = itemCount * 31 + 12;
+    const rawLeft = btnRect.right - shellRect.left - menuW;
+    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
+    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
+    const openUpward = spaceBelow < menuH + 6;
+    const top = openUpward
+      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
+      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+
+    setShortcutMenu({
+      kind: "shortcut",
+      id: sc.id,
+      name: sc.name,
+      isOfficial,
+      left,
+      top,
+      openUpward,
+    });
+  };
+
+  const openLibraryPlaylistMenu = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    pl: PlaylistItem
+  ) => {
+    e.stopPropagation();
+    setTrackMenu(null);
+    if (shortcutMenu && shortcutMenu.kind === "library" && shortcutMenu.id === pl.id) {
+      setShortcutMenu(null);
+      return;
+    }
+    const isOwner = Boolean(pl.is_owner);
+    const shellEl = shellRef.current;
+    const btnRect = e.currentTarget.getBoundingClientRect();
+    const shellRect = shellEl?.getBoundingClientRect() ?? {
+      left: 0,
+      top: 0,
+      width: dims.width,
+      height: dims.height,
+    };
+    const menuW = 140;
+    const itemCount = isOwner ? 2 : 1;
+    const menuH = itemCount * 31 + 12;
+    const rawLeft = btnRect.right - shellRect.left - menuW;
+    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
+    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
+    const openUpward = spaceBelow < menuH + 6;
+    const top = openUpward
+      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
+      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+
+    setShortcutMenu({
+      kind: "library",
+      id: pl.id,
+      name: pl.name,
+      isOfficial: false,
+      isOwner,
+      description: pl.description ?? "",
+      isPublic: Boolean(pl.is_public),
+      left,
+      top,
+      openUpward,
+    });
+  };
+
+  const handleEditPlaylistSubmit = async () => {
+    if (!editingPlaylist || !editingPlaylist.name.trim() || editPlSubmitting) return;
+    setEditPlSubmitting(true);
+    try {
+      const ok = await onUpdatePlaylist(
+        editingPlaylist.id,
+        editingPlaylist.name,
+        editingPlaylist.description,
+        editingPlaylist.isPublic
+      );
+      if (ok) {
+        setEditingPlaylist(null);
+        setInputFocused(false);
+      }
+    } finally {
+      setEditPlSubmitting(false);
+    }
   };
 
   const togglePosterMode = () => {
@@ -2658,6 +3518,123 @@ export function DynamicIsland({
       : media.artist || media.sourceApp;
 
   const isLongTitle = media.title.length > 22;
+
+  // Double-buffered seamless track cross-dissolve (Big Card, Small Card, Compact Pill):
+  // Triggers ONLY when `trackDissolveKey` changes — HD cover upgrade for the SAME song stays silent (zero double-flash!).
+  const trackDissolveKey = `${media.title}|${media.artist}|${media.album}`;
+  interface TrackVisualSnap {
+    key: string;
+    coverUrl: string;
+    coverFitScale: number;
+    title: string;
+    artist: string;
+    album: string;
+    compactSubtext: string;
+    isLongTitle: boolean;
+  }
+  const [trackDissolve, setTrackDissolve] = useState<{
+    prev: TrackVisualSnap;
+    seq: number;
+  } | null>(null);
+  const lastCommittedTrackRef = useRef<TrackVisualSnap | null>(null);
+  const dissolveSeqRef = useRef(0);
+  const dissolveTimerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const curSnap: TrackVisualSnap = {
+      key: trackDissolveKey,
+      coverUrl: displayCover,
+      coverFitScale: media.coverFitScale ?? 1.025,
+      title: media.title,
+      artist: media.artist,
+      album: media.album,
+      compactSubtext,
+      isLongTitle,
+    };
+    const prev = lastCommittedTrackRef.current;
+    if (
+      prev &&
+      prev.key !== trackDissolveKey &&
+      prev.title &&
+      prev.title !== "等待播放..." &&
+      prev.title !== "Waiting..." &&
+      media.title &&
+      media.title !== "等待播放..." &&
+      media.title !== "Waiting..."
+    ) {
+      const nextSeq = ++dissolveSeqRef.current;
+      setTrackDissolve({ prev, seq: nextSeq });
+      if (dissolveTimerRef.current !== null) {
+        window.clearTimeout(dissolveTimerRef.current);
+      }
+      dissolveTimerRef.current = window.setTimeout(() => {
+        dissolveTimerRef.current = null;
+        setTrackDissolve((cur) => (cur && cur.seq === nextSeq ? null : cur));
+      }, 420);
+    }
+    lastCommittedTrackRef.current = curSnap;
+  }, [
+    trackDissolveKey,
+    displayCover,
+    media.coverFitScale,
+    media.title,
+    media.artist,
+    media.album,
+    compactSubtext,
+    isLongTitle,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (dissolveTimerRef.current !== null) {
+        window.clearTimeout(dissolveTimerRef.current);
+      }
+      if (resizeFadeTimerRef.current !== null) {
+        window.clearTimeout(resizeFadeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const renderDissolveCover = (imgClass: string, placeholderClass: string) => {
+    if (!displayCover && !trackDissolve?.prev.coverUrl) {
+      return <div className={placeholderClass} />;
+    }
+    const prevCover = trackDissolve?.prev.coverUrl;
+    if (trackDissolve && prevCover && prevCover !== displayCover) {
+      return (
+        <div className="cover-dissolve-box">
+          <img
+            src={prevCover}
+            alt=""
+            aria-hidden="true"
+            className={`${imgClass} is-dissolve-base`}
+            style={
+              {
+                "--cover-fit-scale": trackDissolve.prev.coverFitScale,
+              } as React.CSSProperties
+            }
+            draggable={false}
+          />
+          {displayCover ? (
+            <img
+              key={`cov-${trackDissolve.seq}`}
+              src={displayCover}
+              alt={media.title}
+              className={`${imgClass} is-dissolve-in`}
+              draggable={false}
+            />
+          ) : (
+            <div className={`${placeholderClass} is-dissolve-in`} />
+          )}
+        </div>
+      );
+    }
+    return displayCover ? (
+      <img src={displayCover} alt={media.title} className={imgClass} draggable={false} />
+    ) : (
+      <div className={placeholderClass} />
+    );
+  };
 
   const renderTransportControls = (size: "md" | "lg" = "md") => (
     <div className={`transport-group transport-${size}`}>
@@ -2773,7 +3750,7 @@ export function DynamicIsland({
               onClick={() => setSidePanel("none")}
               aria-label="关闭侧栏"
             >
-              <X size={13} strokeWidth={2.2} />
+              <X size={14} strokeWidth={2.05} />
             </button>
           )}
         </div>
@@ -2810,7 +3787,7 @@ export function DynamicIsland({
                 onClick={onRefreshLyrics}
                 aria-label="重试加载歌词"
               >
-                <RefreshCw size={12} strokeWidth={2.1} />
+                <RefreshCw size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
               </button>
             )}
           </div>
@@ -2921,7 +3898,7 @@ export function DynamicIsland({
               onClick={() => setSidePanel("none")}
               aria-label="关闭侧栏"
             >
-              <X size={13} />
+              <X size={14} strokeWidth={2.05} />
             </button>
           )}
         </div>
@@ -2933,59 +3910,17 @@ export function DynamicIsland({
             {recentNeedsReauth && (
               <div className="recent-reauth-note">{t("recentNeedReauth", locale)}</div>
             )}
-            {recentLoading && recentTracks.length === 0 ? (
+            {recentLoading && keyedRecent.length === 0 ? (
               <div className="drawer-empty">{t("loading", locale)}</div>
-            ) : (recentTracks.length > 0 ? recentTracks : history).length === 0 ? (
+            ) : keyedRecent.length === 0 ? (
               <div className="drawer-empty">{t("emptyRecent", locale)}</div>
             ) : (
-              (recentTracks.length > 0 ? recentTracks : history).map((item, idx) => (
-                <div
-                  key={`${item.id}-${item.added_at || idx}`}
-                  className="queue-item is-cover-play-only"
-                >
-                  <div className="queue-cover-wrap">
-                    {item.cover_url ? (
-                      <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
-                    ) : (
-                      <div className="queue-cover queue-cover-empty" />
-                    )}
-                    {item.uri && (
-                      <button
-                        type="button"
-                        className="queue-cover-play"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onPlayUri(item.uri!);
-                        }}
-                        aria-label={`播放 ${item.title}`}
-                      >
-                        <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                      </button>
-                    )}
-                  </div>
-                  <div className="queue-meta">
-                    <ListGlideText className="queue-title">{item.title}</ListGlideText>
-                    <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
-                  </div>
-                  {item.uri &&
-                    !item.is_local &&
-                    (savedTrackUris[item.uri] ? (
-                      <span className="row-saved-indicator" aria-hidden="true">
-                        <CymicCheckCircleIcon size={14} />
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="row-more-btn"
-                        onClick={(e) => openDirectAddForTrack(e, item)}
-                        aria-label={t("addToPlaylist", locale)}
-                      >
-                        <CirclePlus size={14} strokeWidth={2.05} />
-                      </button>
-                    ))}
-                  <span className="queue-dur">{formatTime(item.duration_sec)}</span>
-                </div>
-              ))
+              <RecentTrackList
+                items={keyedRecent}
+                activeMenuUri={trackMenu && !trackMenu.playlistId ? trackMenu.trackUri : null}
+                onPlayUri={onPlayUri}
+                onOpenMenu={stableOpenTrackMenu}
+              />
             )}
           </SmoothScrollArea>
         ) : (
@@ -2997,10 +3932,9 @@ export function DynamicIsland({
             ) : (
               <QueueTrackList
                 items={keyedQueue}
-                addLabel={t("addToPlaylist", locale)}
-                savedTrackUris={savedTrackUris}
+                activeMenuUri={trackMenu && !trackMenu.playlistId ? trackMenu.trackUri : null}
                 onPlayTrack={onPlayQueueTrack}
-                onDirectAdd={stableDirectAddForTrack}
+                onOpenMenu={stableOpenTrackMenu}
               />
             )}
           </SmoothScrollArea>
@@ -3068,18 +4002,22 @@ export function DynamicIsland({
     </>
   );
 
+  const filteredPlaylistTracks = useMemo(() => {
+    if (!playlistDetail) return [];
+    const q = playlistSearchQuery.trim().toLowerCase();
+    if (!q) return playlistDetail.tracks;
+    return playlistDetail.tracks.filter(
+      (tr) =>
+        tr.title.toLowerCase().includes(q) ||
+        tr.artist.toLowerCase().includes(q) ||
+        tr.album.toLowerCase().includes(q)
+    );
+  }, [playlistDetail, playlistSearchQuery]);
+
   // Playlists Panel
   const renderPlaylistsBody = (inSideCard = false) => {
     if (playlistDetail) {
-      const q = playlistSearchQuery.trim().toLowerCase();
-      const filteredTracks = q
-        ? playlistDetail.tracks.filter(
-            (tr) =>
-              tr.title.toLowerCase().includes(q) ||
-              tr.artist.toLowerCase().includes(q) ||
-              tr.album.toLowerCase().includes(q)
-          )
-        : playlistDetail.tracks;
+      const filteredTracks = filteredPlaylistTracks;
 
       return (
         <>
@@ -3091,9 +4029,9 @@ export function DynamicIsland({
                 onClick={onClearPlaylistDetail}
                 aria-label="返回歌单列表"
               >
-                <ArrowLeft size={13} />
+                <ArrowLeft size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
               </button>
-              <span className="drawer-title">{playlistDetail.name}</span>
+              <ListGlideText className="drawer-title">{playlistDetail.name}</ListGlideText>
             </div>
             <div className="drawer-header-actions">
               <button
@@ -3110,23 +4048,21 @@ export function DynamicIsland({
                 }}
                 aria-label="搜索歌单内曲目"
               >
-                <Search size={12} strokeWidth={2.2} />
+                <Search size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
               </button>
               <button
                 type="button"
                 className="flat-icon-btn"
-                onClick={() => {
-                  const firstPlayable = filteredTracks.find((t) => !t.is_local && t.uri);
-                  // Shuffle ON -> let backend pick a truly random track; Shuffle OFF -> start from newest-added track
-                  onPlayContext(
-                    playlistDetail.uri,
-                    undefined,
-                    media.shuffle ? undefined : firstPlayable?.uri
-                  );
-                }}
-                aria-label="播放整张歌单"
+                onClick={() =>
+                  onLoadPlaylistDetail(
+                    playlistDetail.id,
+                    { name: playlistDetail.name, cover_url: playlistDetail.cover_url },
+                    true
+                  )
+                }
+                aria-label={t("refreshPlaylists", locale)}
               >
-                <Play size={12} fill="currentColor" />
+                <RefreshCw size={inSideCard ? 14 : 12.5} strokeWidth={2.05} className={playlistDetailLoading ? "spin" : ""} />
               </button>
               {inSideCard && (
                 <button
@@ -3135,131 +4071,76 @@ export function DynamicIsland({
                   onClick={() => setSidePanel("none")}
                   aria-label="关闭侧栏"
                 >
-                  <X size={13} />
+                  <X size={14} strokeWidth={2.05} />
                 </button>
               )}
             </div>
           </div>
 
-          <AnimatePresence initial={false}>
-            {playlistSearchOpen && (
-              <motion.div
-                key="pl-search-bar-wrap"
-                className="inline-dissolve-collapse"
-                initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-                animate={{ opacity: 1, height: 28, marginTop: 0 }}
-                exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-                transition={INLINE_COLLAPSE_TRANSITION}
-              >
-                <div className="playlist-search-bar">
-                  <Search size={11.5} className="playlist-search-icon" />
-                  <input
-                    type="text"
-                    value={playlistSearchQuery}
-                    onChange={(e) => setPlaylistSearchQuery(e.target.value)}
-                    onFocus={() => setInputFocused(true)}
-                    onBlur={() => setInputFocused(false)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        setPlaylistSearchQuery("");
-                        setPlaylistSearchOpen(false);
-                        setInputFocused(false);
-                      }
-                    }}
-                    placeholder={t("searchPlaylistPlaceholder", locale)}
-                    className="playlist-search-input"
-                  />
-                  {playlistSearchQuery && (
-                    <button
-                      type="button"
-                      className="flat-icon-btn compact-cell"
-                      onClick={() => setPlaylistSearchQuery("")}
-                      aria-label="清空搜索"
-                    >
-                      <X size={11} />
-                    </button>
-                  )}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          <div className="gpu-search-stage">
+            <div className={`gpu-search-bar-slot ${playlistSearchOpen ? "is-open" : ""}`}>
+              <div className="playlist-search-bar">
+                <Search size={11.5} className="playlist-search-icon" />
+                <input
+                  type="text"
+                  value={playlistSearchQuery}
+                  tabIndex={playlistSearchOpen ? 0 : -1}
+                  onChange={(e) => setPlaylistSearchQuery(e.target.value)}
+                  onFocus={() => setInputFocused(true)}
+                  onBlur={() => setInputFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setPlaylistSearchQuery("");
+                      setPlaylistSearchOpen(false);
+                      setInputFocused(false);
+                    }
+                  }}
+                  placeholder={t("searchPlaylistPlaceholder", locale)}
+                  className="playlist-search-input"
+                />
+                {playlistSearchQuery && (
+                  <button
+                    type="button"
+                    className="flat-icon-btn compact-cell"
+                    onClick={() => setPlaylistSearchQuery("")}
+                    aria-label="清空搜索"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
 
-          <SmoothScrollArea className="queue-scroll">
-            {playlistDetailLoading ? (
-              <div className="drawer-empty">{t("loadingTracks", locale)}</div>
-            ) : playlistDetail.tracks.length === 0 ? (
-              <div className="drawer-empty">{t("emptyPlaylistTracks", locale)}</div>
-            ) : filteredTracks.length === 0 ? (
-              <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
-            ) : (
-              filteredTracks.map((tr, idx) => (
-                <div
-                  key={`${tr.uri || tr.id || tr.title}-${tr.playlist_position ?? idx}`}
-                  className="queue-item is-cover-play-only is-virtualized"
-                >
-                  <div className="queue-cover-wrap">
-                    {tr.cover_url ? (
-                      <img
-                        src={tr.cover_url}
-                        alt={tr.title}
-                        className="queue-cover"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div className="queue-cover queue-cover-empty" />
-                    )}
-                    <button
-                      type="button"
-                      className="queue-cover-play"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (tr.is_local) {
-                          onPlayContext(playlistDetail.uri, undefined, tr.uri || "spotify:local:unsupported");
-                          return;
-                        }
-                        onPlayContext(
-                          playlistDetail.uri,
-                          tr.playlist_position ?? undefined,
-                          tr.uri || (tr.id ? `spotify:track:${tr.id}` : undefined)
-                        );
-                      }}
-                      aria-label={`播放 ${tr.title}`}
-                    >
-                      <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                    </button>
+            <div className={`gpu-search-list-wrap ${playlistSearchOpen ? "is-shifted" : ""}`}>
+              <SmoothScrollArea className="queue-scroll">
+                {playlistDetailLoading ? (
+                  <div className="drawer-empty">{t("loadingTracks", locale)}</div>
+                ) : playlistDetail.tracks.length === 0 ? (
+                  <div className="drawer-empty">
+                    {playlistDetail.id.startsWith("37i9d")
+                      ? t("editorialTracksHint", locale)
+                      : t("emptyPlaylistTracks", locale)}
                   </div>
-                  <div className="queue-meta">
-                    <ListGlideText className="queue-title">{tr.title}</ListGlideText>
-                    <ListGlideText className="queue-artist">
-                      {tr.is_local ? (
-                        <>
-                          <span className="local-track-tag">{t("localTag", locale)}</span>
-                          {tr.artist}
-                        </>
-                      ) : (
-                        tr.artist
-                      )}
-                    </ListGlideText>
-                  </div>
-                  {!tr.is_local && (tr.uri || tr.id) && (
-                    <button
-                      type="button"
-                      className={`row-more-btn ${
-                        trackMenu?.trackId === tr.id && trackMenu.playlistId === playlistDetail.id
-                          ? "is-open"
-                          : ""
-                      }`}
-                      onClick={(e) => openTrackMenu(e, tr, playlistDetail.id)}
-                      aria-label="更多操作"
-                    >
-                      <MoreHorizontal size={14} strokeWidth={2.1} />
-                    </button>
-                  )}
-                  <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
-                </div>
-              ))
-            )}
-          </SmoothScrollArea>
+                ) : filteredTracks.length === 0 ? (
+                  <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
+                ) : (
+                  <PlaylistDetailTrackList
+                    tracks={filteredTracks}
+                    playlistId={playlistDetail.id}
+                    playlistUri={playlistDetail.uri}
+                    activeMenuTrackId={
+                      trackMenu && trackMenu.playlistId === playlistDetail.id
+                        ? trackMenu.trackId
+                        : null
+                    }
+                    localTag={t("localTag", locale)}
+                    onPlayTrack={stablePlayPlaylistTrack}
+                    onOpenMenu={stableOpenTrackMenu}
+                  />
+                )}
+              </SmoothScrollArea>
+            </div>
+          </div>
         </>
       );
     }
@@ -3274,7 +4155,19 @@ export function DynamicIsland({
     return (
       <>
         <div className="drawer-header">
-          <span className="drawer-title">{t("playlists", locale)}</span>
+          <div className="drawer-title-group">
+            <span className="drawer-title">{t("playlists", locale)}</span>
+            {byokStatus.connected && (
+              <button
+                type="button"
+                className="flat-icon-btn"
+                onClick={() => onLoadPlaylists(false, true)}
+                aria-label={t("refreshPlaylists", locale)}
+              >
+                <RefreshCw size={inSideCard ? 14 : 12.5} strokeWidth={2.05} className={playlistsLoading ? "spin" : ""} />
+              </button>
+            )}
+          </div>
           <div className="drawer-header-actions">
             {byokStatus.connected && (
               <button
@@ -3286,23 +4179,44 @@ export function DynamicIsland({
                       setCatalogSearchQuery("");
                       setInputFocused(false);
                       onClearSearch();
+                    } else {
+                      if (shortcutBarOpen) {
+                        setShortcutBarOpen(false);
+                        setShortcutLinkInput("");
+                      }
+                      if (editingPlaylist) setEditingPlaylist(null);
                     }
                     return !v;
                   });
                 }}
                 aria-label="搜索曲库"
               >
-                <Search size={12} strokeWidth={2.2} />
+                <Search size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
               </button>
             )}
             {byokStatus.connected && (
               <button
                 type="button"
-                className="flat-icon-btn is-danger"
-                onClick={() => void onDisconnectByok()}
-                aria-label="断开 Spotify Client ID 连接"
+                className={`flat-icon-btn ${shortcutBarOpen ? "is-active" : ""}`}
+                onClick={() => {
+                  setShortcutBarOpen((v) => {
+                    if (v) {
+                      setShortcutLinkInput("");
+                      setInputFocused(false);
+                    } else {
+                      if (catalogSearchOpen) {
+                        setCatalogSearchOpen(false);
+                        setCatalogSearchQuery("");
+                        onClearSearch();
+                      }
+                      if (editingPlaylist) setEditingPlaylist(null);
+                    }
+                    return !v;
+                  });
+                }}
+                aria-label="粘贴歌单链接快捷播放"
               >
-                <Unlink size={12} strokeWidth={1.95} />
+                <Link2 size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
               </button>
             )}
             {inSideCard && (
@@ -3312,60 +4226,184 @@ export function DynamicIsland({
                 onClick={() => setSidePanel("none")}
                 aria-label="关闭侧栏"
               >
-                <X size={13} />
+                <X size={14} strokeWidth={2.05} />
               </button>
             )}
           </div>
         </div>
 
-        <AnimatePresence initial={false}>
-          {catalogSearchOpen && byokStatus.connected && (
-            <motion.div
-              key="catalog-search-bar-wrap"
-              className="inline-dissolve-collapse"
-              initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-              animate={{ opacity: 1, height: 28, marginTop: 0 }}
-              exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-              transition={INLINE_COLLAPSE_TRANSITION}
-            >
-              <div className="playlist-search-bar">
-                <Search size={11.5} className="playlist-search-icon" />
+        <div className="gpu-search-stage">
+          <div
+            className={`gpu-search-bar-slot is-form ${
+              editingPlaylist && byokStatus.connected ? "is-open" : ""
+            }`}
+          >
+            <div className="create-pl-form">
+              <div className="create-pl-row">
                 <input
                   type="text"
-                  value={catalogSearchQuery}
-                  onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                  value={editingPlaylist?.name ?? ""}
+                  tabIndex={editingPlaylist ? 0 : -1}
+                  onChange={(e) =>
+                    setEditingPlaylist((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+                  }
                   onFocus={() => setInputFocused(true)}
                   onBlur={() => setInputFocused(false)}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      setCatalogSearchQuery("");
-                      setCatalogSearchOpen(false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleEditPlaylistSubmit();
+                    } else if (e.key === "Escape") {
+                      setEditingPlaylist(null);
                       setInputFocused(false);
-                      onClearSearch();
                     }
                   }}
-                  placeholder={t("searchCatalogPlaceholder", locale)}
-                  className="playlist-search-input"
+                  placeholder={t("newPlaylistName", locale)}
+                  className="byok-input"
                 />
-                {catalogSearchQuery && (
-                  <button
-                    type="button"
-                    className="flat-icon-btn compact-cell"
-                    onClick={() => {
-                      setCatalogSearchQuery("");
-                      onClearSearch();
-                    }}
-                    aria-label="清空搜索"
-                  >
-                    <X size={11} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="flat-icon-btn"
+                  tabIndex={editingPlaylist ? 0 : -1}
+                  onClick={() =>
+                    setEditingPlaylist((prev) =>
+                      prev ? { ...prev, isPublic: !prev.isPublic } : prev
+                    )
+                  }
+                  aria-label={editingPlaylist?.isPublic ? "公开歌单" : "私密歌单"}
+                >
+                  {editingPlaylist?.isPublic ? <Globe size={13} /> : <Lock size={13} />}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={editingPlaylist ? 0 : -1}
+                  disabled={editPlSubmitting || !editingPlaylist?.name.trim()}
+                  className="byok-connect-btn"
+                  onClick={() => void handleEditPlaylistSubmit()}
+                  aria-label="保存歌单修改"
+                >
+                  <Check size={13} />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={editingPlaylist ? 0 : -1}
+                  className="flat-icon-btn compact-cell"
+                  onClick={() => {
+                    setEditingPlaylist(null);
+                    setInputFocused(false);
+                  }}
+                  aria-label={t("confirmCancel", locale)}
+                >
+                  <X size={11.5} />
+                </button>
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+              <input
+                type="text"
+                value={editingPlaylist?.description ?? ""}
+                tabIndex={editingPlaylist ? 0 : -1}
+                onChange={(e) =>
+                  setEditingPlaylist((prev) =>
+                    prev ? { ...prev, description: e.target.value } : prev
+                  )
+                }
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleEditPlaylistSubmit();
+                  } else if (e.key === "Escape") {
+                    setEditingPlaylist(null);
+                    setInputFocused(false);
+                  }
+                }}
+                placeholder={t("newPlaylistDesc", locale)}
+                className="byok-input is-sub"
+              />
+            </div>
+          </div>
 
-        <SmoothScrollArea className="queue-scroll">
+          <div className={`gpu-search-bar-slot ${shortcutBarOpen && byokStatus.connected ? "is-open" : ""}`}>
+            <div className="create-pl-row">
+              <input
+                type="text"
+                value={shortcutLinkInput}
+                tabIndex={shortcutBarOpen ? 0 : -1}
+                onChange={(e) => setShortcutLinkInput(e.target.value)}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleAddPlaylistShortcut();
+                  } else if (e.key === "Escape") {
+                    setShortcutLinkInput("");
+                    setShortcutBarOpen(false);
+                    setInputFocused(false);
+                  }
+                }}
+                placeholder={t("playlistLinkPlaceholder", locale)}
+                className="byok-input"
+              />
+              <button
+                type="button"
+                className="byok-connect-btn"
+                disabled={shortcutSubmitting || !shortcutLinkInput.trim()}
+                onClick={() => void handleAddPlaylistShortcut()}
+                aria-label="确认添加外部歌单"
+              >
+                <Check size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className={`gpu-search-bar-slot ${catalogSearchOpen && byokStatus.connected ? "is-open" : ""}`}>
+            <div className="playlist-search-bar">
+              <Search size={11.5} className="playlist-search-icon" />
+              <input
+                type="text"
+                value={catalogSearchQuery}
+                tabIndex={catalogSearchOpen ? 0 : -1}
+                onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setCatalogSearchQuery("");
+                    setCatalogSearchOpen(false);
+                    setInputFocused(false);
+                    onClearSearch();
+                  }
+                }}
+                placeholder={t("searchCatalogPlaceholder", locale)}
+                className="playlist-search-input"
+              />
+              {catalogSearchQuery && (
+                <button
+                  type="button"
+                  className="flat-icon-btn compact-cell"
+                  onClick={() => {
+                    setCatalogSearchQuery("");
+                    onClearSearch();
+                  }}
+                  aria-label="清空搜索"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div
+            className={`gpu-search-list-wrap ${
+              byokStatus.connected && editingPlaylist
+                ? "is-shifted-form"
+                : byokStatus.connected && (catalogSearchOpen || shortcutBarOpen)
+                  ? "is-shifted"
+                  : ""
+            }`}
+          >
+            <SmoothScrollArea className="queue-scroll">
           {!byokStatus.connected ? (
             <div className="byok-card">
               <div className="byok-desc">{t("connectInPlaylistsHint", locale)}</div>
@@ -3435,7 +4473,6 @@ export function DynamicIsland({
                   <div className="catalog-section">
                     {searchResults!.tracks.map((tr) => {
                       const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
-                      const isSaved = Boolean(trUri && savedTrackUris[trUri]);
                       return (
                         <div key={tr.id} className="queue-item is-cover-play-only">
                           <div className="queue-cover-wrap">
@@ -3460,18 +4497,18 @@ export function DynamicIsland({
                             <ListGlideText className="queue-title">{tr.title}</ListGlideText>
                             <ListGlideText className="queue-artist">{tr.artist}</ListGlideText>
                           </div>
-                          {isSaved ? (
-                            <span className="row-saved-indicator" aria-hidden="true">
-                              <CymicCheckCircleIcon size={14} />
-                            </span>
-                          ) : (
+                          {!tr.is_local && trUri && (
                             <button
                               type="button"
-                              className="row-more-btn"
-                              onClick={(e) => openDirectAddForTrack(e, tr)}
-                              aria-label={t("addToPlaylist", locale)}
+                              className={`row-more-btn ${
+                                trackMenu && !trackMenu.playlistId && trackMenu.trackUri === trUri
+                                  ? "is-open"
+                                  : ""
+                              }`}
+                              onClick={(e) => openTrackMenu(e, tr)}
+                              aria-label="更多操作"
                             >
-                              <CirclePlus size={14} strokeWidth={2.05} />
+                              <MoreHorizontal size={14} strokeWidth={2.1} />
                             </button>
                           )}
                           <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
@@ -3553,45 +4590,113 @@ export function DynamicIsland({
           ) : playlists.length === 0 ? (
             <div className="drawer-empty">{t("emptyPlaylists", locale)}</div>
           ) : inSideCard ? (
-            <div className="release-grid">
-              {playlists.map((pl) => (
-                <div
-                  key={pl.id}
-                  className="release-card"
-                  onClick={() => onLoadPlaylistDetail(pl.id)}
-                >
-                  <div className="release-cover-wrap">
-                    {pl.id === "__liked__" ? (
-                      <div className="release-cover liked-songs-cover">
-                        <Heart size={30} strokeWidth={1.9} fill="currentColor" />
-                      </div>
-                    ) : pl.cover_url ? (
-                      <img src={pl.cover_url} alt={pl.name} className="release-cover" loading="lazy" />
-                    ) : (
-                      <div className="release-cover queue-cover-empty" />
-                    )}
-                    <button
-                      type="button"
-                      className="playlist-grid-play-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onPlayContext(pl.uri);
-                      }}
-                      aria-label={`播放歌单 ${pl.name}`}
-                    >
-                      <Play size={14} fill="currentColor" style={{ marginLeft: 1.5 }} />
-                    </button>
+            <>
+              <div className="release-grid">
+                {sortedPlaylists.map((pl) => (
+                  <div
+                    key={pl.id}
+                    className="release-card"
+                    onClick={() => onLoadPlaylistDetail(pl.id)}
+                  >
+                    <div className="release-cover-wrap">
+                      {pl.id === "__liked__" ? (
+                        <div className="release-cover liked-songs-cover">
+                          <Heart size={30} strokeWidth={1.9} fill="currentColor" />
+                        </div>
+                      ) : pl.cover_url ? (
+                        <img src={pl.cover_url} alt={pl.name} className="release-cover" loading="lazy" />
+                      ) : (
+                        <div className="release-cover queue-cover-empty" />
+                      )}
+                      {pl.id !== "__liked__" && (
+                        <button
+                          type="button"
+                          className={`shortcut-remove-btn ${
+                            shortcutMenu?.kind === "library" && shortcutMenu.id === pl.id
+                              ? "is-open"
+                              : ""
+                          }`}
+                          onClick={(e) => openLibraryPlaylistMenu(e, pl)}
+                          aria-label="更多操作"
+                        >
+                          <MoreHorizontal size={12} strokeWidth={2.2} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="playlist-grid-play-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          recordPlaylistPlay(pl.id);
+                          onPlayContext(pl.uri);
+                        }}
+                        aria-label={`播放歌单 ${pl.name}`}
+                      >
+                        <Play size={14} fill="currentColor" style={{ marginLeft: 1.5 }} />
+                      </button>
+                    </div>
+                    <ListGlideText className="release-name">
+                      {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
+                    </ListGlideText>
+                    <div className="release-year">{formatTrackCount(pl.track_count, locale)}</div>
                   </div>
-                  <ListGlideText className="release-name">
-                    {pl.id === "__liked__" ? t("likedSongs", locale) : pl.name}
-                  </ListGlideText>
-                  <div className="release-year">{formatTrackCount(pl.track_count, locale)}</div>
+                ))}
+              </div>
+              {playlistShortcuts.length > 0 && (
+                <div className="shortcut-section">
+                  <div className="shortcut-section-label">{t("playlistShortcutsTitle", locale)}</div>
+                  <div className="release-grid">
+                    {playlistShortcuts.map((sc) => (
+                      <div
+                        key={sc.id}
+                        className="release-card is-shortcut"
+                        onClick={() =>
+                          onLoadPlaylistDetail(sc.id, { name: sc.name, cover_url: sc.cover_url })
+                        }
+                      >
+                        <div className="release-cover-wrap">
+                          {sc.cover_url ? (
+                            <img src={sc.cover_url} alt={sc.name} className="release-cover" loading="lazy" />
+                          ) : (
+                            <div className="release-cover shortcut-cover-placeholder">
+                              <Link2 size={24} strokeWidth={1.9} />
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            className={`shortcut-remove-btn ${shortcutMenu?.id === sc.id ? "is-open" : ""}`}
+                            onClick={(e) => openShortcutMenu(e, sc)}
+                            aria-label="更多操作"
+                          >
+                            <MoreHorizontal size={12} strokeWidth={2.2} />
+                          </button>
+                          <button
+                            type="button"
+                            className="playlist-grid-play-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayContext(sc.uri);
+                            }}
+                            aria-label={`播放快捷歌单 ${sc.name}`}
+                          >
+                            <Play size={14} fill="currentColor" style={{ marginLeft: 1.5 }} />
+                          </button>
+                        </div>
+                        <ListGlideText className="release-name">{sc.name}</ListGlideText>
+                        <div className="release-year">
+                          {sc.track_count && sc.track_count > 0
+                            ? formatTrackCount(sc.track_count, locale)
+                            : t("playlistShortcutTag", locale)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           ) : (
             <div className="playlist-list-compact">
-              {playlists.map((pl) => (
+              {sortedPlaylists.map((pl) => (
                 <div
                   key={pl.id}
                   className="queue-item is-playable"
@@ -3612,6 +4717,7 @@ export function DynamicIsland({
                       className="queue-cover-play"
                       onClick={(e) => {
                         e.stopPropagation();
+                        recordPlaylistPlay(pl.id);
                         onPlayContext(pl.uri);
                       }}
                       aria-label={`播放歌单 ${pl.name}`}
@@ -3625,12 +4731,86 @@ export function DynamicIsland({
                     </ListGlideText>
                     <ListGlideText className="queue-artist">{pl.owner || "Spotify"}</ListGlideText>
                   </div>
+                  {pl.id !== "__liked__" && (
+                    <button
+                      type="button"
+                      className={`row-more-btn ${
+                        shortcutMenu?.kind === "library" && shortcutMenu.id === pl.id
+                          ? "is-open"
+                          : ""
+                      }`}
+                      onClick={(e) => openLibraryPlaylistMenu(e, pl)}
+                      aria-label="更多操作"
+                    >
+                      <MoreHorizontal size={13} strokeWidth={2.15} />
+                    </button>
+                  )}
                   <span className="queue-dur">{formatTrackCount(pl.track_count, locale)}</span>
                 </div>
               ))}
+              {playlistShortcuts.length > 0 && (
+                <>
+                  <div className="shortcut-section-label is-compact">
+                    {t("playlistShortcutsTitle", locale)}
+                  </div>
+                  {playlistShortcuts.map((sc) => (
+                    <div
+                      key={sc.id}
+                      className="queue-item is-playable is-shortcut-row"
+                      onClick={() =>
+                        onLoadPlaylistDetail(sc.id, { name: sc.name, cover_url: sc.cover_url })
+                      }
+                    >
+                      <div className="queue-cover-wrap is-playlist">
+                        {sc.cover_url ? (
+                          <img src={sc.cover_url} alt={sc.name} className="queue-cover" loading="lazy" />
+                        ) : (
+                          <div className="queue-cover shortcut-cover-placeholder is-sm">
+                            <Link2 size={13} strokeWidth={2.1} />
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="queue-cover-play"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPlayContext(sc.uri);
+                          }}
+                          aria-label={`播放快捷歌单 ${sc.name}`}
+                        >
+                          <Play size={14} fill="currentColor" style={{ marginLeft: 1 }} />
+                        </button>
+                      </div>
+                      <div className="queue-meta">
+                        <ListGlideText className="queue-title">{sc.name}</ListGlideText>
+                        <ListGlideText className="queue-artist">
+                          {sc.track_count && sc.track_count > 0 ? "Spotify" : t("playlistShortcutTag", locale)}
+                        </ListGlideText>
+                      </div>
+                      <button
+                        type="button"
+                        className={`row-more-btn ${
+                          shortcutMenu?.id === sc.id ? "is-open" : ""
+                        }`}
+                        onClick={(e) => openShortcutMenu(e, sc)}
+                        aria-label="更多操作"
+                      >
+                        <MoreHorizontal size={14} strokeWidth={2.1} />
+                      </button>
+                      <span className="queue-dur">
+                        {sc.track_count && sc.track_count > 0
+                          ? formatTrackCount(sc.track_count, locale)
+                          : t("playlistShortcutTag", locale)}
+                      </span>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
           )}
-        </SmoothScrollArea>
+            </SmoothScrollArea>
+          </div>
+        </div>
       </>
     );
   };
@@ -3648,7 +4828,7 @@ export function DynamicIsland({
               onClick={onLoadDevices}
               aria-label={t("refreshDevices", locale)}
             >
-              <RefreshCw size={12} />
+              <RefreshCw size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
             </button>
           )}
           {inSideCard && (
@@ -3658,7 +4838,7 @@ export function DynamicIsland({
               onClick={() => setSidePanel("none")}
               aria-label="关闭侧栏"
             >
-              <X size={13} />
+              <X size={14} strokeWidth={2.05} />
             </button>
           )}
         </div>
@@ -3706,10 +4886,14 @@ export function DynamicIsland({
               onClick={handleNavBack}
               aria-label={t("backLabel", locale)}
             >
-              <ArrowLeft size={14} strokeWidth={2.1} />
+              <ArrowLeft size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
             </button>
           )}
-          <span className="drawer-title">{t("addToPlaylist", locale)}</span>
+          <span className="drawer-title">
+            {addSheetMode === "remove"
+              ? t("menuRemoveFromPlaylist", locale)
+              : t("addToPlaylist", locale)}
+          </span>
         </div>
         <div className="drawer-header-actions">
           {byokStatus.connected && (
@@ -3719,7 +4903,7 @@ export function DynamicIsland({
               onClick={() => setCreatingPlaylist((v) => !v)}
               aria-label="新建歌单"
             >
-              <Plus size={14} strokeWidth={2.2} />
+              <Plus size={inSideCard ? 14 : 12.5} strokeWidth={2.05} />
             </button>
           )}
           {inSideCard && (
@@ -3729,117 +4913,129 @@ export function DynamicIsland({
               onClick={() => setSidePanel("none")}
               aria-label="关闭侧栏"
             >
-              <X size={13} />
+              <X size={14} strokeWidth={2.05} />
             </button>
           )}
         </div>
       </div>
 
-      <AnimatePresence initial={false}>
-        {creatingPlaylist && byokStatus.connected && (
-          <motion.div
-            key="create-pl-form-wrap"
-            className="inline-dissolve-collapse"
-            initial={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-            animate={{ opacity: 1, height: "auto", marginTop: 0 }}
-            exit={{ opacity: 0, height: 0, marginTop: inSideCard ? -8 : -6 }}
-            transition={INLINE_COLLAPSE_TRANSITION}
-          >
-            <div className="create-pl-form">
-              <div className="create-pl-row">
-                <input
-                  type="text"
-                  value={newPlName}
-                  onChange={(e) => setNewPlName(e.target.value)}
-                  onFocus={() => setInputFocused(true)}
-                  onBlur={() => setInputFocused(false)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleCreatePlaylistSubmit();
-                  }}
-                  placeholder={t("newPlaylistName", locale)}
-                  className="byok-input"
-                />
-                <button
-                  type="button"
-                  className="flat-icon-btn"
-                  onClick={() => setNewPlPublic((v) => !v)}
-                  aria-label={newPlPublic ? "公开歌单" : "私密歌单"}
-                >
-                  {newPlPublic ? <Globe size={13} /> : <Lock size={13} />}
-                </button>
-                <button
-                  type="button"
-                  disabled={newPlSubmitting || !newPlName.trim()}
-                  className="byok-connect-btn"
-                  onClick={() => void handleCreatePlaylistSubmit()}
-                  aria-label="创建歌单并加入当前歌曲"
-                >
-                  <Check size={13} />
-                </button>
-              </div>
+      <div className="gpu-search-stage">
+        <div
+          className={`gpu-search-bar-slot is-form ${
+            creatingPlaylist && byokStatus.connected ? "is-open" : ""
+          }`}
+        >
+          <div className="create-pl-form">
+            <div className="create-pl-row">
               <input
                 type="text"
-                value={newPlDesc}
-                onChange={(e) => setNewPlDesc(e.target.value)}
+                value={newPlName}
+                tabIndex={creatingPlaylist ? 0 : -1}
+                onChange={(e) => setNewPlName(e.target.value)}
                 onFocus={() => setInputFocused(true)}
                 onBlur={() => setInputFocused(false)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") void handleCreatePlaylistSubmit();
                 }}
-                placeholder={t("newPlaylistDesc", locale)}
-                className="byok-input is-sub"
+                placeholder={t("newPlaylistName", locale)}
+                className="byok-input"
               />
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <SmoothScrollArea className="queue-scroll">
-        {!byokStatus.connected ? (
-          <div className="drawer-empty">{t("connectInQueueHint", locale)}</div>
-        ) : playlistsLoading && playlists.length === 0 ? (
-          <div className="drawer-empty">{t("loadingPlaylists", locale)}</div>
-        ) : playlists.length === 0 ? (
-          <div className="drawer-empty">{t("emptyWritablePlaylists", locale)}</div>
-        ) : (
-          playlists.map((pl) => {
-            const isLikedRow = pl.id === "__liked__";
-            const isChecked = isLikedRow ? addTargetLiked : Boolean(checkedPlaylists[pl.id]);
-            return (
-              <div
-                key={pl.id}
-                className="queue-item is-playable"
-                onClick={() => void handleAddToPlaylistClick(pl)}
+              <button
+                type="button"
+                className="flat-icon-btn"
+                tabIndex={creatingPlaylist ? 0 : -1}
+                onClick={() => setNewPlPublic((v) => !v)}
+                aria-label={newPlPublic ? "公开歌单" : "私密歌单"}
               >
-                <div className="queue-cover-wrap">
-                  {isLikedRow ? (
-                    <div className="queue-cover liked-songs-cover is-sm">
-                      <Heart size={14} strokeWidth={2.1} fill="currentColor" />
+                {newPlPublic ? <Globe size={13} /> : <Lock size={13} />}
+              </button>
+              <button
+                type="button"
+                tabIndex={creatingPlaylist ? 0 : -1}
+                disabled={newPlSubmitting || !newPlName.trim()}
+                className="byok-connect-btn"
+                onClick={() => void handleCreatePlaylistSubmit()}
+                aria-label="创建歌单并加入当前歌曲"
+              >
+                <Check size={13} />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={newPlDesc}
+              tabIndex={creatingPlaylist ? 0 : -1}
+              onChange={(e) => setNewPlDesc(e.target.value)}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleCreatePlaylistSubmit();
+              }}
+              placeholder={t("newPlaylistDesc", locale)}
+              className="byok-input is-sub"
+            />
+          </div>
+        </div>
+
+        <div
+          className={`gpu-search-list-wrap ${
+            creatingPlaylist && byokStatus.connected ? "is-shifted-form" : ""
+          }`}
+        >
+          <SmoothScrollArea className="queue-scroll">
+            {!byokStatus.connected ? (
+              <div className="drawer-empty">{t("connectInQueueHint", locale)}</div>
+            ) : playlistsLoading && playlists.length === 0 ? (
+              <div className="drawer-empty">{t("loadingPlaylists", locale)}</div>
+            ) : writableSortedPlaylists.length === 0 ? (
+              <div className="drawer-empty">{t("emptyWritablePlaylists", locale)}</div>
+            ) : (
+              writableSortedPlaylists.map((pl) => {
+                const isLikedRow = pl.id === "__liked__";
+                const isChecked = isLikedRow ? addTargetLiked : Boolean(checkedPlaylists[pl.id]);
+                return (
+                  <div
+                    key={pl.id}
+                    className={`queue-item is-playable ${membershipLoading ? "is-syncing" : ""}`}
+                    onClick={() => {
+                      if (membershipLoading) return;
+                      void handleAddToPlaylistClick(pl);
+                    }}
+                  >
+                    <div className="queue-cover-wrap">
+                      {isLikedRow ? (
+                        <div className="queue-cover liked-songs-cover is-sm">
+                          <Heart size={14} strokeWidth={2.1} fill="currentColor" />
+                        </div>
+                      ) : pl.cover_url ? (
+                        <img src={pl.cover_url} alt={pl.name} className="queue-cover" />
+                      ) : (
+                        <div className="queue-cover queue-cover-empty" />
+                      )}
                     </div>
-                  ) : pl.cover_url ? (
-                    <img src={pl.cover_url} alt={pl.name} className="queue-cover" />
-                  ) : (
-                    <div className="queue-cover queue-cover-empty" />
-                  )}
-                </div>
-                <div className="queue-meta">
-                  <ListGlideText className="queue-title">
-                    {isLikedRow ? t("likedSongs", locale) : pl.name}
-                  </ListGlideText>
-                  <div className="queue-artist">{formatTrackCount(pl.track_count, locale)}</div>
-                </div>
-                <span className={`add-pl-indicator ${isChecked ? "is-done" : ""}`}>
-                  {isChecked ? (
-                    <CymicCheckCircleIcon size={14} />
-                  ) : (
-                    <CirclePlus size={14} strokeWidth={2.15} />
-                  )}
-                </span>
-              </div>
-            );
-          })
-        )}
-      </SmoothScrollArea>
+                    <div className="queue-meta">
+                      <ListGlideText className="queue-title">
+                        {isLikedRow ? t("likedSongs", locale) : pl.name}
+                      </ListGlideText>
+                      <div className="queue-artist">{formatTrackCount(pl.track_count, locale)}</div>
+                    </div>
+                    <span
+                      className={`add-pl-indicator ${isChecked ? "is-done" : ""} ${
+                        membershipLoading ? "is-syncing" : ""
+                      }`}
+                    >
+                      {isChecked ? (
+                        <CymicCheckCircleIcon size={14} />
+                      ) : (
+                        <CirclePlus size={14} strokeWidth={2.15} />
+                      )}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </SmoothScrollArea>
+        </div>
+      </div>
     </>
   );
 
@@ -3854,7 +5050,7 @@ export function DynamicIsland({
           onClick={handleNavBack}
           aria-label={t("backLabel", locale)}
         >
-          <ArrowLeft size={14} strokeWidth={2.1} />
+          <ArrowLeft size={14} strokeWidth={2.05} />
         </button>
       )}
       <button
@@ -3863,7 +5059,7 @@ export function DynamicIsland({
         onClick={() => setSidePanel("none")}
         aria-label="关闭侧栏"
       >
-        <X size={13} />
+        <X size={14} strokeWidth={2.05} />
       </button>
     </div>
   );
@@ -3903,7 +5099,6 @@ export function DynamicIsland({
                 <div className="side-section-title">{t("topTracks", locale)}</div>
                 {artistDetail.top_tracks.map((tr, i) => {
                   const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
-                  const isSaved = Boolean(trUri && savedTrackUris[trUri]);
                   return (
                     <div
                       key={`${tr.id}-${i}`}
@@ -3931,22 +5126,29 @@ export function DynamicIsland({
                         <ListGlideText className="queue-title">{tr.title}</ListGlideText>
                         <ListGlideText className="queue-artist">{tr.album}</ListGlideText>
                       </div>
-                      {byokStatus.connected &&
-                        trUri &&
-                        (isSaved ? (
-                          <span className="row-saved-indicator" aria-hidden="true">
-                            <CymicCheckCircleIcon size={14} />
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="row-more-btn"
-                            onClick={(e) => openDirectAddForTrack(e, tr)}
-                            aria-label={t("addToPlaylist", locale)}
-                          >
-                            <CirclePlus size={14} strokeWidth={2.05} />
-                          </button>
-                        ))}
+                      {byokStatus.connected && trUri && (
+                        <button
+                          type="button"
+                          className={`row-more-btn ${
+                            trackMenu && !trackMenu.playlistId && trackMenu.trackUri === trUri
+                              ? "is-open"
+                              : ""
+                          }`}
+                          onClick={(e) =>
+                            openTrackMenu(e, {
+                              ...tr,
+                              // Omit redundant "View Artist" when already viewing this exact artist
+                              artist_id:
+                                tr.artist_id && tr.artist_id !== artistDetail.id
+                                  ? tr.artist_id
+                                  : "",
+                            })
+                          }
+                          aria-label="更多操作"
+                        >
+                          <MoreHorizontal size={14} strokeWidth={2.1} />
+                        </button>
+                      )}
                       <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
                     </div>
                   );
@@ -4042,7 +5244,6 @@ export function DynamicIsland({
             <div className="side-section">
               {albumDetail.tracks.map((tr, idx) => {
                 const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
-                const isSaved = Boolean(trUri && savedTrackUris[trUri]);
                 return (
                   <div
                     key={`${tr.id}-${idx}`}
@@ -4066,32 +5267,33 @@ export function DynamicIsland({
                         <ListGlideText className="queue-artist">{tr.artist}</ListGlideText>
                       )}
                     </div>
-                    {byokStatus.connected &&
-                      trUri &&
-                      (isSaved ? (
-                        <span className="row-saved-indicator" aria-hidden="true">
-                          <CymicCheckCircleIcon size={14} />
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="row-more-btn"
-                          onClick={(e) =>
-                            openDirectAddForTrack(e, {
-                              id: tr.id,
-                              uri: trUri,
-                              title: tr.title,
-                              artist: tr.artist || albumDetail.artist,
-                              album: albumDetail.name,
-                              cover_url: albumDetail.cover_url,
-                              duration_sec: tr.duration_sec,
-                            })
-                          }
-                          aria-label={t("addToPlaylist", locale)}
-                        >
-                          <CirclePlus size={14} strokeWidth={2.05} />
-                        </button>
-                      ))}
+                    {byokStatus.connected && trUri && (
+                      <button
+                        type="button"
+                        className={`row-more-btn ${
+                          trackMenu && !trackMenu.playlistId && trackMenu.trackUri === trUri
+                            ? "is-open"
+                            : ""
+                        }`}
+                        onClick={(e) =>
+                          openTrackMenu(e, {
+                            id: tr.id,
+                            uri: trUri,
+                            title: tr.title,
+                            artist: tr.artist || albumDetail.artist,
+                            artist_id: albumDetail.artist_id || undefined,
+                            album: albumDetail.name,
+                            // Omit redundant "View Album" since user is already inside this album
+                            album_id: undefined,
+                            cover_url: albumDetail.cover_url,
+                            duration_sec: tr.duration_sec,
+                          })
+                        }
+                        aria-label="更多操作"
+                      >
+                        <MoreHorizontal size={14} strokeWidth={2.1} />
+                      </button>
+                    )}
                     <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
                   </div>
                 );
@@ -4126,9 +5328,11 @@ export function DynamicIsland({
         : drawer;
 
   const renderToastOverlay = (anchorSidePanel = false) => {
-    const isVisible = Boolean(toast);
+    const confirmOpen = Boolean(confirmAction);
+    const isVisible = Boolean(toast) && !confirmOpen;
     const displayText = toast ?? lastToastRef.current;
     const isErr = Boolean(displayText && isErrorToastMessage(displayText));
+    const confirmMsg = confirmAction?.message ?? lastConfirmMsgRef.current;
     return (
       <div
         className={`island-toast-anchor ${anchorSidePanel ? "is-side-anchored" : ""}`}
@@ -4141,7 +5345,45 @@ export function DynamicIsland({
           data-no-ripple="true"
           onClick={isVisible ? onClearToast : undefined}
         >
+          <div className="track-menu-glow" aria-hidden="true" />
+          <div className="track-menu-grain" aria-hidden="true" />
           <span className="island-toast-text">{displayText}</span>
+        </div>
+
+        <div
+          className={`island-confirm-card ${confirmOpen ? "is-visible" : ""}`}
+          role="alertdialog"
+          aria-hidden={!confirmOpen}
+          data-no-ripple="true"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="track-menu-glow" aria-hidden="true" />
+          <div className="track-menu-grain" aria-hidden="true" />
+          <div className="island-confirm-inner">
+            <span className="island-confirm-text">{confirmMsg}</span>
+            <div className="island-confirm-actions">
+              <button
+                type="button"
+                className="island-confirm-cancel"
+                tabIndex={confirmOpen ? 0 : -1}
+                onClick={() => setConfirmAction(null)}
+              >
+                {t("confirmCancel", locale)}
+              </button>
+              <button
+                type="button"
+                className="island-confirm-ok"
+                tabIndex={confirmOpen ? 0 : -1}
+                onClick={() => {
+                  const action = confirmAction;
+                  setConfirmAction(null);
+                  if (action) void action.onConfirm();
+                }}
+              >
+                {t("confirmOk", locale)}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -4191,6 +5433,8 @@ export function DynamicIsland({
           "--accent-1": primaryColor,
           "--accent-2": secondaryColor,
           "--accent-3": media.palette[2],
+          "--cover-fit-scale": media.coverFitScale ?? 1.025,
+          "--ui-scale": effectiveScale,
         } as MotionStyle
       }
     >
@@ -4260,16 +5504,7 @@ export function DynamicIsland({
                 data-pill-expand-zone="true"
                 className={`compact-side-cover-wrap ${media.isPlaying ? "" : "is-paused"}`}
               >
-                {displayCover ? (
-                  <img
-                    src={displayCover}
-                    alt={media.title}
-                    className="compact-cover"
-                    draggable={false}
-                  />
-                ) : (
-                  <div className="compact-cover-placeholder" />
-                )}
+                {renderDissolveCover("compact-cover", "compact-cover-placeholder")}
               </div>
 
               <MiniSpectrum
@@ -4294,27 +5529,40 @@ export function DynamicIsland({
                 data-pill-expand-zone="true"
                 className={`compact-cover-wrap ${media.isPlaying ? "" : "is-paused"}`}
               >
-                {displayCover ? (
-                  <img
-                    src={displayCover}
-                    alt={media.title}
-                    className="compact-cover"
-                    draggable={false}
-                  />
-                ) : (
-                  <div className="compact-cover-placeholder" />
-                )}
+                {renderDissolveCover("compact-cover", "compact-cover-placeholder")}
               </div>
 
-              <div className="compact-meta">
-                <HoverGlideText
-                  text={media.title}
-                  className={`compact-title ${isLongTitle ? "is-long" : ""}`}
-                />
-                <HoverGlideText
-                  text={compactSubtext}
-                  className="compact-sub"
-                />
+              <div className="track-meta-dissolve-host is-compact">
+                {trackDissolve && (
+                  <div
+                    key={`cmp-out-${trackDissolve.seq}`}
+                    className="compact-meta track-meta-layer is-dissolve-out"
+                    aria-hidden="true"
+                  >
+                    <div
+                      className={`compact-title track-meta-clip ${
+                        trackDissolve.prev.isLongTitle ? "is-long" : ""
+                      }`}
+                    >
+                      {trackDissolve.prev.title}
+                    </div>
+                    <div className="compact-sub track-meta-clip">
+                      {trackDissolve.prev.compactSubtext}
+                    </div>
+                  </div>
+                )}
+                <div
+                  key={trackDissolve ? `cmp-in-${trackDissolve.seq}` : "cmp-cur"}
+                  className={`compact-meta track-meta-layer ${
+                    trackDissolve ? "is-dissolve-in" : ""
+                  }`}
+                >
+                  <HoverGlideText
+                    text={media.title}
+                    className={`compact-title ${isLongTitle ? "is-long" : ""}`}
+                  />
+                  <HoverGlideText text={compactSubtext} className="compact-sub" />
+                </div>
               </div>
 
               <MiniSpectrum
@@ -4332,6 +5580,15 @@ export function DynamicIsland({
             <motion.div
               key="poster-layout"
               className={`poster-shell-row ${isRightDocked ? "is-dock-right" : ""}`}
+              style={
+                uiScale !== 1
+                  ? ({
+                      width: baseDims.width,
+                      height: baseDims.height,
+                      zoom: uiScale,
+                    } as MotionStyle)
+                  : undefined
+              }
               variants={MORPH_CONTENT_VARIANTS}
               initial="initial"
               animate="animate"
@@ -4339,16 +5596,7 @@ export function DynamicIsland({
             >
               <div className="island-poster">
                 <div className="poster-hero">
-                  {displayCover ? (
-                    <img
-                      src={displayCover}
-                      alt={media.title}
-                      className="poster-hero-img"
-                      draggable={false}
-                    />
-                  ) : (
-                    <div className="poster-hero-placeholder" />
-                  )}
+                  {renderDissolveCover("poster-hero-img", "poster-hero-placeholder")}
                   <div className="poster-hero-fade" />
 
                   <div
@@ -4393,16 +5641,16 @@ export function DynamicIsland({
                         onClick={() => setPinned((v) => !v)}
                         aria-label={pinned ? "取消钉住位置" : "钉住当前位置"}
                       >
-                        <Pin size={14} strokeWidth={2.2} fill={pinned ? "currentColor" : "none"} />
+                        <Pin size={15} strokeWidth={2.15} fill={pinned ? "currentColor" : "none"} />
                       </button>
                       <button
                         type="button"
                         className="overlay-icon-btn"
                         data-no-ripple="true"
                         onClick={togglePosterMode}
-                        aria-label="返回标准灵动岛"
+                        aria-label="返回标准浮岛"
                       >
-                        <Minimize2 size={14} strokeWidth={2.2} />
+                        <Minimize2 size={15} strokeWidth={2.15} />
                       </button>
                     </div>
                   </div>
@@ -4411,29 +5659,59 @@ export function DynamicIsland({
                 {/* Poster Deck: Left 3-line text stack | Right strict vertical [Heart] + [+] top-aligned with title */}
                 <div className="poster-deck">
                   <div className="poster-meta-header">
-                    <div className="poster-text-stack">
-                      <HoverGlideText
-                        text={media.title}
-                        className={`poster-title ${isLongTitle ? "is-long" : ""}`}
-                      />
-                      <HoverGlideText
-                        text={media.artist}
-                        className={`poster-artist-link ${sidePanel === "artist" ? "is-active" : ""}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openPosterSide("artist");
-                        }}
-                      />
-                      {media.album && (
+                    <div className="track-meta-dissolve-host">
+                      {trackDissolve && (
+                        <div
+                          key={`pst-out-${trackDissolve.seq}`}
+                          className="poster-text-stack track-meta-layer is-dissolve-out"
+                          aria-hidden="true"
+                        >
+                          <div
+                            className={`poster-title track-meta-clip ${
+                              trackDissolve.prev.isLongTitle ? "is-long" : ""
+                            }`}
+                          >
+                            {trackDissolve.prev.title}
+                          </div>
+                          <div className="poster-artist-link track-meta-clip">
+                            {trackDissolve.prev.artist}
+                          </div>
+                          {trackDissolve.prev.album && (
+                            <div className="poster-album-link track-meta-clip">
+                              {trackDissolve.prev.album}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div
+                        key={trackDissolve ? `pst-in-${trackDissolve.seq}` : "pst-cur"}
+                        className={`poster-text-stack track-meta-layer ${
+                          trackDissolve ? "is-dissolve-in" : ""
+                        }`}
+                      >
                         <HoverGlideText
-                          text={media.album}
-                          className={`poster-album-link ${sidePanel === "album" ? "is-active" : ""}`}
+                          text={media.title}
+                          className={`poster-title ${isLongTitle ? "is-long" : ""}`}
+                        />
+                        <HoverGlideText
+                          text={media.artist}
+                          className={`poster-artist-link ${sidePanel === "artist" ? "is-active" : ""}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            openPosterSide("album");
+                            openPosterSide("artist");
                           }}
                         />
-                      )}
+                        {media.album && (
+                          <HoverGlideText
+                            text={media.album}
+                            className={`poster-album-link ${sidePanel === "album" ? "is-active" : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openPosterSide("album");
+                            }}
+                          />
+                        )}
+                      </div>
                     </div>
 
                     <div className="poster-right-stack">
@@ -4445,7 +5723,7 @@ export function DynamicIsland({
                         onClick={() => openPosterSide("add_playlist")}
                         aria-label="加入歌单"
                       >
-                        <CirclePlus size={15.5} strokeWidth={2.15} />
+                        <CirclePlus size={16} strokeWidth={2.05} />
                       </button>
                     </div>
                   </div>
@@ -4472,23 +5750,23 @@ export function DynamicIsland({
                         onClick={() => openPosterSide("lyrics")}
                         aria-label="歌词"
                       >
-                        <LyricsIcon size={14} />
+                        <LyricsIcon size={15} />
                       </button>
                       <button
                         type="button"
                         className={`flat-icon-btn ${sidePanel === "queue" ? "is-active" : ""}`}
                         onClick={() => openPosterSide("queue")}
-                        aria-label="播放队列"
+                        aria-label="队列"
                       >
-                        <ListMusic size={14} strokeWidth={1.95} />
+                        <ListMusic size={15} strokeWidth={1.95} />
                       </button>
                       <button
                         type="button"
                         className={`flat-icon-btn ${sidePanel === "playlists" ? "is-active" : ""}`}
                         onClick={() => openPosterSide("playlists")}
-                        aria-label="个人歌单"
+                        aria-label="曲库"
                       >
-                        <Library size={14} strokeWidth={1.95} />
+                        <Library size={15} strokeWidth={1.95} />
                       </button>
                     </div>
 
@@ -4501,7 +5779,7 @@ export function DynamicIsland({
                         onClick={() => openPosterSide("devices")}
                         aria-label="切换播放设备"
                       >
-                        <MonitorSpeaker size={13} strokeWidth={1.95} />
+                        <MonitorSpeaker size={15} strokeWidth={1.95} />
                       </button>
                       <button
                         type="button"
@@ -4510,9 +5788,9 @@ export function DynamicIsland({
                         aria-label={media.muted ? "取消静音" : "静音"}
                       >
                         {media.muted || media.volume <= 0.01 ? (
-                          <VolumeX size={13} strokeWidth={2.2} />
+                          <VolumeX size={15} strokeWidth={1.95} />
                         ) : (
-                          <Volume2 size={13} strokeWidth={2.2} />
+                          <Volume2 size={15} strokeWidth={1.95} />
                         )}
                       </button>
                       <SmoothVolumeBar
@@ -4578,6 +5856,15 @@ export function DynamicIsland({
             <motion.div
               key="expanded"
               className={`island-expanded ${keepDrawerLayout ? "has-drawer" : ""}`}
+              style={
+                uiScale !== 1
+                  ? ({
+                      width: baseDims.width,
+                      height: baseDims.height,
+                      zoom: uiScale,
+                    } as MotionStyle)
+                  : undefined
+              }
               variants={directionalMorphVariants}
               initial="initial"
               animate="animate"
@@ -4609,16 +5896,7 @@ export function DynamicIsland({
                     whileTap={{ scale: 0.96 }}
                     transition={{ type: "spring", stiffness: 360, damping: 28 }}
                   >
-                    {displayCover ? (
-                      <img
-                        src={displayCover}
-                        alt={media.title}
-                        className="expanded-cover"
-                        draggable={false}
-                      />
-                    ) : (
-                      <div className="expanded-cover-placeholder" />
-                    )}
+                    {renderDissolveCover("expanded-cover", "expanded-cover-placeholder")}
                     <span
                       className={`cover-mono-corner ${
                         media.coverCorners?.bottomLeft.shield ? "is-shielded" : ""
@@ -4644,29 +5922,59 @@ export function DynamicIsland({
                   </motion.button>
 
                   {/* 3-line stack (Title / Artist / Album) matching 56px cover height, zero double truncation */}
-                  <div className="expanded-meta-grid">
-                    <HoverGlideText
-                      text={media.title}
-                      className={`expanded-title ${isLongTitle ? "is-long" : ""}`}
-                    />
-                    <HoverGlideText
-                      text={media.artist}
-                      className="expanded-artist-link"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openPosterSide("artist");
-                      }}
-                    />
-                    {media.album && (
+                  <div className="track-meta-dissolve-host">
+                    {trackDissolve && (
+                      <div
+                        key={`exp-out-${trackDissolve.seq}`}
+                        className="expanded-meta-grid track-meta-layer is-dissolve-out"
+                        aria-hidden="true"
+                      >
+                        <div
+                          className={`expanded-title track-meta-clip ${
+                            trackDissolve.prev.isLongTitle ? "is-long" : ""
+                          }`}
+                        >
+                          {trackDissolve.prev.title}
+                        </div>
+                        <div className="expanded-artist-link track-meta-clip">
+                          {trackDissolve.prev.artist}
+                        </div>
+                        {trackDissolve.prev.album && (
+                          <div className="expanded-album-link track-meta-clip">
+                            {trackDissolve.prev.album}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div
+                      key={trackDissolve ? `exp-in-${trackDissolve.seq}` : "exp-cur"}
+                      className={`expanded-meta-grid track-meta-layer ${
+                        trackDissolve ? "is-dissolve-in" : ""
+                      }`}
+                    >
                       <HoverGlideText
-                        text={media.album}
-                        className="expanded-album-link"
+                        text={media.title}
+                        className={`expanded-title ${isLongTitle ? "is-long" : ""}`}
+                      />
+                      <HoverGlideText
+                        text={media.artist}
+                        className="expanded-artist-link"
                         onClick={(e) => {
                           e.stopPropagation();
-                          openPosterSide("album");
+                          openPosterSide("artist");
                         }}
                       />
-                    )}
+                      {media.album && (
+                        <HoverGlideText
+                          text={media.album}
+                          className="expanded-album-link"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openPosterSide("album");
+                          }}
+                        />
+                      )}
+                    </div>
                   </div>
 
                   {/* Top UI layer: Spectrum Switcher (woken ONLY by spectrum hover, left of Pin) + Window Pin | Bottom Track layer: Add */}
@@ -4686,7 +5994,7 @@ export function DynamicIsland({
                         onBlur={() => scheduleHideSpectrumBtn(360)}
                         aria-label="切换频谱形态"
                       >
-                        <SpectrumStyleIcon mode={spectrumStyle} size={15.5} />
+                        <SpectrumStyleIcon mode={spectrumStyle} size={13.5} />
                       </button>
                       <button
                         type="button"
@@ -4711,7 +6019,7 @@ export function DynamicIsland({
                       }}
                       aria-label={t("addToPlaylist", locale)}
                     >
-                      <CirclePlus size={15} strokeWidth={2.1} />
+                      <CirclePlus size={14.5} strokeWidth={2.1} />
                     </button>
                   </div>
                 </div>
@@ -4750,7 +6058,7 @@ export function DynamicIsland({
                       }}
                       aria-label="歌词"
                     >
-                      <LyricsIcon size={14} />
+                      <LyricsIcon size={13.5} />
                     </button>
                     <button
                       type="button"
@@ -4759,9 +6067,9 @@ export function DynamicIsland({
                         e.stopPropagation();
                         toggleCompactDrawer("queue");
                       }}
-                      aria-label="播放队列"
+                      aria-label="队列"
                     >
-                      <ListMusic size={14} strokeWidth={1.95} />
+                      <ListMusic size={13.5} strokeWidth={1.95} />
                     </button>
                     <button
                       type="button"
@@ -4772,9 +6080,9 @@ export function DynamicIsland({
                         e.stopPropagation();
                         toggleCompactDrawer("playlists");
                       }}
-                      aria-label="个人歌单"
+                      aria-label="曲库"
                     >
-                      <Library size={14} strokeWidth={1.95} />
+                      <Library size={13.5} strokeWidth={1.95} />
                     </button>
                   </div>
 
@@ -4792,7 +6100,7 @@ export function DynamicIsland({
                       }}
                       aria-label="切换播放设备"
                     >
-                      <MonitorSpeaker size={13} strokeWidth={1.95} />
+                      <MonitorSpeaker size={13.5} strokeWidth={1.95} />
                     </button>
                     <button
                       type="button"
@@ -4801,9 +6109,9 @@ export function DynamicIsland({
                       aria-label={media.muted ? "取消静音" : "静音"}
                     >
                       {media.muted || media.volume <= 0.01 ? (
-                        <VolumeX size={13} strokeWidth={2.2} />
+                        <VolumeX size={13.5} strokeWidth={1.95} />
                       ) : (
-                        <Volume2 size={13} strokeWidth={2.2} />
+                        <Volume2 size={13.5} strokeWidth={1.95} />
                       )}
                     </button>
                     <SmoothVolumeBar
@@ -4855,6 +6163,64 @@ export function DynamicIsland({
         </div>
       </div>
 
+      {/* Bottom-right single-corner aspect-ratio-locked resize handle (0.75x ~ 1.25x, double-click resets) */}
+      {effectiveMode === "expanded" && (
+        <div
+          className={`island-resize-handle ${isPoster ? "is-poster" : "is-compact-card"} ${
+            resizingScale !== null
+              ? "is-resizing is-bright"
+              : resizeHandleStage === "bright"
+                ? "is-bright"
+                : resizeHandleStage === "dim"
+                  ? "is-dim"
+                  : ""
+          }`}
+          data-no-ripple="true"
+          role="presentation"
+          onMouseEnter={() => {
+            resizeInsideShellRef.current = true;
+            resizeInsideHandleRef.current = true;
+            clearResizeFadeTimer();
+            setResizeStage("bright");
+          }}
+          onMouseLeave={() => {
+            resizeInsideHandleRef.current = false;
+            if (isResizingRef.current) return;
+            clearResizeFadeTimer();
+            if (resizeInsideShellRef.current) {
+              // Left handle but still inside canvas -> gentle stage-1 dim back to 0.36 and hold
+              setResizeStage("dim");
+            }
+          }}
+          onPointerDown={handleResizePointerDown}
+          onPointerMove={handleResizePointerMove}
+          onPointerUp={finishResizeDrag}
+          onPointerCancel={finishResizeDrag}
+          onDoubleClick={handleResizeDoubleClick}
+        >
+          <svg
+            viewBox="0 0 28 28"
+            width="24"
+            height="24"
+            fill="none"
+            className="island-resize-arc"
+            aria-hidden="true"
+          >
+            <circle cx="22.8" cy="10.2" r="1.85" fill="currentColor" fillOpacity="0.68" />
+            <circle cx="18.6" cy="18.6" r="2.35" fill="currentColor" />
+            <circle cx="10.2" cy="22.8" r="1.85" fill="currentColor" fillOpacity="0.68" />
+          </svg>
+        </div>
+      )}
+
+      {/* Subtle transient scale readout pill shown ONLY while actively dragging the resize corner */}
+      <div
+        className={`island-scale-badge ${resizingScale !== null ? "is-visible" : ""}`}
+        aria-hidden="true"
+      >
+        {Math.round((resizingScale ?? uiScale) * 100)}%
+      </div>
+
       {/* Unified Cymic Anodized Obsidian Floating Track Context Menu (zero scroll-clipping) */}
       <AnimatePresence>
         {trackMenu && (
@@ -4885,32 +6251,7 @@ export function DynamicIsland({
               <div className="track-menu-glow" aria-hidden="true" />
               <div className="track-menu-grain" aria-hidden="true" />
               <div className="track-menu-inner">
-                {!trackMenu.playlistId && (
-                  <button
-                    type="button"
-                    className="track-menu-item"
-                    role="menuitem"
-                    onClick={() => {
-                      const cur = trackMenu;
-                      setTrackMenu(null);
-                      setPendingAddTrack({
-                        uri: cur.trackUri,
-                        title: cur.title,
-                        artist: cur.artistName,
-                      });
-                      if (isPoster) {
-                        openPosterSide("add_playlist", undefined, undefined, undefined, true);
-                      } else {
-                        toggleCompactDrawer("add_playlist", true);
-                      }
-                    }}
-                  >
-                    <CirclePlus size={13} strokeWidth={2.15} />
-                    <span>{t("menuAddToPlaylist", locale)}</span>
-                  </button>
-                )}
-
-                {trackMenu.playlistId && trackMenu.artistId && (
+                {trackMenu.artistId && (
                   <button
                     type="button"
                     className="track-menu-item"
@@ -4928,7 +6269,7 @@ export function DynamicIsland({
                   </button>
                 )}
 
-                {trackMenu.playlistId && trackMenu.albumId && (
+                {(trackMenu.albumId || (trackMenu.playlistId?.startsWith("37i9d") && trackMenu.trackId)) && (
                   <button
                     type="button"
                     className="track-menu-item"
@@ -4938,15 +6279,45 @@ export function DynamicIsland({
                       setTrackMenu(null);
                       if (cur.albumId) {
                         openPosterSide("album", cur.albumId, undefined, undefined, false, true);
+                      } else if (cur.trackId) {
+                        pushNavHistory();
+                        setPosterMode(true);
+                        setDrawer("none");
+                        setSidePanel("album");
+                        onLoadAlbumByTrackId(cur.trackId);
                       }
                     }}
                   >
-                    <Disc3 size={13} strokeWidth={2.1} />
+                    <AlbumDiscIcon size={13} />
                     <span>{t("menuViewAlbum", locale)}</span>
                   </button>
                 )}
 
-                {trackMenu.playlistId && (
+                <button
+                  type="button"
+                  className="track-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const cur = trackMenu;
+                    setTrackMenu(null);
+                    setAddSheetMode("add");
+                    setPendingAddTrack({
+                      uri: cur.trackUri,
+                      title: cur.title,
+                      artist: cur.artistName,
+                    });
+                    if (isPoster) {
+                      openPosterSide("add_playlist", undefined, undefined, undefined, true, true);
+                    } else {
+                      toggleCompactDrawer("add_playlist", true, true);
+                    }
+                  }}
+                >
+                  <CirclePlus size={13} strokeWidth={2.15} />
+                  <span>{t("menuAddToPlaylist", locale)}</span>
+                </button>
+
+                {trackMenu.playlistId && !trackMenu.playlistId.startsWith("37i9d") ? (
                   <button
                     type="button"
                     className="track-menu-item is-danger"
@@ -4955,22 +6326,162 @@ export function DynamicIsland({
                       const cur = trackMenu;
                       setTrackMenu(null);
                       if (cur.playlistId) {
-                        void onRemoveFromPlaylist(
-                          cur.playlistId,
-                          cur.trackUri,
-                          cur.title,
-                          cur.artistName
-                        );
+                        const plId = cur.playlistId;
+                        setConfirmAction({
+                          message: t("confirmRemoveTrackMsg", locale),
+                          onConfirm: () =>
+                            onRemoveFromPlaylist(
+                              plId,
+                              cur.trackUri,
+                              cur.title,
+                              cur.artistName
+                            ),
+                        });
                       }
                     }}
                   >
                     <Trash2 size={13} strokeWidth={2.1} />
-                    <span>
-                      {trackMenu.playlistId === "__liked__"
-                        ? t("menuRemoveFromLiked", locale)
-                        : t("menuRemoveFromPlaylist", locale)}
-                    </span>
+                    <span>{t("menuRemoveFromPlaylist", locale)}</span>
                   </button>
+                ) : (
+                  !trackMenu.playlistId &&
+                  savedTrackUris[trackMenu.trackUri] && (
+                    <button
+                      type="button"
+                      className="track-menu-item is-danger"
+                      role="menuitem"
+                      onClick={() => {
+                        const cur = trackMenu;
+                        setTrackMenu(null);
+                        setAddSheetMode("remove");
+                        setPendingAddTrack({
+                          uri: cur.trackUri,
+                          title: cur.title,
+                          artist: cur.artistName,
+                        });
+                        if (isPoster) {
+                          openPosterSide("add_playlist", undefined, undefined, undefined, true, true);
+                        } else {
+                          toggleCompactDrawer("add_playlist", true, true);
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} strokeWidth={2.1} />
+                      <span>{t("menuRemoveFromPlaylist", locale)}</span>
+                    </button>
+                  )
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Unified Cymic Anodized Obsidian Floating Shortcut Menu (reuses exact .track-menu-card spec) */}
+      <AnimatePresence>
+        {shortcutMenu && (
+          <div
+            className="track-menu-backdrop"
+            data-no-ripple="true"
+            onPointerDown={(e) => {
+              if (e.target === e.currentTarget) {
+                e.stopPropagation();
+                setShortcutMenu(null);
+              }
+            }}
+          >
+            <motion.div
+              className="track-menu-card"
+              role="menu"
+              style={{
+                left: shortcutMenu.left,
+                top: shortcutMenu.top,
+                transformOrigin: shortcutMenu.openUpward ? "bottom right" : "top right",
+              }}
+              initial={{ opacity: 0, scale: 0.92, y: shortcutMenu.openUpward ? 6 : -6 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: shortcutMenu.openUpward ? 4 : -4 }}
+              transition={{ type: "spring", stiffness: 460, damping: 32, mass: 0.68 }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="track-menu-glow" aria-hidden="true" />
+              <div className="track-menu-grain" aria-hidden="true" />
+              <div className="track-menu-inner">
+                {shortcutMenu.kind === "shortcut" ? (
+                  <>
+                    {!shortcutMenu.isOfficial && (
+                      <button
+                        type="button"
+                        className="track-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          const cur = shortcutMenu;
+                          setShortcutMenu(null);
+                          void onFollowPlaylist(cur.id);
+                        }}
+                      >
+                        <CirclePlus size={13} strokeWidth={2.15} />
+                        <span>{t("menuSaveToLibrary", locale)}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="track-menu-item is-danger"
+                      role="menuitem"
+                      onClick={() => {
+                        const cur = shortcutMenu;
+                        setShortcutMenu(null);
+                        setConfirmAction({
+                          message: t("confirmRemoveShortcutMsg", locale),
+                          onConfirm: () => handleRemovePlaylistShortcut(cur.id),
+                        });
+                      }}
+                    >
+                      <Trash2 size={13} strokeWidth={2.1} />
+                      <span>{t("menuRemoveShortcut", locale)}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {shortcutMenu.isOwner && (
+                      <button
+                        type="button"
+                        className="track-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          const cur = shortcutMenu;
+                          setShortcutMenu(null);
+                          setShortcutBarOpen(false);
+                          setCatalogSearchOpen(false);
+                          setEditingPlaylist({
+                            id: cur.id,
+                            name: cur.name,
+                            description: cur.description ?? "",
+                            isPublic: Boolean(cur.isPublic),
+                          });
+                        }}
+                      >
+                        <Pencil size={13} strokeWidth={2.05} />
+                        <span>{t("menuEditPlaylist", locale)}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="track-menu-item is-danger"
+                      role="menuitem"
+                      onClick={() => {
+                        const cur = shortcutMenu;
+                        setShortcutMenu(null);
+                        setConfirmAction({
+                          message: t("confirmRemoveLibraryPlaylistMsg", locale),
+                          onConfirm: () => onUnfollowPlaylist(cur.id),
+                        });
+                      }}
+                    >
+                      <Trash2 size={13} strokeWidth={2.1} />
+                      <span>{t("menuRemoveFromLibrary", locale)}</span>
+                    </button>
+                  </>
                 )}
               </div>
             </motion.div>
