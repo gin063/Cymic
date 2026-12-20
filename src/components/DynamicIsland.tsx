@@ -379,7 +379,8 @@ function computeRestRect(
   width: number,
   height: number,
   isPoster: boolean,
-  posterSideOpen: boolean
+  posterSideOpen: boolean,
+  smallDrawerBaseH = 0
 ): { left: number; top: number } {
   const maxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - width);
   const maxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - height);
@@ -412,13 +413,19 @@ function computeRestRect(
     dock.dockEdge === "top-left" ||
     dock.dockEdge === "top-right"
   ) {
-    top = EDGE_MARGIN;
+    top = Math.min(maxTop, EDGE_MARGIN);
   } else if (
     dock.dockEdge === "bottom" ||
     dock.dockEdge === "bottom-left" ||
     dock.dockEdge === "bottom-right"
   ) {
     top = maxTop;
+  } else if (smallDrawerBaseH > 0) {
+    // Keep Small Card playback controls anchored in place while drawer expands downward;
+    // shift upward by the exact shortfall ONLY when available space below is insufficient
+    const collapsedMaxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - smallDrawerBaseH);
+    const baseTop = Math.max(EDGE_MARGIN, Math.min(collapsedMaxTop, cy - smallDrawerBaseH / 2));
+    top = Math.max(EDGE_MARGIN, Math.min(maxTop, baseTop));
   } else {
     top = Math.max(EDGE_MARGIN, Math.min(maxTop, cy - height / 2));
   }
@@ -434,7 +441,8 @@ function computeMagneticSnap(
   viewW: number,
   viewH: number,
   snapRadius: number,
-  isPosterSideOpen = false
+  isPosterSideOpen = false,
+  smallDrawerBaseH = 0
 ): DockPositionState {
   const minLeft = EDGE_MARGIN;
   const maxLeft = Math.max(minLeft, viewW - EDGE_MARGIN - width);
@@ -496,13 +504,19 @@ function computeMagneticSnap(
   // 300px Poster Card's center (`finalLeft + 150`) so top/bottom snap NEVER shifts +164px right!
   const isRightAligned =
     dockEdge === "right" || dockEdge === "top-right" || dockEdge === "bottom-right";
+  const isBottomAligned =
+    dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right";
   const anchorCenterX =
     isPosterSideOpen && !isRightAligned ? finalLeft + 150 : finalLeft + width / 2;
+  const anchorCenterY =
+    smallDrawerBaseH > 0 && !isBottomAligned
+      ? finalTop + smallDrawerBaseH / 2
+      : finalTop + height / 2;
 
   return {
     dockEdge,
     cxRatio: Math.max(0, Math.min(1, anchorCenterX / Math.max(1, viewW))),
-    cyRatio: Math.max(0, Math.min(1, (finalTop + height / 2) / Math.max(1, viewH))),
+    cyRatio: Math.max(0, Math.min(1, anchorCenterY / Math.max(1, viewH))),
   };
 }
 
@@ -682,20 +696,21 @@ function AlbumDiscIcon({ size = 13 }: { size?: number }) {
   );
 }
 
-type LyricMotionStyle = "beam" | "wave" | "calm";
+type LyricMotionStyle = "beam" | "wave" | "sweep";
 
-const LYRIC_MOTION_ORDER: LyricMotionStyle[] = ["beam", "wave", "calm"];
+const LYRIC_MOTION_ORDER: LyricMotionStyle[] = ["beam", "wave", "sweep"];
 const LYRIC_MOTION_LABELS: Record<LyricMotionStyle, string> = {
   beam: "流光",
   wave: "涟漪",
-  calm: "静谧",
+  sweep: "扫光",
 };
 const LYRIC_MOTION_STORAGE_KEY = "pulse_island_lyric_motion_v1";
 
 function loadSavedLyricMotion(): LyricMotionStyle {
   try {
     const v = window.localStorage.getItem(LYRIC_MOTION_STORAGE_KEY);
-    if (v === "beam" || v === "wave" || v === "calm") return v;
+    if (v === "beam" || v === "wave" || v === "sweep") return v;
+    if (v === "calm" || v === "focus") return "sweep";
   } catch {
     // ignore
   }
@@ -774,13 +789,13 @@ function LyricConcentricIcon({
 }) {
   const isBeam = mode === "beam";
   const isWave = mode === "wave";
-  const isCalm = mode === "calm";
+  const isSweep = mode === "sweep";
 
   const rCore = isBeam ? 2.4 : 1.9;
   const rMid = isBeam ? 5.9125 : isWave ? 5.6625 : 5.4125;
-  const rOut = isCalm ? 10.0 : 10.25;
+  const rOut = isSweep ? 10.0 : 10.25;
   const swMid = isWave ? 2.15 : 1.65;
-  const swOut = isCalm ? 2.15 : 1.65;
+  const swOut = isSweep ? 2.15 : 1.65;
 
   return (
     <svg
@@ -796,7 +811,7 @@ function LyricConcentricIcon({
         cy="12"
         r={rOut}
         stroke="currentColor"
-        strokeOpacity={isCalm ? 1 : 0.28}
+        strokeOpacity={isSweep ? 1 : 0.28}
         strokeWidth={swOut}
       />
       <circle
@@ -2191,6 +2206,8 @@ export function DynamicIsland({
     };
   }, [baseDims, effectiveScale]);
 
+  const smallDrawerBaseH = drawerOpen ? Math.round(214 * effectiveScale) : 0;
+
   const restRect = useMemo(
     () =>
       computeRestRect(
@@ -2200,9 +2217,19 @@ export function DynamicIsland({
         dims.width,
         dims.height,
         isPoster,
-        posterSideOpen
+        posterSideOpen,
+        smallDrawerBaseH
       ),
-    [dockPos, viewSize.w, viewSize.h, dims.width, dims.height, isPoster, posterSideOpen]
+    [
+      dockPos,
+      viewSize.w,
+      viewSize.h,
+      dims.width,
+      dims.height,
+      isPoster,
+      posterSideOpen,
+      smallDrawerBaseH,
+    ]
   );
 
   const xMV = useMotionValue(isTauri ? restRect.left : dims.offsetX);
@@ -2722,7 +2749,8 @@ export function DynamicIsland({
         viewSize.w,
         viewSize.h,
         effectiveMode === "compact" ? 68 : 56,
-        posterSideOpen
+        posterSideOpen,
+        smallDrawerBaseH
       );
 
       // Trigger lush ~460ms GPU magnetic rebound spring right back to the 10px margin!
@@ -2764,10 +2792,9 @@ export function DynamicIsland({
     return idx;
   }, [lyrics.lines, lyrics.synced, media.positionSec, lyricOffsetSec]);
 
-  // Unified 120fps GPU FLIP Lyric Motion Engine across ALL 3 styles (Beam / Wave / Calm):
+  // Unified 120fps GPU FLIP Lyric Motion Engine across ALL 3 styles (Beam / Wave / Center):
   // - Eliminates main-thread integer scrollTop stepping & scroll-event layout thrashing
   // - Every visible line starts at its exact previous screen pixel and glides purely on GPU translate3d
-  // - Beam & Calm: unified sub-pixel glide (0ms stagger); Wave: staggered 32ms liquid cascade
   useLayoutEffect(() => {
     const lyricsVisible =
       (isPoster && sidePanel === "lyrics") || (!isPoster && drawer === "lyrics");
@@ -3153,6 +3180,10 @@ export function DynamicIsland({
       return next;
     });
   };
+
+  const activeDevice = useMemo(() => devices.find((d) => d.is_active) ?? null, [devices]);
+  const isPhoneDeviceActive =
+    activeDevice?.device_type.toLowerCase() === "smartphone";
 
   const normLabel = (s?: string | null) => (s ?? "").trim().toLowerCase();
   const primaryMediaArtist = normLabel(media.artist.split(/[,&/]|feat\.|ft\./i)[0]);
@@ -3544,8 +3575,9 @@ export function DynamicIsland({
 
   const isLongTitle = media.title.length > 22;
 
-  // Double-buffered seamless track cross-dissolve (Big Card, Small Card, Compact Pill):
-  // Triggers ONLY when `trackDissolveKey` changes — HD cover upgrade for the SAME song stays silent (zero double-flash!).
+  // Double-buffered seamless cover + metadata cross-dissolve (Big Card, Small Card, Compact Pill):
+  // - Pre-decodes remote HD covers off-screen before swapping -> 0 progressive tear & 0 blurry->HD snap jitter!
+  // - Smooth 540ms cross-dissolve works for BOTH track changes AND same-track blurry SMTC -> HD upgrades!
   const trackDissolveKey = `${media.title}|${media.artist}|${media.album}`;
   interface TrackVisualSnap {
     key: string;
@@ -3565,11 +3597,87 @@ export function DynamicIsland({
   const dissolveSeqRef = useRef(0);
   const dissolveTimerRef = useRef<number | null>(null);
 
+  const [settledCover, setSettledCover] = useState<string>(displayCover);
+  const [coverDissolve, setCoverDissolve] = useState<{
+    prevUrl: string;
+    prevScale: number;
+    seq: number;
+    fastHd: boolean;
+  } | null>(null);
+  const settledCoverRef = useRef<string>(displayCover);
+  const settledCoverKeyRef = useRef<string>(trackDissolveKey);
+  const settledCoverScaleRef = useRef<number>(media.coverFitScale ?? 1.035);
+  const coverDissolveSeqRef = useRef(0);
+  const coverDissolveTimerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const targetUrl = displayCover;
+    const targetKey = trackDissolveKey;
+    if (targetUrl === settledCoverRef.current) {
+      settledCoverKeyRef.current = targetKey;
+      settledCoverScaleRef.current = media.coverFitScale ?? 1.035;
+      return;
+    }
+
+    let cancelled = false;
+    const commitCover = (nextUrl: string) => {
+      if (cancelled) return;
+      const prevUrl = settledCoverRef.current;
+      const prevKey = settledCoverKeyRef.current;
+      const prevScale = settledCoverScaleRef.current;
+      const isTrackSwitch = prevKey !== targetKey;
+      const isHdUpgrade =
+        !isTrackSwitch && prevUrl.startsWith("data:") && nextUrl.startsWith("http");
+      settledCoverRef.current = nextUrl;
+      settledCoverKeyRef.current = targetKey;
+      settledCoverScaleRef.current = media.coverFitScale ?? 1.035;
+      setSettledCover(nextUrl);
+
+      // Single outer mask guarantees 0 shadow flash:
+      // - Different track: 260ms cross-dissolve synced with metadata
+      // - Same-track SMTC -> pre-decoded HD: whisper-soft 180ms focus-in absorbs any SMTC framing offset cleanly
+      if ((isTrackSwitch || isHdUpgrade) && prevUrl && nextUrl && prevUrl !== nextUrl) {
+        const nextSeq = ++coverDissolveSeqRef.current;
+        setCoverDissolve({ prevUrl, prevScale, seq: nextSeq, fastHd: isHdUpgrade });
+        if (coverDissolveTimerRef.current !== null) {
+          window.clearTimeout(coverDissolveTimerRef.current);
+        }
+        coverDissolveTimerRef.current = window.setTimeout(
+          () => {
+            coverDissolveTimerRef.current = null;
+            setCoverDissolve((cur) => (cur && cur.seq === nextSeq ? null : cur));
+          },
+          isHdUpgrade ? 200 : 280
+        );
+      }
+    };
+
+    if (!targetUrl || targetUrl.startsWith("data:")) {
+      commitCover(targetUrl);
+      return;
+    }
+
+    // Off-screen decode remote HD cover before swapping -> 0 progressive JPEG tear & 0 jitter
+    const preImg = new Image();
+    preImg.decoding = "async";
+    preImg.src = targetUrl;
+    const finish = () => commitCover(targetUrl);
+    if (typeof preImg.decode === "function") {
+      preImg.decode().then(finish, finish);
+    } else {
+      preImg.onload = finish;
+      preImg.onerror = finish;
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [displayCover, trackDissolveKey, media.coverFitScale]);
+
   useLayoutEffect(() => {
     const curSnap: TrackVisualSnap = {
       key: trackDissolveKey,
-      coverUrl: displayCover,
-      coverFitScale: media.coverFitScale ?? 1.025,
+      coverUrl: settledCoverRef.current,
+      coverFitScale: media.coverFitScale ?? 1.035,
       title: media.title,
       artist: media.artist,
       album: media.album,
@@ -3595,7 +3703,7 @@ export function DynamicIsland({
       dissolveTimerRef.current = window.setTimeout(() => {
         dissolveTimerRef.current = null;
         setTrackDissolve((cur) => (cur && cur.seq === nextSeq ? null : cur));
-      }, 420);
+      }, 280);
     }
     lastCommittedTrackRef.current = curSnap;
   }, [
@@ -3614,6 +3722,9 @@ export function DynamicIsland({
       if (dissolveTimerRef.current !== null) {
         window.clearTimeout(dissolveTimerRef.current);
       }
+      if (coverDissolveTimerRef.current !== null) {
+        window.clearTimeout(coverDissolveTimerRef.current);
+      }
       if (resizeFadeTimerRef.current !== null) {
         window.clearTimeout(resizeFadeTimerRef.current);
       }
@@ -3621,11 +3732,12 @@ export function DynamicIsland({
   }, []);
 
   const renderDissolveCover = (imgClass: string, placeholderClass: string) => {
-    if (!displayCover && !trackDissolve?.prev.coverUrl) {
+    const activeUrl = settledCover;
+    if (!activeUrl && !coverDissolve?.prevUrl) {
       return <div className={placeholderClass} />;
     }
-    const prevCover = trackDissolve?.prev.coverUrl;
-    if (trackDissolve && prevCover && prevCover !== displayCover) {
+    const prevCover = coverDissolve?.prevUrl;
+    if (coverDissolve && prevCover && prevCover !== activeUrl) {
       return (
         <div className="cover-dissolve-box">
           <img
@@ -3635,17 +3747,17 @@ export function DynamicIsland({
             className={`${imgClass} is-dissolve-base`}
             style={
               {
-                "--cover-fit-scale": trackDissolve.prev.coverFitScale,
+                "--cover-fit-scale": coverDissolve.prevScale,
               } as React.CSSProperties
             }
             draggable={false}
           />
-          {displayCover ? (
+          {activeUrl ? (
             <img
-              key={`cov-${trackDissolve.seq}`}
-              src={displayCover}
+              key={`cov-${coverDissolve.seq}`}
+              src={activeUrl}
               alt={media.title}
-              className={`${imgClass} is-dissolve-in`}
+              className={`${imgClass} is-dissolve-in ${coverDissolve.fastHd ? "is-hd-focus" : ""}`}
               draggable={false}
             />
           ) : (
@@ -3654,8 +3766,8 @@ export function DynamicIsland({
         </div>
       );
     }
-    return displayCover ? (
-      <img src={displayCover} alt={media.title} className={imgClass} draggable={false} />
+    return activeUrl ? (
+      <img src={activeUrl} alt={media.title} className={imgClass} draggable={false} />
     ) : (
       <div className={placeholderClass} />
     );
@@ -3741,33 +3853,58 @@ export function DynamicIsland({
           </button>
         </div>
         <div className="drawer-header-actions">
-          {lyrics.synced && (
-            <div className="lyric-offset-group">
-              <button
-                type="button"
-                className="offset-btn"
-                onClick={() => setLyricOffsetSec((v) => +(v - 0.5).toFixed(1))}
-              >
-                -0.5
-              </button>
-              {lyricOffsetSec !== 0 && (
+          {lyrics.synced && (() => {
+            const negActive = lyricOffsetSec < 0;
+            const posActive = lyricOffsetSec > 0;
+            const negLabel = negActive ? lyricOffsetSec.toFixed(1) : "-0.5";
+            const posLabel = posActive ? `+${lyricOffsetSec.toFixed(1)}` : "+0.5";
+            return (
+              <div className="lyric-offset-group">
                 <button
                   type="button"
-                  className="offset-val"
-                  onClick={() => setLyricOffsetSec(0)}
+                  className={`offset-btn ${negActive ? "is-active" : ""}`}
+                  onClick={() => setLyricOffsetSec((v) => +(v - 0.5).toFixed(1))}
+                  aria-label="歌词提前 0.5 秒"
                 >
-                  {lyricOffsetSec > 0 ? `+${lyricOffsetSec}` : `${lyricOffsetSec}`}
+                  <span className="offset-dissolve-slot">
+                    <AnimatePresence mode="sync" initial={false}>
+                      <motion.span
+                        key={negLabel}
+                        className="offset-dissolve-layer"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={PANEL_DISSOLVE_TRANSITION}
+                      >
+                        {negLabel}
+                      </motion.span>
+                    </AnimatePresence>
+                  </span>
                 </button>
-              )}
-              <button
-                type="button"
-                className="offset-btn"
-                onClick={() => setLyricOffsetSec((v) => +(v + 0.5).toFixed(1))}
-              >
-                +0.5
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  className={`offset-btn ${posActive ? "is-active" : ""}`}
+                  onClick={() => setLyricOffsetSec((v) => +(v + 0.5).toFixed(1))}
+                  aria-label="歌词延后 0.5 秒"
+                >
+                  <span className="offset-dissolve-slot">
+                    <AnimatePresence mode="sync" initial={false}>
+                      <motion.span
+                        key={posLabel}
+                        className="offset-dissolve-layer"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={PANEL_DISSOLVE_TRANSITION}
+                      >
+                        {posLabel}
+                      </motion.span>
+                    </AnimatePresence>
+                  </span>
+                </button>
+              </div>
+            );
+          })()}
           {inSideCard && (
             <button
               type="button"
@@ -3827,7 +3964,7 @@ export function DynamicIsland({
             let rowOpacity = 1;
             if (!isCurrent && activeLyricIdx >= 0) {
               if (lyricMotionMode === "beam") {
-                // High base row opacity so the 0.34 -> 1.00 vertical beam contrast reads vividly
+                // High base row opacity so the 0.36 -> 1.00 vertical beam contrast reads vividly
                 rowOpacity = absDist === 1 ? 1.0 : absDist === 2 ? 0.68 : 0.44;
               } else if (lyricMotionMode === "wave") {
                 rowOpacity = isPast
@@ -3840,8 +3977,31 @@ export function DynamicIsland({
                       ? 0.38
                       : 0.24;
               } else {
-                rowOpacity = absDist === 1 ? 0.48 : absDist === 2 ? 0.28 : 0.16;
+                // Sweep (Karaoke) mode: crisp dim context while current line sweeps white left-to-right
+                rowOpacity = isPast
+                  ? absDist === 1
+                    ? 0.28
+                    : 0.16
+                  : absDist === 1
+                    ? 0.46
+                    : absDist === 2
+                      ? 0.28
+                      : 0.16;
               }
+            }
+
+            // Real-time top-to-bottom progress (0..1) for Style 3 (Sweep)
+            let sweepPosPct = isPast ? 0 : 100;
+            if (lyricMotionMode === "sweep" && isCurrent && lyrics.synced) {
+              const startT = line.time_sec;
+              const nextT =
+                idx + 1 < lyrics.lines.length
+                  ? lyrics.lines[idx + 1].time_sec
+                  : Math.max(startT + 4, media.durationSec);
+              const span = Math.max(0.8, Math.min(12, nextT - startT));
+              const effPos = media.positionSec + lyricOffsetSec;
+              const prog = Math.max(0.05, Math.min(1, (effPos - startT) / span));
+              sweepPosPct = +(100 * (1 - prog)).toFixed(1);
             }
 
             // Wave mode staggered delay (lines cascade up sequentially like Apple Music)
@@ -3862,6 +4022,7 @@ export function DynamicIsland({
                   {
                     "--lyric-op": rowOpacity,
                     "--wave-delay": `${waveStaggerMs}ms`,
+                    "--sweep-pos": `${sweepPosPct}%`,
                   } as React.CSSProperties
                 }
                 onClick={() => {
@@ -4029,14 +4190,45 @@ export function DynamicIsland({
 
   const filteredPlaylistTracks = useMemo(() => {
     if (!playlistDetail) return [];
-    const q = playlistSearchQuery.trim().toLowerCase();
-    if (!q) return playlistDetail.tracks;
-    return playlistDetail.tracks.filter(
-      (tr) =>
-        tr.title.toLowerCase().includes(q) ||
-        tr.artist.toLowerCase().includes(q) ||
-        tr.album.toLowerCase().includes(q)
-    );
+    const norm = (s: string) =>
+      s
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[\u2018\u2019'`·.,/\\\-_()[\]{}!?&+]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const qNorm = norm(playlistSearchQuery);
+    if (!qNorm) return playlistDetail.tracks;
+    const tokens = qNorm.split(" ").filter(Boolean);
+    const qCompact = qNorm.replace(/\s+/g, "");
+
+    const scored: Array<{ tr: QueueTrackItem; score: number; idx: number }> = [];
+    playlistDetail.tracks.forEach((tr, idx) => {
+      const tNorm = norm(tr.title || "");
+      const aNorm = norm(tr.artist || "");
+      const bNorm = norm(tr.album || "");
+      const combined = `${tNorm} ${aNorm} ${bNorm}`;
+      const combinedCompact = combined.replace(/\s+/g, "");
+
+      const matched =
+        tokens.every((tok) => combined.includes(tok)) ||
+        (qCompact.length >= 2 && combinedCompact.includes(qCompact));
+      if (!matched) return;
+
+      let score = 10;
+      if (tNorm === qNorm) score = 100;
+      else if (tNorm.startsWith(qNorm)) score = 85;
+      else if (tNorm.includes(qNorm)) score = 70;
+      else if (aNorm === qNorm || aNorm.startsWith(qNorm)) score = 60;
+      else if (aNorm.includes(qNorm)) score = 50;
+      else if (bNorm.startsWith(qNorm)) score = 40;
+      else if (bNorm.includes(qNorm)) score = 30;
+      scored.push({ tr, score, idx });
+    });
+
+    scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    return scored.map((s) => s.tr);
   }, [playlistDetail, playlistSearchQuery]);
 
   // Playlists Panel
@@ -5497,13 +5689,11 @@ export function DynamicIsland({
         palette={media.palette}
         spectrumRef={spectrumRef}
         intensity={
-          isPoster
-            ? 0.68
-            : effectiveMode === "expanded"
-              ? 0.72
-              : effectiveMode === "compact"
-                ? 0.38
-                : 0.14
+          isPoster || effectiveMode === "expanded"
+            ? 0.72
+            : effectiveMode === "compact"
+              ? 0.38
+              : 0.14
         }
         isPlaying={visible && media.isPlaying}
         waterEnabled={visible && liquidActive}
@@ -5651,7 +5841,16 @@ export function DynamicIsland({
             >
               <div className="island-poster">
                 <div className="poster-hero">
-                  {renderDissolveCover("poster-hero-img", "poster-hero-placeholder")}
+                  <div className="poster-hero-mask">
+                    <div className="poster-hero-main">
+                      <div className="poster-hero-zoom">
+                        {renderDissolveCover("poster-hero-img", "poster-hero-placeholder")}
+                      </div>
+                    </div>
+                    <div className="poster-hero-bleed" aria-hidden="true">
+                      {renderDissolveCover("poster-hero-bleed-img", "poster-hero-placeholder")}
+                    </div>
+                  </div>
                   <div className="poster-hero-fade" />
 
                   <div
@@ -5828,13 +6027,17 @@ export function DynamicIsland({
                     <div className="poster-mini-vol">
                       <button
                         type="button"
-                        className={`flat-icon-btn compact-cell ${
+                        className={`flat-icon-btn compact-cell device-trigger-btn ${
                           sidePanel === "devices" ? "is-active" : ""
-                        }`}
+                        } ${activeDevice ? "is-device-active" : ""}`}
                         onClick={() => openPosterSide("devices")}
                         aria-label="切换播放设备"
                       >
-                        <MonitorSpeaker size={15} strokeWidth={1.95} />
+                        {isPhoneDeviceActive ? (
+                          <Smartphone size={15} strokeWidth={1.95} />
+                        ) : (
+                          <MonitorSpeaker size={15} strokeWidth={1.95} />
+                        )}
                       </button>
                       <button
                         type="button"
@@ -6146,16 +6349,20 @@ export function DynamicIsland({
                   <div className="volume-group">
                     <button
                       type="button"
-                      className={`flat-icon-btn compact-cell ${
+                      className={`flat-icon-btn compact-cell device-trigger-btn ${
                         drawer === "devices" ? "is-active" : ""
-                      }`}
+                      } ${activeDevice ? "is-device-active" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleCompactDrawer("devices");
                       }}
                       aria-label="切换播放设备"
                     >
-                      <MonitorSpeaker size={13.5} strokeWidth={1.95} />
+                      {isPhoneDeviceActive ? (
+                        <Smartphone size={13.5} strokeWidth={1.95} />
+                      ) : (
+                        <MonitorSpeaker size={13.5} strokeWidth={1.95} />
+                      )}
                     </button>
                     <button
                       type="button"

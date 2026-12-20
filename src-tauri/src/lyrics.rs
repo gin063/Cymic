@@ -20,12 +20,15 @@ pub struct LyricsResult {
     pub source: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct LrclibRecord {
+    id: Option<i64>,
     #[serde(rename = "trackName")]
     track_name: Option<String>,
     #[serde(rename = "artistName")]
     artist_name: Option<String>,
+    #[serde(rename = "albumName")]
+    album_name: Option<String>,
     duration: Option<f64>,
     instrumental: Option<bool>,
     #[serde(rename = "syncedLyrics")]
@@ -298,104 +301,145 @@ impl LyricsCache {
         let dur_int = duration_sec.round() as i64;
         let has_trad_diff = simp_title != clean_title || simp_artist != artist;
         let mut plain_fallback: Option<LyricsResult> = None;
-
-        // 1a. Exact /api/get (original)
-        if let Some(rec) = self
-            .lrclib_get(clean_title, artist, album, dur_int)
-            .await
-        {
-            if rec.instrumental == Some(true) {
-                return TierOutcome::Definitive(LyricsResult {
-                    synced: false,
-                    instrumental: true,
-                    lines: Vec::new(),
-                    source: "LRCLIB".to_string(),
-                });
-            }
-            if let Some(parsed) = record_to_result(&rec) {
-                if parsed.synced {
-                    return TierOutcome::Definitive(parsed);
-                }
-                plain_fallback = Some(parsed);
-            }
-        }
-
-        // 1b. Exact /api/get (simplified Chinese retry when input has Traditional chars)
-        if has_trad_diff {
-            if let Some(rec) = self
-                .lrclib_get(simp_title, simp_artist, simp_album, dur_int)
-                .await
-            {
-                if rec.instrumental == Some(true) {
-                    return TierOutcome::Definitive(LyricsResult {
-                        synced: false,
-                        instrumental: true,
-                        lines: Vec::new(),
-                        source: "LRCLIB".to_string(),
-                    });
-                }
-                if let Some(parsed) = record_to_result(&rec) {
-                    if parsed.synced {
-                        return TierOutcome::Definitive(parsed);
-                    }
-                    if plain_fallback.is_none() {
-                        plain_fallback = Some(parsed);
-                    }
-                }
-            }
-        }
-
-        // 1c. Strict validated /api/search (original, and simplified if different)
-        let mut search_pairs: Vec<(&str, &str)> = vec![(clean_title, artist)];
-        if has_trad_diff {
-            search_pairs.push((simp_title, simp_artist));
-        }
-
         let mut marked_instrumental = false;
-        for (q_title, q_artist) in search_pairs {
-            let list = self.lrclib_search(q_title, q_artist).await;
-            let mut matched: Vec<&LrclibRecord> = list
-                .iter()
-                .filter(|rec| {
-                    is_strict_match_fields(
-                        clean_title,
-                        artist,
-                        duration_sec,
-                        rec.track_name.as_deref().unwrap_or(""),
-                        rec.artist_name.as_deref().unwrap_or(""),
-                        rec.duration,
-                    )
-                })
-                .collect();
+        let mut synced_candidates: Vec<(LrclibRecord, Vec<LyricLineItem>, bool)> = Vec::new();
+        let mut seen_ids: Vec<i64> = Vec::new();
 
-            // Prefer closest duration match
-            if duration_sec > 15.0 {
-                matched.sort_by(|a, b| {
-                    let da = a.duration.map(|d| (d - duration_sec).abs()).unwrap_or(99.0);
-                    let db = b.duration.map(|d| (d - duration_sec).abs()).unwrap_or(99.0);
-                    da.total_cmp(&db)
-                });
-            }
-
-            if let Some(rec) = matched.iter().find(|r| r.synced_lyrics.is_some()) {
-                if let Some(parsed) = record_to_result(rec) {
-                    if parsed.synced {
-                        return TierOutcome::Definitive(parsed);
+        fn push_record(
+            rec: LrclibRecord,
+            from_exact_get: bool,
+            seen_ids: &mut Vec<i64>,
+            synced_candidates: &mut Vec<(LrclibRecord, Vec<LyricLineItem>, bool)>,
+            marked_instrumental: &mut bool,
+            plain_fallback: &mut Option<LyricsResult>,
+        ) {
+            if let Some(id) = rec.id {
+                if seen_ids.contains(&id) {
+                    if from_exact_get {
+                        if let Some(slot) = synced_candidates
+                            .iter_mut()
+                            .find(|(r, _, _)| r.id == Some(id))
+                        {
+                            slot.2 = true;
+                        }
                     }
+                    return;
+                }
+                seen_ids.push(id);
+            }
+            if rec.instrumental == Some(true) {
+                *marked_instrumental = true;
+                return;
+            }
+            if let Some(ref synced) = rec.synced_lyrics {
+                let lines = parse_lrc(synced);
+                if !lines.is_empty() {
+                    synced_candidates.push((rec, lines, from_exact_get));
+                    return;
                 }
             }
-
-            if matched.iter().any(|r| r.instrumental == Some(true)) {
-                marked_instrumental = true;
-            }
-
             if plain_fallback.is_none() {
-                if let Some(rec) = matched.iter().find(|r| r.plain_lyrics.is_some()) {
-                    if let Some(parsed) = record_to_result(rec) {
-                        plain_fallback = Some(parsed);
+                if let Some(parsed) = record_to_result(&rec) {
+                    if !parsed.synced {
+                        *plain_fallback = Some(parsed);
                     }
                 }
             }
+        }
+
+        // Run exact /api/get AND /api/search concurrently (zero added round-trip latency) so a
+        // single drifted user upload in /api/get is cross-checked against multi-record consensus.
+        let (exact_orig, search_orig) = self
+            .lrclib_get_and_search(clean_title, artist, album, dur_int)
+            .await;
+
+        if let Some(rec) = exact_orig {
+            let dur_ok = duration_sec <= 15.0
+                || rec
+                    .duration
+                    .map(|d| d <= 1.0 || (d - duration_sec).abs() <= 10.0)
+                    .unwrap_or(true);
+            if dur_ok {
+                push_record(
+                    rec,
+                    true,
+                    &mut seen_ids,
+                    &mut synced_candidates,
+                    &mut marked_instrumental,
+                    &mut plain_fallback,
+                );
+            }
+        }
+        for rec in search_orig {
+            if is_strict_match_fields(
+                clean_title,
+                artist,
+                duration_sec,
+                rec.track_name.as_deref().unwrap_or(""),
+                rec.artist_name.as_deref().unwrap_or(""),
+                rec.duration,
+            ) {
+                push_record(
+                    rec,
+                    false,
+                    &mut seen_ids,
+                    &mut synced_candidates,
+                    &mut marked_instrumental,
+                    &mut plain_fallback,
+                );
+            }
+        }
+
+        // Simplified Chinese retry when input has Traditional chars and no synced hits yet
+        if has_trad_diff && synced_candidates.is_empty() {
+            let (exact_simp, search_simp) = self
+                .lrclib_get_and_search(simp_title, simp_artist, simp_album, dur_int)
+                .await;
+            if let Some(rec) = exact_simp {
+                let dur_ok = duration_sec <= 15.0
+                    || rec
+                        .duration
+                        .map(|d| d <= 1.0 || (d - duration_sec).abs() <= 10.0)
+                        .unwrap_or(true);
+                if dur_ok {
+                    push_record(
+                        rec,
+                        true,
+                        &mut seen_ids,
+                        &mut synced_candidates,
+                        &mut marked_instrumental,
+                        &mut plain_fallback,
+                    );
+                }
+            }
+            for rec in search_simp {
+                if is_strict_match_fields(
+                    clean_title,
+                    artist,
+                    duration_sec,
+                    rec.track_name.as_deref().unwrap_or(""),
+                    rec.artist_name.as_deref().unwrap_or(""),
+                    rec.duration,
+                ) {
+                    push_record(
+                        rec,
+                        false,
+                        &mut seen_ids,
+                        &mut synced_candidates,
+                        &mut marked_instrumental,
+                        &mut plain_fallback,
+                    );
+                }
+            }
+        }
+
+        if let Some(best_lines) = pick_best_synced_lrclib(&synced_candidates, album, duration_sec) {
+            return TierOutcome::Definitive(LyricsResult {
+                synced: true,
+                instrumental: false,
+                lines: best_lines,
+                source: "LRCLIB".to_string(),
+            });
         }
 
         if marked_instrumental && plain_fallback.is_none() {
@@ -413,46 +457,80 @@ impl LyricsCache {
         }
     }
 
-    async fn lrclib_get(
+    async fn lrclib_get_and_search(
         &self,
         title: &str,
         artist: &str,
         album: &str,
         dur_int: i64,
-    ) -> Option<LrclibRecord> {
-        let mut exact_url = format!(
-            "https://lrclib.net/api/get?track_name={}&artist_name={}",
-            urlencoding::encode(title),
-            urlencoding::encode(artist),
-        );
-        if !album.is_empty() {
-            exact_url.push_str(&format!("&album_name={}", urlencoding::encode(album)));
-        }
-        if dur_int > 10 {
-            exact_url.push_str(&format!("&duration={}", dur_int));
-        }
+    ) -> (Option<LrclibRecord>, Vec<LrclibRecord>) {
+        let c1 = self.client.clone();
+        let c2 = self.client.clone();
+        let t1 = title.to_string();
+        let a1 = artist.to_string();
+        let al1 = album.to_string();
+        let t2 = title.to_string();
+        let a2 = artist.to_string();
 
-        let resp = self.client.get(&exact_url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.json::<LrclibRecord>().await.ok()
+        let h_get = tokio::spawn(async move {
+            lrclib_get_with(&c1, &t1, &a1, &al1, dur_int).await
+        });
+        let h_search = tokio::spawn(async move {
+            lrclib_search_with(&c2, &t2, &a2).await
+        });
+
+        let exact = h_get.await.ok().flatten();
+        let list = h_search.await.unwrap_or_default();
+        (exact, list)
+    }
+}
+
+async fn lrclib_get_with(
+    client: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    album: &str,
+    dur_int: i64,
+) -> Option<LrclibRecord> {
+    let mut exact_url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        urlencoding::encode(title),
+        urlencoding::encode(artist),
+    );
+    if !album.is_empty() {
+        exact_url.push_str(&format!("&album_name={}", urlencoding::encode(album)));
+    }
+    if dur_int > 10 {
+        exact_url.push_str(&format!("&duration={}", dur_int));
     }
 
-    async fn lrclib_search(&self, title: &str, artist: &str) -> Vec<LrclibRecord> {
-        let search_url = format!(
-            "https://lrclib.net/api/search?track_name={}&artist_name={}",
-            urlencoding::encode(title),
-            urlencoding::encode(artist),
-        );
-        let Ok(resp) = self.client.get(&search_url).send().await else {
-            return Vec::new();
-        };
-        if !resp.status().is_success() {
-            return Vec::new();
-        }
-        resp.json::<Vec<LrclibRecord>>().await.unwrap_or_default()
+    let resp = client.get(&exact_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
+    resp.json::<LrclibRecord>().await.ok()
+}
+
+async fn lrclib_search_with(
+    client: &reqwest::Client,
+    title: &str,
+    artist: &str,
+) -> Vec<LrclibRecord> {
+    let search_url = format!(
+        "https://lrclib.net/api/search?track_name={}&artist_name={}",
+        urlencoding::encode(title),
+        urlencoding::encode(artist),
+    );
+    let Ok(resp) = client.get(&search_url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    resp.json::<Vec<LrclibRecord>>().await.unwrap_or_default()
+}
+
+impl LyricsCache {
 
     async fn query_kugou(
         &self,
@@ -688,11 +766,195 @@ enum TierOutcome {
 
 fn build_cache_key(title: &str, artist: &str, duration_sec: f64) -> String {
     format!(
-        "{}|{}|{}",
+        "v2|{}|{}|{}",
         normalize_cmp(&strip_remaster_suffix(title)),
         normalize_cmp(primary_artist(artist)),
         duration_sec.round() as i64
     )
+}
+
+fn fold_latin_diacritic(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ă' | 'ā' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ě' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+        'ș' | 'ş' | 'ś' | 'š' => 's',
+        'ț' | 'ţ' | 'ť' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+fn normalize_lyric_anchor(text: &str) -> String {
+    trad_to_simp(&text.to_lowercase())
+        .chars()
+        .map(fold_latin_diacritic)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Returns true if two synced LRC timelines agree on timing (median |t_a - t_b| <= 1.2s across matched lines).
+fn timelines_agree(a: &[(f64, String)], b: &[(f64, String)]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let step = (a.len() / 24).max(1);
+    let mut diffs: Vec<f64> = Vec::with_capacity(24);
+    for (ta, ka) in a.iter().step_by(step) {
+        if ka.chars().count() < 5 {
+            continue;
+        }
+        let mut best_diff: Option<f64> = None;
+        for (tb, kb) in b {
+            if kb.chars().count() < 5 {
+                continue;
+            }
+            let same = ka == kb
+                || (ka.len() >= 8 && kb.contains(ka.as_str()))
+                || (kb.len() >= 8 && ka.contains(kb.as_str()));
+            if same {
+                let d = (ta - tb).abs();
+                if best_diff.map(|cur| d < cur).unwrap_or(true) {
+                    best_diff = Some(d);
+                }
+            }
+        }
+        if let Some(d) = best_diff {
+            diffs.push(d);
+        }
+    }
+    if diffs.len() < 4 {
+        return false;
+    }
+    diffs.sort_by(|x, y| x.total_cmp(y));
+    let median = diffs[diffs.len() / 2];
+    median <= 1.2
+}
+
+/// Picks the highest-accuracy synced LRCLIB candidate using cross-record timeline consensus,
+/// duration closeness, album similarity, line granularity, and timestamp sanity checks.
+fn pick_best_synced_lrclib(
+    candidates: &[(LrclibRecord, Vec<LyricLineItem>, bool)],
+    target_album: &str,
+    duration_sec: f64,
+) -> Option<Vec<LyricLineItem>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].1.clone());
+    }
+
+    let anchors: Vec<Vec<(f64, String)>> = candidates
+        .iter()
+        .map(|(_, lines, _)| {
+            lines
+                .iter()
+                .map(|l| (l.time_sec, normalize_lyric_anchor(&l.text)))
+                .collect()
+        })
+        .collect();
+
+    let norm_target_album = normalize_lyric_anchor(target_album);
+    let mut best_idx = 0usize;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for (i, (rec, lines, from_exact_get)) in candidates.iter().enumerate() {
+        let dur_diff = if duration_sec > 15.0 {
+            rec.duration.map(|d| (d - duration_sec).abs()).unwrap_or(5.0)
+        } else {
+            0.0
+        };
+
+        // Count how many other close-duration candidates agree on this exact timeline
+        let mut agree_count = 0usize;
+        for (j, (other_rec, _, _)) in candidates.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if duration_sec > 15.0 {
+                let od = other_rec
+                    .duration
+                    .map(|d| (d - duration_sec).abs())
+                    .unwrap_or(5.0);
+                if od > 5.0 {
+                    continue;
+                }
+            }
+            if timelines_agree(&anchors[i], &anchors[j]) {
+                agree_count += 1;
+            }
+        }
+
+        let consensus_score = (agree_count.min(4) as f64) * 42.0;
+
+        let dur_score = if duration_sec <= 15.0 {
+            0.0
+        } else if dur_diff <= 1.2 {
+            24.0
+        } else if dur_diff <= 2.5 {
+            16.0
+        } else if dur_diff <= 4.5 {
+            6.0
+        } else {
+            -(dur_diff - 4.5) * 6.0
+        };
+
+        let album_score = if !norm_target_album.is_empty() {
+            let cand_album = normalize_lyric_anchor(rec.album_name.as_deref().unwrap_or(""));
+            if !cand_album.is_empty() && cand_album == norm_target_album {
+                16.0
+            } else if !cand_album.is_empty()
+                && (cand_album.contains(&norm_target_album)
+                    || norm_target_album.contains(&cand_album))
+            {
+                10.0
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let exact_get_bonus = if *from_exact_get { 8.0 } else { 0.0 };
+        let granularity_bonus = if lines.len() >= 45 {
+            10.0
+        } else if lines.len() >= 25 {
+            6.0
+        } else {
+            0.0
+        };
+
+        let mut bounds_penalty = 0.0;
+        if duration_sec > 30.0 {
+            if let Some(last) = lines.last() {
+                if last.time_sec > duration_sec + 6.0 {
+                    bounds_penalty -= 25.0;
+                } else if last.time_sec < duration_sec * 0.45 {
+                    bounds_penalty -= 20.0;
+                }
+            }
+        }
+
+        let total = consensus_score
+            + dur_score
+            + album_score
+            + exact_get_bonus
+            + granularity_bonus
+            + bounds_penalty;
+
+        if total > best_score {
+            best_score = total;
+            best_idx = i;
+        }
+    }
+
+    Some(candidates[best_idx].1.clone())
 }
 
 fn primary_artist(artist: &str) -> &str {
@@ -1839,6 +2101,52 @@ mod tests {
         assert!((lines[0].time_sec - 12.0).abs() < 0.01);
         assert_eq!(lines[0].text, "透过窗舷你望着剪影一夜");
         assert!((lines[1].time_sec - 17.7).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_consensus_rejects_drifted_exact_get() {
+        let make_rec = |id: i64, album: &str, dur: f64| LrclibRecord {
+            id: Some(id),
+            track_name: Some("Dragostea din tei".to_string()),
+            artist_name: Some("O-Zone".to_string()),
+            album_name: Some(album.to_string()),
+            duration: Some(dur),
+            instrumental: Some(false),
+            synced_lyrics: None,
+            plain_lyrics: None,
+        };
+        let drifted_lines = parse_lrc(
+            "[00:58.27]Vrei să pleci dar nu mă, nu mă iei\n\
+             [01:01.75]Nu mă, nu mă iei, nu mă, nu mă, nu mă iei\n\
+             [01:05.12]Chipul tău și dragostea din tei\n\
+             [01:08.53]Mi-amintesc de ochii tăi\n\
+             [01:12.08]Vrei sa pleci dar nu mă, nu mă iei\n\
+             [03:10.00]Mi-amintesc de ochii tăi\n",
+        );
+        let accurate_lines = parse_lrc(
+            "[01:01.82]Vrei să pleci dar\n\
+             [01:03.89]Nu mă, nu mă iei\n\
+             [01:05.66]Nu mă, nu mă iei\n\
+             [01:07.42]Nu mă, nu mă, nu mă iei\n\
+             [01:09.23]Chipul tău\n\
+             [01:10.65]Şi dragostea din tei\n\
+             [01:13.00]Mi-amintesc de ochii tăi\n\
+             [01:16.81]Vrei să pleci dar\n\
+             [03:18.00]Mi-amintesc de ochii tăi\n",
+        );
+        let candidates = vec![
+            (make_rec(1018328, "DiscO-Zone", 214.0), drifted_lines, true),
+            (make_rec(5700571, "Disco-Zone [Bonus Track]", 214.0), accurate_lines.clone(), false),
+            (make_rec(7501841, "E", 214.0), accurate_lines.clone(), false),
+            (make_rec(7593204, "Bravo - The Hits 2004", 214.0), accurate_lines.clone(), false),
+        ];
+        let picked = pick_best_synced_lrclib(&candidates, "DiscO-Zone", 214.0)
+            .expect("should pick consensus candidate");
+        assert!(
+            (picked[0].time_sec - 61.82).abs() < 0.05,
+            "expected accurate consensus timeline starting at 61.82s, got {}s",
+            picked[0].time_sec
+        );
     }
 
     #[test]

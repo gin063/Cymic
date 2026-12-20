@@ -48,6 +48,12 @@ const DEFAULT_BYOK: ByokStatus = {
 
 const SESSION_CACHE_KEY = "pulse_island_session_cache_v1";
 
+function isWaitingPlaceholder(title?: string | null): boolean {
+  if (!title) return true;
+  const trimmed = title.trim();
+  return !trimmed || trimmed === "等待播放" || trimmed === "等待播放..." || trimmed === "Waiting...";
+}
+
 interface CachedSessionSnapshot {
   savedAt: number;
   media: MediaState;
@@ -60,7 +66,7 @@ function loadCachedSession(): CachedSessionSnapshot | null {
     const raw = window.localStorage.getItem(SESSION_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedSessionSnapshot>;
-    if (!parsed || !parsed.media || !parsed.media.title || parsed.media.title === "等待播放...") {
+    if (!parsed || !parsed.media || isWaitingPlaceholder(parsed.media.title)) {
       return null;
     }
     return {
@@ -117,7 +123,7 @@ function saveCachedSession(
   queue: QueueTrackItem[],
   playlists: PlaylistItem[]
 ): void {
-  if (!media.title || media.title === "等待播放...") return;
+  if (isWaitingPlaceholder(media.title)) return;
   try {
     // Keep storage light: if HD HTTPS cover is available, avoid persisting giant base64 SMTC blobs
     const safeCover =
@@ -127,6 +133,18 @@ function saveCachedSession(
           ? ""
           : media.coverUrl;
 
+    // Never overwrite a previously saved non-empty queue with [] while Spotify is paused/dormant
+    let persistedQueue = queue.slice(0, 25);
+    if (persistedQueue.length === 0 && !media.isPlaying) {
+      const prevRaw = window.localStorage.getItem(SESSION_CACHE_KEY);
+      if (prevRaw) {
+        const prevParsed = JSON.parse(prevRaw) as Partial<CachedSessionSnapshot>;
+        if (Array.isArray(prevParsed?.queue) && prevParsed.queue.length > 0) {
+          persistedQueue = prevParsed.queue.slice(0, 25);
+        }
+      }
+    }
+
     const payload: CachedSessionSnapshot = {
       savedAt: Date.now(),
       media: {
@@ -134,7 +152,7 @@ function saveCachedSession(
         coverUrl: safeCover,
         isPlaying: false,
       },
-      queue: queue.slice(0, 25),
+      queue: persistedQueue,
       playlists: playlists.slice(0, 60),
     };
     window.localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
@@ -458,7 +476,22 @@ async function extractPaletteFromImage(
         // - Bottom-left Small Card badge: left 4..18px, bottom 4..18px -> x: 4..22, y: 42..60
         // Auto-detect baked-in solid dark/white letterbox strips (common in SMTC thumbnails & CD scans)
         // on all 4 sides of the 64x64 cover so `.poster-hero-img` always fills edge-to-edge cleanly.
-        const isUniformBorderStrip = (isCol: boolean, idx: number): boolean => {
+        // Measure interior mean luminance (12..52) so minimalist all-white (e.g. Jason Mraz)
+        // or all-black (e.g. Discovery / The Heist) covers are NEVER mistaken for letterbox bars!
+        let intSumL = 0;
+        let intCount = 0;
+        for (let y = 12; y < SIZE - 12; y += 2) {
+          for (let x = 12; x < SIZE - 12; x += 2) {
+            const p = (y * SIZE + x) * 4;
+            intSumL += (0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]) / 255;
+            intCount++;
+          }
+        }
+        const interiorMeanL = intCount > 0 ? intSumL / intCount : 0.5;
+        const allowDarkLetterbox = interiorMeanL > 0.16;
+        const allowWhiteBorder = interiorMeanL < 0.72;
+
+        const isUniformBorderStrip = (isCol: boolean, idx: number, whiteOnly = false): boolean => {
           let sumL = 0;
           let sumL2 = 0;
           let sumR = 0;
@@ -489,9 +522,14 @@ async function extractPaletteFromImage(
           const avgB = sumB / count;
           const maxC = Math.max(avgR, avgG, avgB);
           const minC = Math.min(avgR, avgG, avgB);
-          const isNearNeutral = maxC - minC < 16;
-          // Near-black or near-white uniform strip with ultra-low luminance variance
-          return isNearNeutral && stdL < 0.032 && (meanL < 0.095 || meanL > 0.945);
+          const isNearNeutral = maxC - minC < 18;
+          if (whiteOnly) {
+            return allowWhiteBorder && isNearNeutral && stdL < 0.048 && meanL > 0.89;
+          }
+          // Only flag dark/white uniform strips when they contrast with the interior artwork
+          const isDarkBar = allowDarkLetterbox && meanL < 0.095;
+          const isWhiteBar = allowWhiteBorder && meanL > 0.945;
+          return isNearNeutral && stdL < 0.032 && (isDarkBar || isWhiteBar);
         };
         const MAX_STRIP = 8; // up to 12.5% per edge
         let leftStrip = 0;
@@ -502,15 +540,35 @@ async function extractPaletteFromImage(
         while (topStrip < MAX_STRIP && isUniformBorderStrip(false, topStrip)) topStrip++;
         let bottomStrip = 0;
         while (bottomStrip < MAX_STRIP && isUniformBorderStrip(false, SIZE - 1 - bottomStrip)) bottomStrip++;
-        // Only treat as letterbox if opposite edges both show border strips (avoids cropping intentional dark sky/bottom)
+        // If a strip spans the entire probe depth (== MAX_STRIP), it's solid canvas background, not a border
+        if (leftStrip >= MAX_STRIP) leftStrip = 0;
+        if (rightStrip >= MAX_STRIP) rightStrip = 0;
+        if (topStrip >= MAX_STRIP) topStrip = 0;
+        if (bottomStrip >= MAX_STRIP) bottomStrip = 0;
+        // Also detect thin single-side bright white CD scan borders (e.g. left/top only on dark covers)
+        const MAX_WHITE_SINGLE = 3;
+        let singleWhiteStrip = 0;
+        if (allowWhiteBorder) {
+          for (const [isCol, start, step] of [
+            [true, 0, 1],
+            [true, SIZE - 1, -1],
+            [false, 0, 1],
+            [false, SIZE - 1, -1],
+          ] as const) {
+            let w = 0;
+            while (w <= MAX_WHITE_SINGLE && isUniformBorderStrip(isCol, start + w * step, true)) w++;
+            if (w > 0 && w <= MAX_WHITE_SINGLE && w > singleWhiteStrip) singleWhiteStrip = w;
+          }
+        }
+        // Dark letterboxes require opposite edges; white scan edges on darker covers crop even if single-sided
         const horizStrip = leftStrip > 0 && rightStrip > 0 ? Math.max(leftStrip, rightStrip) : 0;
         const vertStrip = topStrip > 0 && bottomStrip > 0 ? Math.max(topStrip, bottomStrip) : 0;
-        const maxBorderPx = Math.max(horizStrip, vertStrip);
-        // Baseline 1.025 eliminates 1-3px SMTC edge bleed & subpixel zoom seams; scales up cleanly for wider bars
+        const maxBorderPx = Math.max(horizStrip, vertStrip, singleWhiteStrip);
+        // Stable baseline 1.035 eliminates 1-2px SMTC edge bleed without jittering on normal covers
         const coverFitScale =
-          maxBorderPx > 0
-            ? Math.min(1.24, Math.max(1.025, 1 / Math.max(0.76, 1 - (2 * (maxBorderPx + 0.6)) / SIZE)))
-            : 1.025;
+          maxBorderPx >= 2
+            ? Math.min(1.20, Math.max(1.035, 1 / Math.max(0.80, 1 - (2 * (maxBorderPx + 0.5)) / SIZE)))
+            : 1.035;
 
         const coverCorners: CoverCornerContrast = {
           topLeft: pickAdaptiveCornerInk(1, 1, 9, 9),
@@ -523,6 +581,7 @@ async function extractPaletteFromImage(
           idx,
           count: 0,
           vividCount: 0,
+          accentCount: 0,
           sumW: 0,
           sumR: 0,
           sumG: 0,
@@ -535,13 +594,20 @@ async function extractPaletteFromImage(
           vividSumB: 0,
           vividSumSat: 0,
           vividSumLum: 0,
+          accentSumW: 0,
+          accentSumR: 0,
+          accentSumG: 0,
+          accentSumB: 0,
+          accentSumSat: 0,
+          accentSumLum: 0,
         }));
 
         let totalInterior = 0;
         let totalChromatic = 0;
+        let totalAccent = 0;
         let nearBlackCount = 0;
         // Sample every pixel (margin 2px -> 60x60 = 3600px) so edge-placed emblems/typography
-        // on dark covers (e.g. Dr. Dre "2001" green text/leaf, Marian Hill gold hands) are never skipped.
+        // on dark covers (e.g. Dr. Dre "2001" green text/leaf, "The Heist" gold serif) are never skipped.
         const SAMPLE_MARGIN = 2;
 
         for (let y = SAMPLE_MARGIN; y < SIZE - SAMPLE_MARGIN; y++) {
@@ -569,6 +635,19 @@ async function extractPaletteFromImage(
               bin.sumB += b * w;
               bin.sumSat += s;
               bin.sumLum += l;
+
+              // Track moderate-saturation metallic / dark-gold / bronze accents (e.g. "The Heist")
+              if (s >= 0.22 && l >= 0.08 && l <= 0.85) {
+                const aw = s * (0.4 + s * 0.6) * Math.max(0.22, 1 - Math.abs(l - 0.45) * 0.75);
+                totalAccent++;
+                bin.accentCount++;
+                bin.accentSumW += aw;
+                bin.accentSumR += r * aw;
+                bin.accentSumG += g * aw;
+                bin.accentSumB += b * aw;
+                bin.accentSumSat += s;
+                bin.accentSumLum += l;
+              }
 
               // Track genuinely vivid intentional accent pixels separately from low-sat grey/skin tints
               if (s >= 0.34 && l >= 0.10 && l <= 0.85) {
@@ -598,29 +677,31 @@ async function extractPaletteFromImage(
           return hslToHex(h, normS, normL);
         };
 
-        // Low overall chromatic share (<12%): distinguish TRUE B&W covers from Dark-Canvas + Vivid Accent
-        // covers (e.g. black+emerald "2001", black+gold "ACT ONE") so intentional focal accents are preserved!
+        // Low overall chromatic share (<12%): distinguish TRUE B&W covers from Dark-Canvas + Focal Accent
+        // covers (both vivid emerald/red emblems AND metallic gold/bronze lettering like "The Heist")
         if (totalInterior === 0 || totalChromatic / totalInterior < 0.12) {
           const nearBlackRatio = totalInterior > 0 ? nearBlackCount / totalInterior : 0;
           interface AccentCandidate {
             h: number;
             s: number;
             l: number;
-            vividArea: number;
+            area: number;
             score: number;
+            isMetallicDark: boolean;
           }
           let bestAccent: AccentCandidate | null = null;
+          const vividPeaks: AccentCandidate[] = [];
 
           if (totalInterior > 0) {
+            // Pass 1: Vivid focal emblems (emerald, crimson, neon blue, bright gold, prism rims)
             for (let i = 0; i < BINS; i++) {
               const b = bins[i];
-              if (b.vividCount < 10 || b.vividSumW <= 0) continue;
+              if (b.vividCount < 8 || b.vividSumW <= 0) continue;
               const prev = bins[(i - 1 + BINS) % BINS];
               const next = bins[(i + 1) % BINS];
               const clusterVividCount = b.vividCount + prev.vividCount + next.vividCount;
               const vividArea = clusterVividCount / totalInterior;
 
-              // Aggregate RGB across the 3-bin focal peak for crisp hue fidelity
               const totalVW = b.vividSumW + prev.vividSumW * 0.7 + next.vividSumW * 0.7;
               const avgR = (b.vividSumR + prev.vividSumR * 0.7 + next.vividSumR * 0.7) / totalVW;
               const avgG = (b.vividSumG + prev.vividSumG * 0.7 + next.vividSumG * 0.7) / totalVW;
@@ -630,38 +711,147 @@ async function extractPaletteFromImage(
                 (b.vividSumSat + prev.vividSumSat + next.vividSumSat) /
                 Math.max(1, clusterVividCount);
 
-              // Strict intentional-accent gate:
-              // - On dark/black canvases (>=42% near-black), >=0.7% vivid focal emblem/text qualifies
-              // - On non-dark minimalist covers, require >=2.2% vivid focal color
-              // - Must be genuinely chromatic (as >= 0.36 & meanSat >= 0.40) so B&W film grain / skin glints stay B&W
-              const minArea = nearBlackRatio >= 0.42 ? 0.007 : 0.022;
-              if (vividArea >= minArea && as >= 0.36 && meanSat >= 0.40) {
-                const score = Math.pow(vividArea, 0.68) * Math.pow(meanSat, 1.45);
+              const minArea = nearBlackRatio >= 0.42 ? 0.006 : 0.022;
+              if (vividArea >= minArea && as >= 0.34 && meanSat >= 0.38) {
+                // Balance area vs saturation so larger sapphire/emerald clusters aren't beaten by tiny red glints
+                const score = Math.pow(vividArea, 0.88) * Math.pow(meanSat, 1.0);
+                const cand: AccentCandidate = {
+                  h: ah,
+                  s: Math.max(as, meanSat * 0.92),
+                  l: al,
+                  area: vividArea,
+                  score,
+                  isMetallicDark: false,
+                };
+                vividPeaks.push(cand);
                 if (!bestAccent || score > bestAccent.score) {
-                  bestAccent = { h: ah, s: Math.max(as, meanSat * 0.92), l: al, vividArea, score };
+                  bestAccent = cand;
+                }
+              }
+            }
+
+            // Pass 2: Dark/black canvas (>=50% near-black) + single-hue metallic/moderate-sat accent
+            // (e.g. black leather + antique gold typography where anti-aliasing onto black compresses S to ~0.28-0.36).
+            // Hue purity (>=52% of all accent pixels inside one 30-degree cluster) cleanly excludes B&W film grain.
+            if (!bestAccent && nearBlackRatio >= 0.50 && totalAccent >= 24) {
+              for (let i = 0; i < BINS; i++) {
+                const b = bins[i];
+                if (b.accentCount < 12 || b.accentSumW <= 0) continue;
+                const prev = bins[(i - 1 + BINS) % BINS];
+                const next = bins[(i + 1) % BINS];
+                const clusterAccentCount = b.accentCount + prev.accentCount + next.accentCount;
+                const accentArea = clusterAccentCount / totalInterior;
+                const huePurity = clusterAccentCount / totalAccent;
+
+                const totalAW = b.accentSumW + prev.accentSumW * 0.75 + next.accentSumW * 0.75;
+                const avgR = (b.accentSumR + prev.accentSumR * 0.75 + next.accentSumR * 0.75) / totalAW;
+                const avgG = (b.accentSumG + prev.accentSumG * 0.75 + next.accentSumG * 0.75) / totalAW;
+                const avgB = (b.accentSumB + prev.accentSumB * 0.75 + next.accentSumB * 0.75) / totalAW;
+                const [ah, as, al] = rgbToHsl(avgR, avgG, avgB);
+                const meanSat =
+                  (b.accentSumSat + prev.accentSumSat + next.accentSumSat) /
+                  Math.max(1, clusterAccentCount);
+
+                if (
+                  accentArea >= 0.012 &&
+                  huePurity >= 0.52 &&
+                  as >= 0.24 &&
+                  meanSat >= 0.26
+                ) {
+                  const score =
+                    Math.pow(accentArea, 0.65) * Math.pow(meanSat, 1.3) * Math.pow(huePurity, 0.8);
+                  if (!bestAccent || score > bestAccent.score) {
+                    bestAccent = {
+                      h: ah,
+                      s: Math.max(as, meanSat),
+                      l: al,
+                      area: accentArea,
+                      score,
+                      isMetallicDark: true,
+                    };
+                  }
                 }
               }
             }
           }
 
           if (bestAccent) {
+            // Check if this dark cover actually has TWO distinct vivid prism poles (e.g. Daft Punk "Discovery":
+            // red-amber on left + electric sapphire-violet on right over black+chrome).
+            vividPeaks.sort((a, b) => b.score - a.score);
+            const secondPeak =
+              !bestAccent.isMetallicDark && vividPeaks.length >= 2
+                ? vividPeaks.find(
+                    (c) =>
+                      hueDist(c.h, bestAccent!.h) >= 55 &&
+                      c.area >= bestAccent!.area * 0.45 &&
+                      c.area >= 0.008
+                  ) ?? null
+                : null;
+
+            if (secondPeak) {
+              // Multi-color prism on black: anchor card background to the larger-area (cooler/cleaner) peak
+              // at restrained metallic chroma, while giving the spectrum a faithful dual-color optical sweep!
+              const bgAnchor = bestAccent.area >= secondPeak.area ? bestAccent : secondPeak;
+              const bgBright = calibrateFaithful(
+                bgAnchor.h,
+                Math.min(0.42, bgAnchor.s * 0.82),
+                Math.max(0.52, Math.min(0.66, bgAnchor.l + 0.16)),
+                0.50,
+                0.66
+              );
+              const bgCore = calibrateFaithful(
+                bgAnchor.h,
+                Math.min(0.38, bgAnchor.s * 0.74),
+                bgAnchor.l,
+                0.40,
+                0.54
+              );
+              const bgDeep = calibrateFaithful(
+                bgAnchor.h,
+                Math.min(0.34, bgAnchor.s * 0.65),
+                Math.max(0.24, bgAnchor.l - 0.14),
+                0.24,
+                0.36
+              );
+              const hexA = calibrateFaithful(bestAccent.h, Math.min(0.76, bestAccent.s), bestAccent.l, 0.50, 0.66);
+              const hexB = calibrateFaithful(secondPeak.h, Math.min(0.76, secondPeak.s), secondPeak.l, 0.50, 0.66);
+              const aIsLeft = bestAccent.h <= secondPeak.h;
+              return resolve({
+                palette: [bgBright, bgCore, bgDeep],
+                spectrumGradient: {
+                  left: aIsLeft ? hexA : hexB,
+                  right: aIsLeft ? hexB : hexA,
+                  split: 0.5,
+                  isDual: true,
+                },
+                coverCorners,
+                coverFitScale,
+              });
+            }
+
+            // Restore brushed metallic chroma when thin strokes anti-aliased onto black lowered lightness (<0.28)
+            const effectiveS =
+              bestAccent.isMetallicDark && bestAccent.l < 0.28
+                ? Math.min(0.56, Math.max(bestAccent.s * 1.38, 0.42))
+                : bestAccent.s;
             const brightHex = calibrateFaithful(
               bestAccent.h,
-              Math.min(0.84, bestAccent.s),
+              Math.min(0.84, effectiveS),
               Math.max(0.54, Math.min(0.68, bestAccent.l + 0.14)),
               0.52,
               0.68
             );
             const coreHex = calibrateFaithful(
               bestAccent.h,
-              Math.min(0.80, bestAccent.s * 0.92),
+              Math.min(0.80, effectiveS * 0.92),
               bestAccent.l,
               0.40,
               0.56
             );
             const deepHex = calibrateFaithful(
               bestAccent.h,
-              Math.min(0.72, bestAccent.s * 0.78),
+              Math.min(0.72, effectiveS * 0.78),
               Math.max(0.22, bestAccent.l - 0.18),
               0.24,
               0.36
@@ -696,23 +886,26 @@ async function extractPaletteFromImage(
           score: number;
         }
 
+        const nearBlackRatio = totalInterior > 0 ? nearBlackCount / totalInterior : 0;
         const clusters: ScoredCluster[] = [];
         for (let i = 0; i < BINS; i++) {
           const b = bins[i];
           if (b.count < 16 || b.sumW <= 0) continue;
           const prev = bins[(i - 1 + BINS) % BINS];
           const next = bins[(i + 1) % BINS];
-          // Whole-cover area share (denominator = totalInterior, NOT totalChromatic!)
-          const fullArea = (b.count + (prev.count + next.count) * 0.4) / totalInterior;
-          const avgR = b.sumR / b.sumW;
-          const avgG = b.sumG / b.sumW;
-          const avgB = b.sumB / b.sumW;
+          // Whole-cover 3-bin aggregated area & RGB so broad cool/silver hues beat tiny muddy fringes
+          const fullArea = (b.count + (prev.count + next.count) * 0.45) / totalInterior;
+          const totalW = b.sumW + (prev.sumW + next.sumW) * 0.45;
+          const avgR = (b.sumR + (prev.sumR + next.sumR) * 0.45) / totalW;
+          const avgG = (b.sumG + (prev.sumG + next.sumG) * 0.45) / totalW;
+          const avgB = (b.sumB + (prev.sumB + next.sumB) * 0.45) / totalW;
           const [ch, cs, cl] = rgbToHsl(avgR, avgG, avgB);
-          const avgSat = b.sumSat / b.count;
-          const avgLum = b.sumLum / b.count;
+          const totalC = b.count + (prev.count + next.count) * 0.45;
+          const avgSat = (b.sumSat + (prev.sumSat + next.sumSat) * 0.45) / totalC;
+          const avgLum = (b.sumLum + (prev.sumLum + next.sumLum) * 0.45) / totalC;
           const lumBell = Math.max(0.18, 1 - Math.pow((avgLum - 0.5) / 0.48, 2));
           const score =
-            Math.pow(fullArea, 0.72) * (0.24 + Math.pow(avgSat, 1.25)) * lumBell;
+            Math.pow(fullArea, 0.78) * (0.24 + Math.pow(avgSat, 1.2)) * lumBell;
           clusters.push({ h: ch, s: cs, l: cl, fullArea, score });
         }
 
@@ -728,14 +921,44 @@ async function extractPaletteFromImage(
         }
 
         const primary = clusters[0];
-        // Second endpoint ONLY if it genuinely covers >=12% of the ENTIRE cover and is clearly distinct
-        const secondary =
+        // Second endpoint: >=10% on colorful covers, or >=2.5% on dark/black multi-accent covers
+        const minSecArea = nearBlackRatio >= 0.38 ? 0.025 : 0.10;
+        let secondary =
           clusters.find(
             (c) =>
-              c.fullArea >= 0.12 &&
-              c.s >= 0.20 &&
-              hueDist(c.h, primary.h) >= 30
+              c.fullArea >= minSecArea &&
+              c.fullArea >= primary.fullArea * 0.42 &&
+              c.s >= 0.22 &&
+              hueDist(c.h, primary.h) >= 40
           ) ?? null;
+
+        // Prism/rainbow-on-black fallback (e.g. Daft Punk "Discovery"): when a mostly black+chrome cover
+        // has two distinct vivid prism rims (e.g. amber-red + electric sapphire), keep card background
+        // anchored to the cool dominant hue while giving the spectrum a faithful dual-color prism sweep!
+        let prismSpectrumSecondary: ScoredCluster | null = null;
+        if (!secondary && nearBlackRatio >= 0.35 && primary.fullArea < 0.08) {
+          let bestPrism: ScoredCluster | null = null;
+          for (let i = 0; i < BINS; i++) {
+            const b = bins[i];
+            if (b.vividCount < 8 || b.vividSumW <= 0) continue;
+            const prev = bins[(i - 1 + BINS) % BINS];
+            const next = bins[(i + 1) % BINS];
+            const vc = b.vividCount + prev.vividCount + next.vividCount;
+            const vArea = vc / totalInterior;
+            if (vArea < 0.009) continue;
+            const tw = b.vividSumW + prev.vividSumW * 0.7 + next.vividSumW * 0.7;
+            const vr = (b.vividSumR + prev.vividSumR * 0.7 + next.vividSumR * 0.7) / tw;
+            const vg = (b.vividSumG + prev.vividSumG * 0.7 + next.vividSumG * 0.7) / tw;
+            const vb = (b.vividSumB + prev.vividSumB * 0.7 + next.vividSumB * 0.7) / tw;
+            const [vh, vs, vl] = rgbToHsl(vr, vg, vb);
+            if (vs < 0.36 || hueDist(vh, primary.h) < 55) continue;
+            const score = Math.pow(vArea, 0.7) * Math.pow(vs, 1.3);
+            if (!bestPrism || score > bestPrism.score) {
+              bestPrism = { h: vh, s: vs, l: vl, fullArea: vArea, score };
+            }
+          }
+          prismSpectrumSecondary = bestPrism;
+        }
 
         if (secondary) {
           const hexPrimary = calibrateFaithful(primary.h, primary.s, primary.l, 0.46, 0.68);
@@ -756,6 +979,55 @@ async function extractPaletteFromImage(
               left: leftHex,
               right: rightHex,
               split,
+              isDual: true,
+            },
+            coverCorners,
+            coverFitScale,
+          });
+        } else if (prismSpectrumSecondary) {
+          // Dark chrome + prism cover: restrained cool/dominant obsidian background + dual prism spectrum
+          const bgBright = calibrateFaithful(
+            primary.h,
+            Math.min(0.45, primary.s * 0.95),
+            Math.min(0.72, primary.l + 0.14),
+            0.54,
+            0.70
+          );
+          const bgCore = calibrateFaithful(
+            primary.h,
+            Math.min(0.42, primary.s),
+            primary.l,
+            0.44,
+            0.58
+          );
+          const bgDeep = calibrateFaithful(
+            primary.h,
+            Math.min(0.38, primary.s * 0.85),
+            Math.max(0.28, primary.l - 0.14),
+            0.30,
+            0.44
+          );
+          const hexPriSpec = calibrateFaithful(
+            primary.h,
+            Math.max(primary.s, 0.42),
+            primary.l,
+            0.50,
+            0.66
+          );
+          const hexPrism = calibrateFaithful(
+            prismSpectrumSecondary.h,
+            prismSpectrumSecondary.s,
+            prismSpectrumSecondary.l,
+            0.50,
+            0.66
+          );
+          const primaryIsLeft = primary.h <= prismSpectrumSecondary.h;
+          resolve({
+            palette: [bgBright, bgCore, bgDeep],
+            spectrumGradient: {
+              left: primaryIsLeft ? hexPriSpec : hexPrism,
+              right: primaryIsLeft ? hexPrism : hexPriSpec,
+              split: 0.5,
               isDual: true,
             },
             coverCorners,
@@ -841,6 +1113,8 @@ interface RustLyricsResult {
 interface RustSpotifyExtraState {
   track_id: string | null;
   track_uri: string | null;
+  track_title: string | null;
+  track_artist: string | null;
   hd_cover_url: string | null;
   artist_id: string | null;
   album_id: string | null;
@@ -952,10 +1226,48 @@ export interface MediaBridgeApi {
   clearToast: () => void;
 }
 
+const PLAYBACK_MODES_STORAGE_KEY = "cymic_playback_modes_v1";
+
 function normalizeRepeat(mode: string): RepeatMode {
   if (mode === "track" || mode === "context") return mode;
   return "off";
 }
+
+function loadSavedPlaybackModes(fallback?: {
+  shuffle?: boolean;
+  repeatMode?: RepeatMode;
+}): { shuffle: boolean; repeatMode: RepeatMode } {
+  try {
+    const raw = window.localStorage.getItem(PLAYBACK_MODES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<{ shuffle: boolean; repeatMode: string }>;
+      return {
+        shuffle: Boolean(parsed.shuffle),
+        repeatMode: normalizeRepeat(String(parsed.repeatMode || "off")),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    shuffle: Boolean(fallback?.shuffle),
+    repeatMode: fallback?.repeatMode ?? "off",
+  };
+}
+
+function savePlaybackModes(shuffle: boolean, repeatMode: RepeatMode): void {
+  try {
+    window.localStorage.setItem(
+      PLAYBACK_MODES_STORAGE_KEY,
+      JSON.stringify({ shuffle, repeatMode })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+let modesReconciledThisBoot = false;
+let liveQueueSyncedThisBoot = false;
 
 function isSameTrackTitle(aTitle: string, aArtist: string, bTitle: string, bArtist: string): boolean {
   const ta = aTitle.trim().toLowerCase();
@@ -991,12 +1303,17 @@ export function useMediaBridge(): MediaBridgeApi {
   const [playlistDetailLoading, setPlaylistDetailLoading] = useState(false);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  const deviceTransferHoldRef = useRef<{ deviceId: string; until: number } | null>(null);
+  const deviceTransferTimersRef = useRef<number[]>([]);
   const [recentTracks, setRecentTracks] = useState<QueueTrackItem[]>([]);
   const [recentLoading, setRecentLoading] = useState(false);
   const [recentNeedsReauth, setRecentNeedsReauth] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResultPayload | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchSeqRef = useRef(0);
+  const hdCoverCacheRef = useRef<Map<string, string>>(new Map());
+  const lastPaletteSrcRef = useRef<string>("");
+  const preloadedHdRef = useRef<Set<string>>(new Set());
   const recentTracksRef = useRef(recentTracks);
   recentTracksRef.current = recentTracks;
   const [byokStatus, setByokStatus] = useState<ByokStatus>(DEFAULT_BYOK);
@@ -1004,40 +1321,48 @@ export function useMediaBridge(): MediaBridgeApi {
   const [toast, setToast] = useState<string | null>(null);
 
   const initialTrack = DEMO_TRACKS[0];
-  const [media, setMedia] = useState<MediaState>(() =>
-    isTauri
-      ? initialCache?.media ?? {
-          title: t("waitingTitle"),
-          artist: t("waitingSub"),
-          album: "",
-          coverUrl: "",
-          palette: ["#7c3aed", "#22d3ee", "#ec4899"],
-          isPlaying: false,
-          positionSec: 0,
-          durationSec: 1,
-          volume: 1,
-          muted: false,
-          shuffle: false,
-          repeatMode: "off",
-          sourceApp: "Spotify",
-        }
-      : {
-          title: initialTrack.title,
-          artist: initialTrack.artist,
-          album: initialTrack.album,
-          coverUrl: initialTrack.coverUrl,
-          palette: initialTrack.palette,
-          isPlaying: true,
-          positionSec: 42,
-          durationSec: initialTrack.durationSec,
-          volume: 0.78,
-          muted: false,
-          shuffle: false,
-          repeatMode: "off",
-          sourceApp: initialTrack.sourceApp,
-          isLiked: false,
-        }
-  );
+  const [media, setMedia] = useState<MediaState>(() => {
+    const savedModes = loadSavedPlaybackModes(initialCache?.media);
+    if (isTauri) {
+      return initialCache?.media
+        ? {
+            ...initialCache.media,
+            shuffle: savedModes.shuffle,
+            repeatMode: savedModes.repeatMode,
+          }
+        : {
+            title: t("waitingTitle"),
+            artist: t("waitingSub"),
+            album: "",
+            coverUrl: "",
+            palette: ["#7c3aed", "#22d3ee", "#ec4899"],
+            isPlaying: false,
+            positionSec: 0,
+            durationSec: 1,
+            volume: 1,
+            muted: false,
+            shuffle: savedModes.shuffle,
+            repeatMode: savedModes.repeatMode,
+            sourceApp: "Spotify",
+          };
+    }
+    return {
+      title: initialTrack.title,
+      artist: initialTrack.artist,
+      album: initialTrack.album,
+      coverUrl: initialTrack.coverUrl,
+      palette: initialTrack.palette,
+      isPlaying: true,
+      positionSec: 42,
+      durationSec: initialTrack.durationSec,
+      volume: 0.78,
+      muted: false,
+      shuffle: savedModes.shuffle,
+      repeatMode: savedModes.repeatMode,
+      sourceApp: initialTrack.sourceApp,
+      isLiked: false,
+    };
+  });
 
   const mediaRef = useRef(media);
   mediaRef.current = media;
@@ -1190,26 +1515,78 @@ export function useMediaBridge(): MediaBridgeApi {
     try {
       const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
       if (!extra) return null;
-      const modeGuarded = performance.now() < modeGuardUntilRef.current;
-      // When Spotify is playing a native context, trust its real shuffle state;
-      // when playing our managed `uris` batch (`context_uri === null`), preserve logical shuffle!
-      if (extra.context_uri) {
-        managedShuffleRef.current = null;
+      // User's saved Shuffle & Repeat preferences are authoritative and NEVER auto-reset
+      // by SMTC, 204 idle responses, or Spotify's forced shuffle=false on `uris` batches.
+      // On first active playback sync after app boot, silently align Spotify's player if drifted.
+      if (!modesReconciledThisBoot && extra.track_id) {
+        modesReconciledThisBoot = true;
+        const desiredShuffle = mediaRef.current.shuffle;
+        const desiredRepeat = mediaRef.current.repeatMode;
+        if (extra.context_uri && extra.shuffle !== desiredShuffle) {
+          void invokeTauri("media_set_shuffle", { active: desiredShuffle }).catch(() => {});
+        }
+        if (normalizeRepeat(extra.repeat_mode) !== desiredRepeat) {
+          void invokeTauri("media_set_repeat", { mode: desiredRepeat }).catch(() => {});
+        }
       }
+      // Guard against Spotify Cloud propagation lag (~300-800ms after SMTC track change):
+      // NEVER let a stale cloud response from the previous song overwrite the new song's HD cover or IDs!
+      const curTitle = mediaRef.current.title;
+      const curArtist = mediaRef.current.artist;
+      const hasActiveLocalTrack =
+        Boolean(curTitle) && curTitle !== "等待播放..." && curTitle !== "Waiting...";
+      if (
+        hasActiveLocalTrack &&
+        extra.track_title &&
+        !isSameTrackTitle(curTitle, curArtist, extra.track_title, extra.track_artist ?? "")
+      ) {
+        return null;
+      }
+
+      const applyHdPalette = (hdUrl: string, expectedTrackKey: string) => {
+        if (!hdUrl || hdUrl === lastPaletteSrcRef.current) return;
+        lastPaletteSrcRef.current = hdUrl;
+        void extractPaletteFromImage(hdUrl).then((extracted) => {
+          if (!extracted) return;
+          const liveKey = `${mediaRef.current.title}|${mediaRef.current.artist}`;
+          if (liveKey !== expectedTrackKey) return;
+          setMedia((prev) => ({
+            ...prev,
+            palette: extracted.palette,
+            spectrumGradient: extracted.spectrumGradient,
+            coverCorners: extracted.coverCorners,
+            coverFitScale: extracted.coverFitScale,
+          }));
+        });
+      };
+
       setMedia((prev) => {
+        if (
+          prev.title &&
+          prev.title !== "等待播放..." &&
+          prev.title !== "Waiting..." &&
+          extra.track_title &&
+          !isSameTrackTitle(prev.title, prev.artist, extra.track_title, extra.track_artist ?? "")
+        ) {
+          return prev;
+        }
         const nextTrackId = extra.track_id ?? prev.trackId;
         const nextTrackUri = extra.track_uri ?? prev.trackUri;
         const nextHdCover = extra.hd_cover_url ?? prev.hdCoverUrl;
+        if (nextHdCover && prev.title && extra.track_title) {
+          const cacheKey = `${prev.title}|${prev.artist}`;
+          const cache = hdCoverCacheRef.current;
+          if (cache.size > 160) {
+            const first = cache.keys().next().value;
+            if (first !== undefined) cache.delete(first);
+          }
+          cache.set(cacheKey, nextHdCover);
+          applyHdPalette(nextHdCover, cacheKey);
+        }
         const nextArtistId = extra.artist_id ?? prev.artistId;
         const nextAlbumId = extra.album_id ?? prev.albumId;
         const nextAlbumUri = extra.album_uri ?? prev.albumUri;
         const nextContextUri = extra.context_uri ?? prev.contextUri;
-        const nextShuffle = modeGuarded
-          ? prev.shuffle
-          : !extra.context_uri && managedShuffleRef.current !== null
-            ? managedShuffleRef.current
-            : extra.shuffle;
-        const nextRepeat = modeGuarded ? prev.repeatMode : normalizeRepeat(extra.repeat_mode);
         const nextLiked = extra.is_liked;
 
         if (
@@ -1220,8 +1597,6 @@ export function useMediaBridge(): MediaBridgeApi {
           prev.albumId === nextAlbumId &&
           prev.albumUri === nextAlbumUri &&
           prev.contextUri === nextContextUri &&
-          prev.shuffle === nextShuffle &&
-          prev.repeatMode === nextRepeat &&
           prev.isLiked === nextLiked
         ) {
           return prev;
@@ -1235,8 +1610,6 @@ export function useMediaBridge(): MediaBridgeApi {
           albumId: nextAlbumId,
           albumUri: nextAlbumUri,
           contextUri: nextContextUri,
-          shuffle: nextShuffle,
-          repeatMode: nextRepeat,
           isLiked: nextLiked,
         };
       });
@@ -1281,7 +1654,7 @@ export function useMediaBridge(): MediaBridgeApi {
           // Strip stale leading track(s) if Spotify's cloud queue hasn't popped the newly playing track yet
           const cur = mediaRef.current;
           let cleaned = list;
-          if (cur.title && cur.title !== "等待播放...") {
+          if (!isWaitingPlaceholder(cur.title)) {
             let stripIdx = 0;
             while (
               stripIdx < cleaned.length &&
@@ -1294,17 +1667,27 @@ export function useMediaBridge(): MediaBridgeApi {
             if (stripIdx > 0) cleaned = cleaned.slice(stripIdx);
           }
 
-          // Preload upcoming 2 covers into WebView image cache for instant switch feel
+          // Preload upcoming 2 covers (both thumbnail + 640px HD) into WebView cache for 0ms HD switch
           for (const upcoming of cleaned.slice(0, 2)) {
             if (upcoming.cover_url) {
               const preload = new Image();
               preload.src = upcoming.cover_url;
             }
+            if (upcoming.hd_cover_url && !preloadedHdRef.current.has(upcoming.hd_cover_url)) {
+              if (preloadedHdRef.current.size > 64) preloadedHdRef.current.clear();
+              preloadedHdRef.current.add(upcoming.hd_cover_url);
+              const preloadHd = new Image();
+              preloadHd.crossOrigin = "anonymous";
+              preloadHd.src = upcoming.hd_cover_url;
+            }
           }
 
-          // On cold startup before Spotify activates playback, keep cached queue instead of wiping to empty
-          if (cleaned.length > 0 || hasLiveSessionRef.current || queueRef.current.length === 0) {
+          if (cleaned.length > 0) {
+            liveQueueSyncedThisBoot = true;
             setQueue(cleaned);
+          } else if (mediaRef.current.isPlaying && hasLiveSessionRef.current) {
+            // Only clear queue when Spotify is actively playing and genuinely reached the end
+            setQueue([]);
           }
         }
       } catch (e) {
@@ -1337,6 +1720,7 @@ export function useMediaBridge(): MediaBridgeApi {
     let unlistenSpectrum: (() => void) | undefined;
     let unlistenLocale: (() => void) | undefined;
     let disposed = false;
+    const startupQueueTimers: number[] = [];
 
     (async () => {
       const { listen } = await import("@tauri-apps/api/event");
@@ -1370,6 +1754,22 @@ export function useMediaBridge(): MediaBridgeApi {
           if (st.connected) {
             void syncSpotifyExtra();
             void refreshQueue(true);
+            // Silently fetch active device once on boot so device button shows phone/desktop icon & dot
+            void invokeTauri<DeviceItem[]>("spotify_get_devices")
+              .then((list) => {
+                if (list && !disposed) setDevices(list);
+              })
+              .catch(() => {});
+            // Retry silently while Spotify Desktop finishes warm-launching / Connect registration
+            for (const delay of [1600, 4200]) {
+              startupQueueTimers.push(
+                window.setTimeout(() => {
+                  if (!disposed && byokRef.current.connected && !liveQueueSyncedThisBoot) {
+                    void refreshQueue(true);
+                  }
+                }, delay)
+              );
+            }
           }
         }
       } catch {
@@ -1443,14 +1843,16 @@ export function useMediaBridge(): MediaBridgeApi {
           }
           lastTrackKeyRef.current = trackKey;
 
-          // 0ms immediate queue pop on ANY track advance (auto-finish, shortcut, Spotify app, or UI button)
-          // Eliminates the 1-second stale freeze at top of queue caused by Spotify cloud sync lag!
+          // 0ms immediate queue pop + 640px HD cover reuse on ANY track advance:
+          // eliminates misaligned SMTC->HD pixel shift completely for queued tracks!
           const curQ = queueRef.current;
           const matchedHeadIdx = curQ
             .slice(0, 3)
             .findIndex((item) =>
               isSameTrackTitle(payload.title, payload.artist, item.title, item.artist)
             );
+          const matchedQueueHd =
+            matchedHeadIdx >= 0 ? curQ[matchedHeadIdx]?.hd_cover_url || undefined : undefined;
           if (matchedHeadIdx >= 0) {
             setQueue(curQ.slice(matchedHeadIdx + 1));
           }
@@ -1462,13 +1864,29 @@ export function useMediaBridge(): MediaBridgeApi {
             payload.duration_sec
           );
           if (byokRef.current.connected) {
-            // Clear stale HD cover & track/album IDs immediately on track change,
-            // then retry Spotify Web API sync across cloud propagation window (300ms / 1.2s / 2.6s)
+            // Reuse queued/cached 640px HD cover immediately at t=0ms (zero SMTC->HD shift!),
+            // and re-extract palette from the latest HD cover when available
+            const immediateHd = matchedQueueHd || hdCoverCacheRef.current.get(trackKey);
+            if (immediateHd) {
+              hdCoverCacheRef.current.set(trackKey, immediateHd);
+              lastPaletteSrcRef.current = immediateHd;
+              void extractPaletteFromImage(immediateHd).then((extracted) => {
+                if (!extracted) return;
+                if (`${mediaRef.current.title}|${mediaRef.current.artist}` !== trackKey) return;
+                setMedia((prev) => ({
+                  ...prev,
+                  palette: extracted.palette,
+                  spectrumGradient: extracted.spectrumGradient,
+                  coverCorners: extracted.coverCorners,
+                  coverFitScale: extracted.coverFitScale,
+                }));
+              });
+            }
             setMedia((prev) => ({
               ...prev,
               trackId: undefined,
               trackUri: undefined,
-              hdCoverUrl: undefined,
+              hdCoverUrl: immediateHd,
               artistId: undefined,
               albumId: undefined,
               albumUri: undefined,
@@ -1476,7 +1894,7 @@ export function useMediaBridge(): MediaBridgeApi {
             for (const id of extraSyncTimersRef.current) {
               window.clearTimeout(id);
             }
-            extraSyncTimersRef.current = [300, 1200, 2600].map((delay) =>
+            extraSyncTimersRef.current = [350, 850, 1500, 2600].map((delay) =>
               window.setTimeout(() => void syncSpotifyExtra(), delay)
             );
             scheduleQueueAutoRefresh([850, 2000]);
@@ -1485,7 +1903,6 @@ export function useMediaBridge(): MediaBridgeApi {
 
         const nowTs = performance.now();
         const volumeGuarded = nowTs < volumeGuardUntilRef.current;
-        const modeGuarded = nowTs < modeGuardUntilRef.current;
 
         // Guard against stale SMTC frames reversing an optimistic Play/Pause toggle
         let effectivePlaying = payload.is_playing;
@@ -1532,12 +1949,9 @@ export function useMediaBridge(): MediaBridgeApi {
           const nextDur = Math.max(1, payload.duration_sec || 1);
           const nextVol = volumeGuarded ? prev.volume : payload.volume;
           const nextMuted = volumeGuarded ? prev.muted : payload.muted;
-          const nextShuffle =
-            byokRef.current.connected || modeGuarded ? prev.shuffle : payload.shuffle;
-          const nextRepeat =
-            byokRef.current.connected || modeGuarded
-              ? prev.repeatMode
-              : normalizeRepeat(payload.repeat_mode);
+          // Never let Windows SMTC dummy false/"off" overwrite user's persistent Shuffle & Repeat settings
+          const nextShuffle = prev.shuffle;
+          const nextRepeat = prev.repeatMode;
           const nextSource = payload.source_app || "Spotify";
 
           if (
@@ -1606,6 +2020,9 @@ export function useMediaBridge(): MediaBridgeApi {
       unlistenState?.();
       unlistenSpectrum?.();
       unlistenLocale?.();
+      for (const id of startupQueueTimers) {
+        window.clearTimeout(id);
+      }
       for (const id of queueReloadTimersRef.current) {
         window.clearTimeout(id);
       }
@@ -1626,7 +2043,7 @@ export function useMediaBridge(): MediaBridgeApi {
   // (never on 250ms positionSec ticks, eliminating periodic synchronous localStorage hitches!)
   useEffect(() => {
     if (!isTauri) return;
-    if (!media.title || media.title === "等待播放...") return;
+    if (isWaitingPlaceholder(media.title)) return;
     const now = performance.now();
     if (!media.isPlaying || now - lastCacheSavedAtRef.current >= 1500) {
       lastCacheSavedAtRef.current = now;
@@ -1857,6 +2274,9 @@ export function useMediaBridge(): MediaBridgeApi {
         .then(() => {
           window.clearTimeout(hintTimer);
           setToast(null);
+          if (byokRef.current.connected) {
+            scheduleQueueAutoRefresh([600, 1600]);
+          }
         })
         .catch((e) => {
           window.clearTimeout(hintTimer);
@@ -1879,13 +2299,19 @@ export function useMediaBridge(): MediaBridgeApi {
       void invokeTauri("media_toggle_play", {
         fallbackUris: null,
         fallbackPositionMs: null,
-      }).catch((e) => {
-        playGuardRef.current.untilMs = 0;
-        showToast(String(e));
-      });
+      })
+        .then(() => {
+          if (nextPlaying && byokRef.current.connected) {
+            scheduleQueueAutoRefresh([550, 1500]);
+          }
+        })
+        .catch((e) => {
+          playGuardRef.current.untilMs = 0;
+          showToast(String(e));
+        });
     }
     setMedia((prev) => ({ ...prev, isPlaying: nextPlaying }));
-  }, [isTauri, invokeTauri, showToast]);
+  }, [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh]);
 
   const nextTrack = useCallback(() => {
     if (isTauri) {
@@ -2073,65 +2499,49 @@ export function useMediaBridge(): MediaBridgeApi {
     }
   }, [isTauri, invokeTauri, showToast]);
 
-  // 0ms Optimistic Shuffle toggle + auto-reload Spotify Queue after server reshuffles
+  // Persistent Shuffle toggle: remembers user's preference permanently across restarts & playback states
   const toggleShuffle = useCallback(() => {
-    const prevShuffle = mediaRef.current.shuffle;
-    const nextShuffle = !prevShuffle;
+    const nextShuffle = !mediaRef.current.shuffle;
     modeGuardUntilRef.current = performance.now() + 2200;
-    if (managedShuffleRef.current !== null) {
-      managedShuffleRef.current = nextShuffle;
-    }
+    managedShuffleRef.current = nextShuffle;
+    savePlaybackModes(nextShuffle, mediaRef.current.repeatMode);
     setMedia((prev) => ({ ...prev, shuffle: nextShuffle }));
 
     if (!isTauri) return;
 
     void invokeTauri<RustControlReply>("media_set_shuffle", { active: nextShuffle })
       .then((res) => {
-        if (res?.applied) {
-          if (byokRef.current.connected) {
-            // Spotify updates its server-side queue asynchronously after shuffle toggle
-            scheduleQueueAutoRefresh([420, 1100]);
-          }
-        } else if (managedShuffleRef.current === null) {
-          // Only revert when not in a plugin-managed `uris` session (Spotify rejects native shuffle on `uris`)
-          setMedia((prev) => ({ ...prev, shuffle: prevShuffle }));
-          if (res?.message) showToast(res.message);
+        if (res?.applied && byokRef.current.connected) {
+          // Spotify updates its server-side queue asynchronously after shuffle toggle
+          scheduleQueueAutoRefresh([420, 1100]);
         }
       })
-      .catch((e) => {
-        if (managedShuffleRef.current === null) {
-          setMedia((prev) => ({ ...prev, shuffle: prevShuffle }));
-          showToast(String(e));
-        }
+      .catch(() => {
+        // Preserve user's saved preference even when Spotify is idle / on a managed `uris` batch
       });
-  }, [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh]);
+  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh]);
 
-  // 0ms Optimistic Repeat toggle
+  // Persistent Repeat toggle: remembers user's preference permanently across restarts & playback states
   const cycleRepeat = useCallback(() => {
     const order: RepeatMode[] = ["off", "context", "track"];
     const prevMode = mediaRef.current.repeatMode;
     const nextMode = order[(order.indexOf(prevMode) + 1) % order.length];
     modeGuardUntilRef.current = performance.now() + 2200;
+    savePlaybackModes(mediaRef.current.shuffle, nextMode);
     setMedia((prev) => ({ ...prev, repeatMode: nextMode }));
 
     if (!isTauri) return;
 
     void invokeTauri<RustControlReply>("media_set_repeat", { mode: nextMode })
       .then((res) => {
-        if (res?.applied) {
-          if (byokRef.current.connected) {
-            scheduleQueueAutoRefresh([450]);
-          }
-        } else {
-          setMedia((prev) => ({ ...prev, repeatMode: prevMode }));
-          if (res?.message) showToast(res.message);
+        if (res?.applied && byokRef.current.connected) {
+          scheduleQueueAutoRefresh([450]);
         }
       })
-      .catch((e) => {
-        setMedia((prev) => ({ ...prev, repeatMode: prevMode }));
-        showToast(String(e));
+      .catch(() => {
+        // Preserve user's saved preference even when Spotify is currently idle
       });
-  }, [isTauri, invokeTauri, showToast, scheduleQueueAutoRefresh]);
+  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh]);
 
   const toggleLike = useCallback(() => {
     if (!isTauri) {
@@ -2485,6 +2895,7 @@ export function useMediaBridge(): MediaBridgeApi {
         contextUri: albumUri,
         offsetPosition,
         offsetUri: null,
+        shuffle: mediaRef.current.shuffle,
       })
         .then(() => {
           scheduleQueueAutoRefresh([550, 1400]);
@@ -2891,7 +3302,7 @@ export function useMediaBridge(): MediaBridgeApi {
     [isTauri, invokeTauri, loadAlbumDetail, showToast]
   );
 
-  const loadDevices = useCallback(() => {
+  const loadDevices = useCallback((silent = false) => {
     if (!isTauri) {
       setDevices([
         { id: "pc", name: "Windows Desktop", device_type: "Computer", is_active: true, volume_percent: 78 },
@@ -2900,36 +3311,66 @@ export function useMediaBridge(): MediaBridgeApi {
       return;
     }
     if (!byokRef.current.connected) {
-      showToast("请在队列页绑定个人 Spotify Client ID 后切换设备");
+      if (!silent) showToast("请在队列页绑定个人 Spotify Client ID 后切换设备");
       return;
     }
-    setDevicesLoading(true);
+    if (!silent) setDevicesLoading(true);
     void invokeTauri<DeviceItem[]>("spotify_get_devices")
       .then((list) => {
-        if (list) setDevices(list);
+        if (!list) return;
+        const hold = deviceTransferHoldRef.current;
+        if (hold && Date.now() < hold.until) {
+          const confirmed = list.some((d) => d.id === hold.deviceId && d.is_active);
+          if (confirmed) {
+            deviceTransferHoldRef.current = null;
+            setDevices(list);
+          } else {
+            // Preserve optimistic active dot while Spotify Cloud finishes propagating the transfer
+            setDevices(list.map((d) => ({ ...d, is_active: d.id === hold.deviceId })));
+          }
+          return;
+        }
+        deviceTransferHoldRef.current = null;
+        setDevices(list);
       })
-      .catch((e) => showToast(String(e)))
-      .finally(() => setDevicesLoading(false));
+      .catch((e) => {
+        if (!silent) showToast(String(e));
+      })
+      .finally(() => {
+        if (!silent) setDevicesLoading(false);
+      });
   }, [isTauri, invokeTauri, showToast]);
 
   const transferDevice = useCallback(
     (deviceId: string, deviceName: string) => {
+      for (const tid of deviceTransferTimersRef.current) {
+        window.clearTimeout(tid);
+      }
+      deviceTransferTimersRef.current = [];
+      deviceTransferHoldRef.current = { deviceId, until: Date.now() + 3000 };
       setDevices((list) => list.map((d) => ({ ...d, is_active: d.id === deviceId })));
       if (!isTauri) {
         showToast(`已切换至 ${deviceName}`);
         return;
       }
-      void invokeTauri("spotify_transfer_playback", { deviceId })
+      const keepPlaying = mediaRef.current.isPlaying;
+      void invokeTauri("spotify_transfer_playback", { deviceId, play: keepPlaying })
         .then(() => {
           showToast(`${t("switchedDevicePrefix")}${deviceName}`);
-          window.setTimeout(() => void loadDevices(), 600);
+          deviceTransferTimersRef.current.push(
+            window.setTimeout(() => void syncSpotifyExtra(), 900),
+            window.setTimeout(() => void loadDevices(true), 1500),
+            window.setTimeout(() => void syncSpotifyExtra(), 2400),
+            window.setTimeout(() => void loadDevices(true), 3300)
+          );
         })
         .catch((e) => {
+          deviceTransferHoldRef.current = null;
           showToast(String(e));
-          void loadDevices();
+          void loadDevices(true);
         });
     },
-    [isTauri, invokeTauri, showToast, loadDevices]
+    [isTauri, invokeTauri, showToast, loadDevices, syncSpotifyExtra]
   );
 
   const addCurrentToPlaylist = useCallback(
@@ -3262,7 +3703,10 @@ export function useMediaBridge(): MediaBridgeApi {
         const low = q.toLowerCase();
         setSearchResults({
           tracks: DEMO_TRACKS.filter(
-            (d) => d.title.toLowerCase().includes(low) || d.artist.toLowerCase().includes(low)
+            (d) =>
+              d.title.toLowerCase().includes(low) ||
+              d.artist.toLowerCase().includes(low) ||
+              d.album.toLowerCase().includes(low)
           ).map((d) => ({
             id: d.id,
             uri: `spotify:track:${d.id}`,

@@ -233,13 +233,7 @@ img {
   margin-top: -24px;
 }
 
-.island-shell.is-anchor-vcenter .island-content > .island-expanded:not(.has-drawer) {
-  top: 50%;
-  height: 214px;
-  margin-top: -107px;
-}
-
-.island-shell.is-anchor-vcenter .island-content > .island-expanded.has-drawer {
+.island-shell.is-anchor-vcenter .island-content > .island-expanded {
   top: 0;
   height: 100%;
   margin-top: 0;
@@ -429,22 +423,13 @@ img {
   overflow: hidden;
   flex-shrink: 0;
   cursor: pointer;
+  background: #0a0a0e;
   opacity: 1;
   filter: brightness(1);
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.54);
   transition:
     opacity 1150ms cubic-bezier(0.4, 0, 0.2, 1),
     filter 1150ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-/* Crisp hairline rim so pure-black covers stay cleanly separated from the dark obsidian pill */
-.compact-side-cover-wrap::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
-  pointer-events: none;
 }
 
 .compact-side-cover-wrap.is-paused {
@@ -460,21 +445,13 @@ img {
   overflow: hidden;
   flex-shrink: 0;
   cursor: pointer;
+  background: #0a0a0e;
   opacity: 1;
   filter: brightness(1);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   transition:
     opacity 1150ms cubic-bezier(0.4, 0, 0.2, 1),
     filter 1150ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.compact-cover-wrap::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
-  pointer-events: none;
 }
 
 .compact-cover-wrap.is-paused {
@@ -488,6 +465,7 @@ img {
   height: 100%;
   object-fit: cover;
   display: block;
+  transform: scale(max(var(--cover-fit-scale, 1.025), 1.06));
 }
 
 .compact-cover-placeholder,
@@ -589,7 +567,76 @@ img {
   height: 300px;
   flex-shrink: 0;
   cursor: pointer;
+  overflow: visible;
+  z-index: 1;
+}
+
+/* Unified 366px Photoshop-grade perceptual layer mask (symmetrical green-box geometry):
+   - Top 0..222px (0%..60.6%, top 74% of cover): 100% crisp, untouched artwork
+   - Upper green-box 222..292px: smooth Gamma ease-out 1.00 -> 0.26 centered just above song title (y=292px)
+   - Lower green-box 292..356px: seamless blurred mirrored bleed fades 0.26 -> 0.000 behind title/artist/album
+   - Single outer mask eliminates 2-layer dissolve shadow flashing; 10px dead-zero tail + clip-path eliminates 1px edge leaks */
+.poster-hero-mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 300px;
+  height: 366px;
   overflow: hidden;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 60.6%,
+    rgba(0, 0, 0, 0.95) 64.5%,
+    rgba(0, 0, 0, 0.84) 68.3%,
+    rgba(0, 0, 0, 0.66) 72.1%,
+    rgba(0, 0, 0, 0.45) 76%,
+    rgba(0, 0, 0, 0.26) 79.8%,
+    rgba(0, 0, 0, 0.15) 83.1%,
+    rgba(0, 0, 0, 0.075) 86.9%,
+    rgba(0, 0, 0, 0.03) 90.7%,
+    rgba(0, 0, 0, 0.007) 94.5%,
+    rgba(0, 0, 0, 0) 97.3%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 60.6%,
+    rgba(0, 0, 0, 0.95) 64.5%,
+    rgba(0, 0, 0, 0.84) 68.3%,
+    rgba(0, 0, 0, 0.66) 72.1%,
+    rgba(0, 0, 0, 0.45) 76%,
+    rgba(0, 0, 0, 0.26) 79.8%,
+    rgba(0, 0, 0, 0.15) 83.1%,
+    rgba(0, 0, 0, 0.075) 86.9%,
+    rgba(0, 0, 0, 0.03) 90.7%,
+    rgba(0, 0, 0, 0.007) 94.5%,
+    rgba(0, 0, 0, 0) 97.3%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.poster-hero-main {
+  position: relative;
+  width: 300px;
+  height: 300px;
+  overflow: hidden;
+  z-index: 0;
+}
+
+.poster-hero-zoom {
+  width: 100%;
+  height: 100%;
+  transition: transform 350ms ease;
+  transform: scale(1);
+}
+
+.poster-hero:hover:not(:has(.poster-top-controls:hover)) .poster-hero-zoom {
+  transform: scale(1.025);
 }
 
 .poster-hero-img {
@@ -597,43 +644,62 @@ img {
   height: 100%;
   object-fit: cover;
   display: block;
-  /* 12-stop C1-smooth cosine scrim: zero Mach-band kink even on bright/white covers */
+  transform: scale(var(--cover-fit-scale, 1.035));
+}
+
+/* Soft vertically-mirrored blurred extension of the cover's bottom edge across y=282..360px:
+   tonal grading (brightness 0.72 + contrast 1.12 + saturate 1.22) prevents bright white bottom logos
+   like "IMAGINE DRAGONS" from washing dark covers into milky grey while enriching colored covers */
+.poster-hero-bleed {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 282px;
+  height: 84px;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  clip-path: inset(0 0 6px 0);
   -webkit-mask-image: linear-gradient(
     180deg,
-    rgba(0, 0, 0, 1) 0%,
-    rgba(0, 0, 0, 1) 40%,
-    rgba(0, 0, 0, 0.985) 48%,
-    rgba(0, 0, 0, 0.945) 55%,
-    rgba(0, 0, 0, 0.87) 62%,
-    rgba(0, 0, 0, 0.75) 69%,
-    rgba(0, 0, 0, 0.59) 75%,
-    rgba(0, 0, 0, 0.41) 81%,
-    rgba(0, 0, 0, 0.24) 87%,
-    rgba(0, 0, 0, 0.11) 92%,
-    rgba(0, 0, 0, 0.03) 96%,
-    rgba(0, 0, 0, 0) 100%
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.44) 12%,
+    rgba(0, 0, 0, 0.90) 21%,
+    rgba(0, 0, 0, 1) 26%,
+    rgba(0, 0, 0, 1) 100%
   );
   mask-image: linear-gradient(
     180deg,
-    rgba(0, 0, 0, 1) 0%,
-    rgba(0, 0, 0, 1) 40%,
-    rgba(0, 0, 0, 0.985) 48%,
-    rgba(0, 0, 0, 0.945) 55%,
-    rgba(0, 0, 0, 0.87) 62%,
-    rgba(0, 0, 0, 0.75) 69%,
-    rgba(0, 0, 0, 0.59) 75%,
-    rgba(0, 0, 0, 0.41) 81%,
-    rgba(0, 0, 0, 0.24) 87%,
-    rgba(0, 0, 0, 0.11) 92%,
-    rgba(0, 0, 0, 0.03) 96%,
-    rgba(0, 0, 0, 0) 100%
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.44) 12%,
+    rgba(0, 0, 0, 0.90) 21%,
+    rgba(0, 0, 0, 1) 26%,
+    rgba(0, 0, 0, 1) 100%
   );
-  transition: transform 350ms ease;
-  transform: scale(var(--cover-fit-scale, 1.025));
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
 }
 
-.poster-hero:hover:not(:has(.poster-top-controls:hover)) .poster-hero-img {
-  transform: scale(calc(var(--cover-fit-scale, 1.025) * 1.025));
+.poster-hero-bleed-img {
+  position: absolute;
+  inset: -24px;
+  width: calc(100% + 48px);
+  height: calc(100% + 48px);
+  object-fit: cover;
+  object-position: center bottom;
+  display: block;
+  transform: scaleY(-1) scale(var(--cover-fit-scale, 1.035));
+  filter: blur(14px) brightness(0.72) contrast(1.12) saturate(1.22);
+}
+
+.poster-hero-bleed .cover-dissolve-box {
+  overflow: visible;
+}
+
+.poster-hero-bleed .cover-dissolve-box > .poster-hero-bleed-img {
+  inset: -24px;
+  width: calc(100% + 48px);
+  height: calc(100% + 48px);
 }
 
 .poster-hero-placeholder {
@@ -759,8 +825,8 @@ img {
 
 .poster-deck {
   flex: 1;
-  margin-top: -18px;
-  padding: 12px 16px 13px;
+  margin-top: -4px;
+  padding: 6px 16px 13px;
   position: relative;
   z-index: 2;
   display: flex;
@@ -862,12 +928,12 @@ img {
   padding-right: 6px;
 }
 
-/* Right Side Panel (328px wide, subtle dark tint over unified album-tinted smoked glass) */
+/* Right Side Panel (328px wide, completely seamless over the unified FluidAmbientCanvas obsidian backdrop — mirrors Small Card drawer) */
 .poster-side-panel {
   width: 328px;
   height: 100%;
   flex-shrink: 0;
-  background: rgba(6, 6, 10, 0.22);
+  background: transparent;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -1155,6 +1221,7 @@ img {
   border-radius: 6px;
   object-fit: cover;
   display: block;
+  transform: scale(1.03);
 }
 
 .release-card:hover .queue-cover-play {
@@ -1395,7 +1462,7 @@ img {
   flex-shrink: 0;
   border: none;
   padding: 0;
-  background: transparent;
+  background: #0a0a0e;
   opacity: 1;
   filter: brightness(1) saturate(1);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.52);
@@ -1789,6 +1856,27 @@ img {
   box-shadow: 0 0 6px rgba(255, 255, 255, 0.55);
 }
 
+.device-trigger-btn {
+  position: relative;
+}
+
+.device-trigger-btn.is-device-active {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.device-trigger-btn.is-device-active::after {
+  content: "";
+  position: absolute;
+  bottom: 0px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.55);
+}
+
 .transport-play {
   width: 34px;
   height: 34px;
@@ -2131,8 +2219,10 @@ img {
    - Metadata text layers cross-dissolve simultaneously in a zero-jump grid cell */
 .cover-dissolve-box {
   position: relative;
+  display: block;
   width: 100%;
   height: 100%;
+  border-radius: inherit;
   overflow: hidden;
 }
 
@@ -2146,7 +2236,11 @@ img {
 
 .cover-dissolve-box > .is-dissolve-in {
   will-change: opacity;
-  animation: cymic-cover-dissolve-in 380ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+  animation: cymic-cover-dissolve-in 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cover-dissolve-box > .is-dissolve-in.is-hd-focus {
+  animation-duration: 180ms;
 }
 
 @keyframes cymic-cover-dissolve-in {
@@ -2475,27 +2569,36 @@ img {
 .lyric-offset-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
-.offset-btn,
-.offset-val {
+.offset-btn {
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.54);
+  color: rgba(255, 255, 255, 0.48);
   font-family: "Michroma", "Inter", monospace;
   font-size: 8.5px;
-  padding: 2px 4px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 3px;
   cursor: pointer;
-  transition: color 140ms ease;
+  transition: color 380ms cubic-bezier(0.32, 0.08, 0.24, 1);
 }
 
-.offset-btn:hover {
+.offset-btn:hover,
+.offset-btn.is-active {
   color: #ffffff;
 }
 
-.offset-val {
-  color: #ffffff;
+.offset-dissolve-slot {
+  display: inline-grid;
+  place-items: center;
+  min-width: 34px;
+}
+
+.offset-dissolve-layer {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  will-change: opacity;
 }
 
 .lyrics-scroll,
@@ -2628,15 +2731,15 @@ img {
   opacity: 0.84;
 }
 
-/* Crisp lyrics — zero blur, zero fade mask, generous vertical padding so active line sits dead-center */
+/* Crisp lyrics — zero blur, zero fade mask, centered symmetric alignment across all 3 styles */
 .lyrics-clean {
   gap: 8px;
-  padding: 96px 4px 104px;
+  padding: 96px 8px 104px;
 }
 
 .lyrics-clean.is-tall {
   gap: 10px;
-  padding: 156px 14px 168px 4px;
+  padding: 156px 12px 168px;
 }
 
 .drawer-empty {
@@ -2675,10 +2778,10 @@ img {
 /* Base lyric row — ONLY handles FLIP translate3d; opacity/scale/highlight live on .lyric-line-text
    so FLIP's synchronous `row.style.transition = "none"` NEVER snaps opacity/glow! */
 .lyric-row {
-  text-align: left;
+  text-align: center;
   background: transparent;
   border: none;
-  padding: 6.5px 10px 6.5px 6px;
+  padding: 6.5px 8px;
   border-radius: 8px;
   font-size: 14.5px;
   font-weight: 500;
@@ -2689,7 +2792,7 @@ img {
 }
 
 .lyrics-scroll.is-tall .lyric-row {
-  padding: 6.5px 10px 6.5px 6px;
+  padding: 6.5px 10px;
   font-size: 14.5px;
 }
 
@@ -2713,7 +2816,7 @@ img {
   display: inline-block;
   width: 100%;
   opacity: var(--lyric-op, 0.44);
-  transform-origin: left center;
+  transform-origin: center center;
   will-change: transform, opacity;
 }
 
@@ -2781,25 +2884,40 @@ img {
 }
 
 /* =========================================================
-   Calm (静谧) — 120fps Unified Slow GPU FLIP Glide + Silky Breath Opacity (Zero Glow)
+   Sweep (扫光) — Centered Real-Time Top-to-Bottom Progress Fill (Natural Multi-Line Reading Order)
    ========================================================= */
-.lyric-scheme-calm .lyric-row {
+.lyric-scheme-sweep .lyric-row {
   transform: translate3d(0, 0px, 0);
   transition:
-    transform 720ms cubic-bezier(0.25, 0.1, 0.25, 1),
+    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
     background 160ms ease;
 }
 
-.lyric-scheme-calm .lyric-line-text {
-  transform: scale(1);
+.lyric-scheme-sweep .lyric-line-text {
+  transform: scale(0.96);
+  background-image: linear-gradient(
+    180deg,
+    #ffffff 0%,
+    #ffffff 44%,
+    color-mix(in srgb, var(--accent-1, #ffffff) 62%, #ffffff) 49%,
+    rgba(255, 255, 255, 0.26) 55%,
+    rgba(255, 255, 255, 0.26) 100%
+  );
+  background-size: 100% 235%;
+  background-position: 0% var(--sweep-pos, 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
   transition:
-    opacity 720ms cubic-bezier(0.37, 0, 0.22, 1),
-    transform 680ms cubic-bezier(0.37, 0, 0.22, 1);
+    opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 480ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-position 260ms linear;
 }
 
-.lyric-scheme-calm .lyric-row.is-current .lyric-line-text {
-  opacity: 0.98;
-  transform: scale(1.035);
+.lyric-scheme-sweep .lyric-row.is-current .lyric-line-text {
+  opacity: 1;
+  transform: scale(1.065);
+  font-weight: 700;
 }
 
 /* Queue & Spotify-style crisp dark gray hover scrim (ZERO blur) */
@@ -2890,6 +3008,7 @@ img {
   height: 100%;
   object-fit: cover;
   display: block;
+  transform: scale(1.04);
 }
 
 .queue-cover-empty {

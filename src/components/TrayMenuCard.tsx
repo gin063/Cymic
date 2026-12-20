@@ -154,7 +154,9 @@ export function TrayMenuCard({
           }}
           onContextMenu={(e) => {
             e.preventDefault();
-            onClose();
+            if (e.target === e.currentTarget) {
+              onClose();
+            }
           }}
         >
           <motion.div
@@ -179,6 +181,14 @@ export function TrayMenuCard({
               mass: 0.72,
             }}
             onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const btn = (e.target as HTMLElement | null)?.closest("button");
+              if (btn && !btn.disabled) {
+                btn.click();
+              }
+            }}
           >
             <div className="tray-menu-glow" aria-hidden="true" />
             <div className="tray-menu-grain" aria-hidden="true" />

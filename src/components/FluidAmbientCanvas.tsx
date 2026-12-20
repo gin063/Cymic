@@ -63,6 +63,7 @@ uniform vec3 u_c2;
 uniform vec3 u_c3;
 uniform int u_waterActive;
 uniform float u_aspect;
+uniform vec2 u_physSize;
 uniform sampler2D u_waterTex;
 
 vec3 calmColor(vec3 c) {
@@ -161,13 +162,11 @@ void main() {
     col = evalObsidianBase(uv, c1, c2, c3, t);
   }
 
-  // Sub-LSB per-channel triangular dithering: turns 8-bit sRGB dark bands into cinema-smooth silk
-  vec3 dither = vec3(
-    triDither(gl_FragCoord.xy),
-    triDither(gl_FragCoord.xy + vec2(17.0, 3.0)),
-    triDither(gl_FragCoord.xy + vec2(31.0, 11.0))
-  ) * (0.92 / 255.0);
-  col = clamp(col + dither, 0.0, 1.0);
+  // Monochrome sub-LSB TPDF dithering aligned to physical screen pixels:
+  // matches Small Card's silky grain-free obsidian texture with zero colored speckles & zero 8-bit banding
+  vec2 pxCoord = floor(v_uv * max(u_physSize, vec2(1.0)));
+  float d = triDither(pxCoord) * (0.90 / 255.0);
+  col = clamp(col + vec3(d), 0.0, 1.0);
 
   outColor = vec4(col, 1.0);
 }
@@ -265,6 +264,7 @@ export function FluidAmbientCanvas({
     const uC3 = gl.getUniformLocation(program, "u_c3");
     const uWaterActive = gl.getUniformLocation(program, "u_waterActive");
     const uAspect = gl.getUniformLocation(program, "u_aspect");
+    const uPhysSize = gl.getUniformLocation(program, "u_physSize");
     const uWaterTex = gl.getUniformLocation(program, "u_waterTex");
 
     const buf = gl.createBuffer();
@@ -281,8 +281,9 @@ export function FluidAmbientCanvas({
     let waterInitTried = false;
     clearWaterRef.current = () => water?.clear();
 
-    canvas.width = 640;
-    canvas.height = 512;
+    // Fixed high-res backing buffer (never reallocated at runtime -> 0 flash during drawer open/close morphs!)
+    canvas.width = 1280;
+    canvas.height = 1024;
 
     // Cache CSS dimensions via ResizeObserver so the 60fps render loop NEVER forces synchronous layout reads
     let cachedViewW = canvas.clientWidth || 412;
@@ -294,6 +295,7 @@ export function FluidAmbientCanvas({
             if (rect && rect.width > 0 && rect.height > 0) {
               cachedViewW = rect.width;
               cachedViewH = rect.height;
+              wakeRef.current?.();
             }
           })
         : null;
@@ -388,7 +390,9 @@ export function FluidAmbientCanvas({
       gl.uniform3f(uC1, curC1[0], curC1[1], curC1[2]);
       gl.uniform3f(uC2, curC2[0], curC2[1], curC2[2]);
       gl.uniform3f(uC3, curC3[0], curC3[1], curC3[2]);
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
       gl.uniform1f(uAspect, aspect);
+      gl.uniform2f(uPhysSize, Math.max(1, viewW * dpr), Math.max(1, viewH * dpr));
       gl.uniform1i(uWaterActive, water && t.waterEnabled && waterBusy ? 1 : 0);
 
       if (water) {

@@ -113,6 +113,7 @@ export interface QueueTrackItem {
   album: string;
   album_id?: string;
   cover_url: string;
+  hd_cover_url?: string;
   duration_sec: number;
   is_local?: boolean;
   added_at?: string;

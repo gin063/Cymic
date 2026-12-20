@@ -544,8 +544,9 @@ async fn spotify_get_devices(state: State<'_, AppState>) -> Result<Vec<DeviceIte
 async fn spotify_transfer_playback(
     state: State<'_, AppState>,
     device_id: String,
+    play: Option<bool>,
 ) -> Result<(), String> {
-    state.spotify.transfer_playback(device_id).await
+    state.spotify.transfer_playback(device_id, play).await
 }
 
 #[tauri::command]

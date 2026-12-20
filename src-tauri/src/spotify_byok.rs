@@ -41,6 +41,7 @@ pub struct QueueTrackItem {
     pub album: String,
     pub album_id: String,
     pub cover_url: String,
+    pub hd_cover_url: String,
     pub duration_sec: f64,
     pub is_local: bool,
     pub added_at: String,
@@ -64,6 +65,8 @@ pub struct TrackSavedProbe {
 pub struct SpotifyExtraState {
     pub track_id: Option<String>,
     pub track_uri: Option<String>,
+    pub track_title: Option<String>,
+    pub track_artist: Option<String>,
     pub hd_cover_url: Option<String>,
     pub artist_id: Option<String>,
     pub album_id: Option<String>,
@@ -752,6 +755,8 @@ impl SpotifyByokClient {
             return Ok(SpotifyExtraState {
                 track_id: None,
                 track_uri: None,
+                track_title: None,
+                track_artist: None,
                 hd_cover_url: None,
                 artist_id: None,
                 album_id: None,
@@ -786,6 +791,20 @@ impl SpotifyByokClient {
             .and_then(|u| u.as_str())
             .map(|s| s.to_string())
             .or_else(|| track_id.as_ref().map(|id| format!("spotify:track:{}", id)));
+        let track_title = item
+            .and_then(|i| i.get("name"))
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string());
+        let track_artist = item
+            .and_then(|i| i.get("artists"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty());
         let hd_cover_url = item
             .and_then(|i| i.get("album"))
             .and_then(|a| a.get("images"))
@@ -844,6 +863,8 @@ impl SpotifyByokClient {
         Ok(SpotifyExtraState {
             track_id,
             track_uri,
+            track_title,
+            track_artist,
             hd_cover_url,
             artist_id,
             album_id,
@@ -950,11 +971,18 @@ impl SpotifyByokClient {
                 .and_then(|n| n.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let cover_url = item
+            let images_arr = item
                 .get("album")
                 .and_then(|a| a.get("images"))
-                .and_then(|imgs| imgs.as_array())
+                .and_then(|imgs| imgs.as_array());
+            let cover_url = images_arr
                 .and_then(|arr| arr.last().or_else(|| arr.first()))
+                .and_then(|img| img.get("url"))
+                .and_then(|u| u.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let hd_cover_url = images_arr
+                .and_then(|arr| arr.first())
                 .and_then(|img| img.get("url"))
                 .and_then(|u| u.as_str())
                 .unwrap_or_default()
@@ -980,6 +1008,7 @@ impl SpotifyByokClient {
                 album,
                 album_id,
                 cover_url,
+                hd_cover_url,
                 duration_sec,
                 is_local,
                 added_at: String::new(),
@@ -1266,6 +1295,7 @@ impl SpotifyByokClient {
                     album: String::new(),
                     album_id: String::new(),
                     cover_url: track_cover,
+                    hd_cover_url: String::new(),
                     duration_sec,
                     is_local: false,
                     added_at: String::new(),
@@ -2994,27 +3024,68 @@ impl SpotifyByokClient {
         Ok(out)
     }
 
-    pub async fn transfer_playback(&self, device_id: String) -> Result<(), String> {
+    pub async fn transfer_playback(
+        &self,
+        device_id: String,
+        play: Option<bool>,
+    ) -> Result<(), String> {
         if device_id.trim().is_empty() {
             return Err("缺少目标设备 ID".to_string());
         }
         let token = self.valid_access_token().await?;
-        let resp = self
-            .client()
-            .put("https://api.spotify.com/v1/me/player")
-            .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "device_ids": [device_id],
-                "play": false
-            }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() || resp.status().as_u16() == 204 {
-            Ok(())
-        } else {
-            Err(format!("切换播放设备失败 ({})", resp.status()))
+
+        // Preserve live playback state seamlessly across Desktop <-> Phone switches:
+        // if caller didn't observe local SMTC playing (e.g. audio was on iPhone), verify cloud is_playing.
+        let mut should_play = play.unwrap_or(false);
+        if !should_play {
+            if let Ok(state_resp) = self
+                .client()
+                .get("https://api.spotify.com/v1/me/player")
+                .bearer_auth(&token)
+                .send()
+                .await
+            {
+                if state_resp.status().is_success() && state_resp.status().as_u16() != 204 {
+                    if let Ok(v) = state_resp.json::<serde_json::Value>().await {
+                        if v.get("is_playing").and_then(|x| x.as_bool()) == Some(true) {
+                            should_play = true;
+                        }
+                    }
+                }
+            }
         }
+
+        let mut last_status = None;
+        for attempt in 0..2 {
+            let resp = self
+                .client()
+                .put("https://api.spotify.com/v1/me/player")
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "device_ids": [&device_id],
+                    "play": should_play
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status();
+            if status.is_success() || status.as_u16() == 204 {
+                return Ok(());
+            }
+            last_status = Some(status);
+            // Retry once on transient 502/503/504 when waking a sleeping Connect device
+            if attempt == 0 && matches!(status.as_u16(), 502 | 503 | 504) {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                continue;
+            }
+            break;
+        }
+        Err(format!(
+            "切换播放设备失败 ({})",
+            last_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ))
     }
 
     pub async fn create_playlist(
@@ -4118,11 +4189,18 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
         .and_then(|n| n.as_str())
         .unwrap_or_default()
         .to_string();
-    let cover_url = item
+    let images_arr = item
         .get("album")
         .and_then(|a| a.get("images"))
-        .and_then(|imgs| imgs.as_array())
+        .and_then(|imgs| imgs.as_array());
+    let cover_url = images_arr
         .and_then(|arr| arr.get(1).or_else(|| arr.first()))
+        .and_then(|img| img.get("url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let hd_cover_url = images_arr
+        .and_then(|arr| arr.first())
         .and_then(|img| img.get("url"))
         .and_then(|u| u.as_str())
         .unwrap_or_default()
@@ -4142,6 +4220,7 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
         album,
         album_id,
         cover_url,
+        hd_cover_url,
         duration_sec,
         is_local,
         added_at: String::new(),

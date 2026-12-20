@@ -1,5 +1,72 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.1-dev.1 歌词样式3代号同步 + 队列预载高清直出消偏移 + 渐变底边去灰 + 高清封面重取色
+
+### 做了什么
+- **内部版本锚点 `v1.0.1-dev.1`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [media.ts](src/types/media.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **歌词样式 3 代号统一**：内部类型与 CSS 类名由 `"focus"` / `.lyric-scheme-focus` 同步更新为 `"sweep"` / `.lyric-scheme-sweep`（`localStorage` 向后兼容自动迁移旧 `"focus"` / `"calm"` 存档）。
+  - **消除高清封面加载后右下→左上轻微像素偏移**：① `QueueTrackItem` 附带 `hd_cover_url`（`images[0]` 640×640，零额外请求），并在队列刷新时静默预载接下来 2 首高清图，切歌 `0ms` 直出高清绕过偏心 SMTC 缩略图；② 未命中预载时，同曲 SMTC → 预解码高清图改为 `180ms` 单蒙版轻柔对焦过渡（零阴影双闪、零跳变）。
+  - **优化底边带白字封面（如《Shots EP》）渐变区发灰**：`.poster-hero-bleed` 起始位下移至 `top: 282px`、模糊收紧至 `14px`，并叠加 `brightness(0.72) contrast(1.12) saturate(1.22)` 防止大号白色封面字把底边冲灰。
+  - **高清新封面自动重取色**：`syncSpotifyExtra` 与队列直出拿到最新 640×640 高清封面后自动后台重跑 `extractPaletteFromImage`，当 Spotify 更新专辑封面时背景与频谱自动平滑同步到新封面色板。
+- **根治切歌「新→旧→新」封面回跳 + 落地大卡片「绿框对称 + 镜像羽化延展 + Gamma 感知蒙版」（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **修复切歌夹杂一帧旧封面**：`SpotifyExtraState` 新增 `track_title` / `track_artist` 回传，`syncSpotifyExtra` 通过 `isSameTrackTitle` 校验云端返回是否属于当前曲目——拦截 Spotify 云端延迟 `300–800ms` 期间返回的上一首旧 `hd_cover_url`，彻底杜绝「新图 → 旧图 → 新图」闪跳与高清缓存污染；同步将 `DynamicIsland` 的 `settledCover` 切换升级为 `useLayoutEffect` 并在 `[350, 850, 1500, 2600]ms` 校对高清图。
+  - **落地大卡片绿框对称 Photoshop 蒙版**：外层 `.poster-hero-mask` 延展至 `366px`（顶部 `0..222px` 即 `74%` 封面完全原图保留），下半段 `274..360px` 叠接垂直镜像 + `blur(18px)` 的封面底边柔和延展层 `.poster-hero-bleed`，由外层统一 Gamma 感知蒙版以歌名上方 `y=292px`（`alpha=0.26`）为对称中轴平滑渐隐至 `y=356px`（`alpha=0`，进度条正上方），并配 `clip-path: inset(0 0 6px 0)` 杜绝底边 1px 漏线；`.poster-deck` 调为 `margin-top: -4px` 使歌名零遮挡。
+- **根除切歌封面阴影二次闪烁与残影迟滞（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 根因：① 遮罩原先挂在单张 `.poster-hero-img` 上，双层溶解时两张半透明遮罩叠加（`0.5 + 0.5×0.5 = 0.75`），溶解结束移除底图瞬间跌回 `0.50` 造成第 1 次阴影闪跳；② 紧接着同曲 SMTC → 高清图再次触发 540ms 溶解造成第 2 次阴影闪跳与明显重影残影。
+  - 修复：将遮罩迁至外层单通道 `.poster-hero-mask`（内层加 `clip-path: inset(0 0 4px 0)` 防底边 1px 漏线），双图交叉溶解全程透明度恒定、零阴影闪跳；同曲 SMTC → 高清图改为离屏 `img.decode()` 后原子静默直换（仅切不同曲目时触发溶解），并将切歌溶解收紧至与文字同步的 `260ms` 利落过渡。
+- **搜索全字段多词检索升级 + 消除切歌封面模糊转清晰抖动（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [global.css](src/styles/global.css) + [i18n/index.ts](src/i18n/index.ts)）**：
+  - **扩大搜索匹配算法**：歌单内搜索升级为跨字段多词、重音折叠（`NFKD` 去变音符，如 `Motley` 命中 `Mötley`）、去标点/无空格兼容的歌名 / 歌手名 / 专辑名联合检索，并按命中权重排序；同步更新歌单搜索框占位符为「搜索歌名、歌手、专辑...」，离线/Demo 搜索补齐专辑名检索；
+  - **消除封面模糊→清晰抖动与硬跳**：① 修复 `mediaBridge.ts` 边缘裁切对纯白/纯黑底封面（如《Lucky》）误判为信箱边并拉大到 `1.24x` 导致缩放跳动和遮罩被截断的 Bug（引入内部亮度对比与贯通保护）；② 将悬停放大拆至外层 `.poster-hero-zoom`，内层 `<img>` 取消 `transform` 补间彻底杜绝切歌抖动；③ 切歌与同曲模糊 SMTC → 640px 高清封面升级均走离屏 `img.decode()` 预解码 + `540ms` 丝滑交叉溶解，并缓存近期 160 首高清封面实现二次播放 `0ms` 直出高清。
+- **大卡片回退 v1.0.0 经典渐变 + 无缝一体抽屉材质统一 + 小卡抽屉原地向下展开（[FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **大卡片封面渐变回退 v1.0.0 稳定基线**：恢复 `.poster-hero-img` 12 段 C1 余弦平滑遮罩（`40% → 100%`）与 `.poster-deck` `margin-top: -18px`（保留新版改进后的双色棱镜/黑金取色与单侧白边检测），待实测后按需微调渐变起始高度；
+  - **消除大卡背景颗粒感并统一小卡材质算法**：保留固定 `1280×1024` 无损高分 WebGL 缓冲（杜绝放大模糊与开合闪烁），将抖动改为单通道无彩色子像素 `0.90/255` 物理像素对齐三角抖动，并将大卡背景光强统一为与小卡一致的 `0.72`；
+  - **大卡右侧抽屉无缝一体展开**：移除 `.poster-side-panel` 的 `rgba(6, 6, 10, 0.22)` 暗罩与叠加颗粒层（`background: transparent`），左右共享同一块连续完整的黑曜石流体背景，与小卡抽屉保持完全一致的浑然一体感；
+  - **小卡片抽屉原地向下延展**：更新 `computeRestRect` / `computeMagneticSnap`（传入 `smallDrawerBaseH`）并取消 `.is-anchor-vcenter` 居中偏移覆盖——展开抽屉时播放控件原地锁定、抽屉纯向下展开，仅在屏幕下方剩余空间不足时按缺口等距上移，收起时平滑归位。
+- **单侧白边裁切加固（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：补齐单侧纯白扫描边检测（`MAX_WHITE_SINGLE=3`），消除四周扫描白边。
+- **设备切换二次回弹隐患加固（[mediaBridge.ts](src/bridge/mediaBridge.ts) + [spotify_byok.rs](src-tauri/src/spotify_byok.rs)）**：
+  - 排查发现原 `600ms` 后立即调用 `loadDevices()` 存在竞态：Spotify 云端切换常需 `1–2.5s` 同步，提前轮询会把刚切过去的白点打回旧设备并触发列表闪烁；
+  - 现为设备切换加入 `3000ms` 乐观态保护窗 + 静默延迟校对（`1500ms / 3300ms`，不闪烁 loading），并在 Rust `transfer_playback` 对 `502/503/504` 休眠唤醒瞬时错误增加 1 次 `450ms` 自动重试。
+- **设备无缝续播 + 设备图标/白点状态指示（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 修复 `transfer_playback` 硬编码 `"play": false` 导致桌面 ↔ 手机切换必然暂停的 Bug：透传 `play` 并在本地 SMTC 不可见远端播放态时向 Spotify 云端核实 `is_playing`，实现双向无缝续播；
+  - 启动静默预拉设备列表，活跃设备生效时在切换设备按钮下方显示同款白色微点，切至手机时按钮自动切换为手机简标（`Smartphone`），桌面设备保持 `MonitorSpeaker`。
+- **根治大卡 1px 遮罩回绕红线 + 压缩封面底部羽化区保留完整封面信息（[global.css](src/styles/global.css)）**：
+  - 根因：CSS `mask-repeat` 默认值为 `repeat`，在 DPI/缩放小数像素下 Chromium 将遮罩底部最后 1px 回绕至 `0%`（`alpha=1`），在歌名正上方打出 1px 原图红线；现显式锁死 `mask-repeat: no-repeat; mask-size: 100% 98%;` 彻底根除；
+  - 将渐变起始位从 `38%` 大幅下压至 `76% → 98%` 紧致底边羽化（保留封面 `0%~76%` 100% 原始清晰细节），同时将 `.poster-deck` `margin-top` 收回 `-6px` 避免歌名压线。
+- **修复大卡封面底边 1px 像素线/杂点 + 歌词样式 3 改为自上而下实时进度扫光（[global.css](src/styles/global.css)）**：
+  - `.poster-hero-mask` 的 12 段渐变在 `94%` 提前归零（保留 `18px` 纯透明安全缓冲带）并加 `isolation: isolate; transform: translateZ(0);`，彻底消除切歌溶解或鼠标悬停缩放时 Chromium GPU 遮罩边缘采样漏出的 1px 像素线与杂点；
+  - 歌词样式 3（扫光）改为 `180deg` 自上而下实时进度扫光（`background-size: 100% 235%`），多行折行长歌词按自然阅读顺序先扫第一行再扫第二行，不再两行同时横扫。
+- **全三套歌词统一居中排版 + 样式 3 升级为「扫光 / Sweep」横向实时进度扫亮（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 样式 1（流光 · 竖向聚光灯同步上滑）、样式 2（涟漪 · 逐行错峰波浪）、样式 3（扫光 · 实时随播放进度从左到右横向白光扫亮）全部默认居中对称排版，全部保留完整可滚动列表、零残影、零模糊色块，三者视觉差异鲜明。
+- **彻底修复大卡封面底部渐变断层 + 补齐 `<12%` 分支黑底双色棱镜取色（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 在 `.poster-hero` 内新增常驻未缩放容器 `.poster-hero-mask` 承载 12 段平滑 `mask-image`（修复之前静止态无 `.cover-dissolve-box` 导致遮罩失效的 Bug），任意封面缩放倍率下底边均在 `y=300px` 精确无缝归零；
+  - 同步在 `<12%` 低彩度分支 `Pass 1` 补齐多峰值棱镜检测与面积优先权重（《Discovery》实测 `chrom=11~12.5%` 命中此分支），卡片底色锚定面积更大的冷峻蓝银黑曜石，频谱自动呈现左暖琥珀 → 右电光蓝紫双色棱镜渐变。
+- **歌词时间轴微调按钮重构：双键就地累加 + 380ms 无闪烁交叉溶解（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - 移除冗余的中间 `.offset-val` 第三按钮，固定保留 `-0.5` / `+0.5` 两键（`min-width: 34px` + `tabular-nums`，彻底消除左右跳动）；
+  - 重复点击同侧按钮在原按钮上以 `.toFixed(1)` 就地累加（`-0.5 → -1.0 → -1.5` 或 `+0.5 → +1.0 → +1.5`）并高亮激活态，点击对侧按钮反向抵消 `±0.5`；数字切换与激活态变亮统一采用 `380ms` S 曲线 `AnimatePresence mode="sync"` 同格重叠交叉溶解，零闪烁。
+- **歌词引擎升级：LRCLIB 并发多源时间轴共识校准（[lyrics.rs](src-tauri/src/lyrics.rs)）**：
+  - 根因：LRCLIB `/api/get` 只返回单条精确专辑名记录，对于《Dragostea din tei》（O-Zone, `DiscO-Zone`, `3:34`）命中了一条用户误传的漂移版本（`id=1018328`，整体抢拍 `3.7–4.7s`），而同曲其余 4 条 `214s` 记录及网易云时间轴完全一致（误差 `±0.15s`）。
+  - 修复：`query_lrclib` 改为并发同时拉取 `/api/get` 与 `/api/search`（0 额外延迟），经拉丁重音归一化锚点比对后，以「跨记录时间轴共识（中位差 `<= 1.2s`）+ 时长贴合 + 专辑相似度 + 行粒度 + 尾行越界/截断惩罚」综合打分选优；同步将磁盘缓存键升至 `v2|` 自动淘汰旧漂移缓存，并补齐单测 `test_consensus_rejects_drifted_exact_get`。
+- **托盘菜单原生右键交互支持（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx)）**：
+  - 在 `.tray-menu-card` 增加 `onContextMenu` 委托：右键点击菜单内任意选项（显示浮岛、重置位置、仅 Spotify、液态涟漪、语言切换、连接/断开 Spotify 二次确认、退出）均与左键一致立即生效；右键点击菜单空白处不误关，右键点击菜单外遮罩正常收起。
+- **修复启动后默认不显示播放队列、点击播放才拉起的问题（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因：① 启动时 Windows SMTC 先上报暂停态曲目把 `hasLiveSessionRef` 置为 `true`，随后冷启动期间 Spotify 云端 `/v1/me/player/queue` 尚未激活返回 `[]`，触发 `refreshQueue` 误将本地缓存队列清空并回写 `localStorage`；② 启动仅在 `~50ms` 时拉取过一次队列（早于 Spotify 延迟 650ms 唤醒完成），未做短周期自动重拉。
+  - 修复：暂停/休眠态收到空队列时不再清空既有缓存队列（`saveCachedSession` 亦保护不回写空数组）；仅在活跃播放中真正播到队尾时清空；启动连上 BYOK 后自动在 `0ms / 1.6s / 4.2s` 静默探测云端队列（命中即止），同时在 `togglePlay` 恢复播放时触发队列自动刷新，补齐 `isWaitingPlaceholder` 多语言占位符判断。
+- **消除胶囊态封面灰边与小卡片封面底部空隙（[global.css](src/styles/global.css)）**：
+  - 移除 `.compact-cover-wrap::after` 与 `.compact-side-cover-wrap::after` 残留的 `1px` 白色内描边阴影（在黑底封面上会显出明显灰圈，且与无描边视觉体系冲突）；
+  - 为 `.cover-dissolve-box` 补齐 `display: block; border-radius: inherit;`，消除 `<span>` 行内基线在 `<button>` 容器底部的空隙，同时为封面容器统一暗底 `#0a0a0e`；
+  - 将大卡片的 `scale(var(--cover-fit-scale))` 满出血修边同步覆盖到 `.compact-cover` / `.expanded-cover`（保底 `1.06x`）以及列表/网格缩略图 `.queue-cover`（`1.04x`）/ `.release-cover`（`1.03x`），彻底裁除所有封面在任意缩放与 DPI 下的 1–3px 边缘扫描白线与亚像素缝隙。
+- **随机播放与重复播放状态永久持久化、绝不自动重置（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因：① 启动首帧 Windows SMTC 早于 `byok_status` 到达，且 Spotify 桌面端在 SMTC 中恒上报 `shuffle=false` / `repeat=off`，导致新进程一启动立刻覆盖按钮状态；② `managedShuffleRef` 仅存内存、重启清零，遇到 `uris` 批播或 Spotify 204 空闲态时会被远端默认值冲掉。
+  - 修复：新增独立 `localStorage` 持久化键 `cymic_playback_modes_v1`，每次切换即时落盘并在启动时优先恢复；SMTC 帧、`syncSpotifyExtra` 以及远端空闲/批播拒绝回包均不再覆盖或回滚用户设定；新进程首次检测到活跃播放时自动向 Spotify 静默对齐用户的随机/重复设定，专辑点播同步透传 `shuffle`。
+- **修复黑金封面（如《The Heist》）误判为黑白灰的问题（[mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因：黑底金属金细字经 64×64 采样与黑底抗锯齿混合后，饱和度落在 `0.28–0.33`、亮度偏低（`~0.14`），被原先单一高饱和门槛（`s >= 0.34` 且 `meanSat >= 0.40`）全部过滤，误落入纯黑白兜底。
+  - 修复：在低彩度占比分支（`<12%`）新增 **Pass 2 黑底单色相金属点缀识别**——当近黑像素 `>= 50%`、中饱和点缀（`s >= 0.22`）面积 `>= 1.2%` 且单色相聚拢纯度 `>= 52%`（《The Heist》实测纯度 `87.2%`）时精准命中，并对暗底抗锯齿压缩的金属色度做克制还原（`#bcad58` → `#8e823e` → `#524c29` 拉丝古金色系）；纯黑白照片与胶片噪点因色相分散且饱和度 `< 0.22` 仍保持纯黑白。
+
+### 当前状态
+- `npm run build` 0 报错通过，待用户本地复测效果。
+
+---
+
 ## 2026-12-20 — v1.0.0 正式版里程碑发布
 
 ### 做了什么
