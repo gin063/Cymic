@@ -34,6 +34,79 @@ interface TrayMenuCardProps {
 const CARD_WIDTH = 224;
 const EDGE_PAD = 10;
 
+function hexToHsl(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  if (full.length !== 6) return null;
+  const n = Number.parseInt(full, 16);
+  if (Number.isNaN(n)) return null;
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return [0, 0, l];
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hp = (((h % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (hp < 1) [r1, g1, b1] = [c, x, 0];
+  else if (hp < 2) [r1, g1, b1] = [x, c, 0];
+  else if (hp < 3) [r1, g1, b1] = [0, c, x];
+  else if (hp < 4) [r1, g1, b1] = [0, x, c];
+  else if (hp < 5) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  const m = l - c / 2;
+  const toHex = (v: number) =>
+    Math.round(Math.max(0, Math.min(1, v + m)) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r1)}${toHex(g1)}${toHex(b1)}`;
+}
+
+/** Boosts saturation & luminance from the active cover palette so the support CTA reads clearly on #0c0c10. */
+function buildVividSupportAccent(palette: [string, string, string]): string {
+  const parsed = palette
+    .map((c) => hexToHsl(c))
+    .filter((v): v is [number, number, number] => v !== null);
+  if (parsed.length === 0) return "#d8dde8";
+
+  // Prefer primary palette[0] when chromatic; otherwise pick the most vivid cover accent
+  let best = parsed[0];
+  if (best[1] < 0.14) {
+    for (const cand of parsed) {
+      if (cand[1] > best[1]) best = cand;
+    }
+  }
+  const [h, s, l] = best;
+  if (s < 0.08) {
+    // Pure B&W artwork: crisp luminous silver-white tint
+    return "#d8dde8";
+  }
+  const vividS = Math.min(0.94, Math.max(0.7, s * 1.42 + 0.16));
+  const vividL = Math.min(0.66, Math.max(0.54, l * 0.52 + 0.34));
+  return hslToHex(h, vividS, vividL);
+}
+
 function LiquidRippleIcon({ size = 13.5 }: { size?: number }) {
   // Pure circular concentric ripple: solid center dot + 2 evenly spaced dashed rings
   // Exact invariant radial gap = 3.275 units between center dot -> inner ring -> outer ring
@@ -143,6 +216,7 @@ export function TrayMenuCard({
   const top = Math.max(EDGE_PAD, Math.min(vh - cardHeight - EDGE_PAD, rawTop));
 
   const accent = palette[0] || "#c4c9d6";
+  const supportAccent = buildVividSupportAccent(palette);
 
   return (
     <AnimatePresence>
@@ -171,6 +245,7 @@ export function TrayMenuCard({
                 width: CARD_WIDTH,
                 transformOrigin: nearBottom ? "bottom right" : "top right",
                 "--tray-accent": accent,
+                "--tray-support-accent": supportAccent,
               } as React.CSSProperties
             }
             initial={{ opacity: 0, scale: 0.93, y: nearBottom ? 10 : -10 }}

@@ -3806,31 +3806,41 @@ img {
 
 .tray-support-item {
   background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--tray-accent, #c4c9d6) 9%, transparent) 0%,
-    transparent 78%
+    95deg,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 32%, transparent) 0%,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 15%, transparent) 64%,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 7%, transparent) 100%
   );
-  color: rgba(255, 255, 255, 0.86);
+  color: rgba(255, 255, 255, 0.94);
 }
 
 .tray-support-item:hover {
   background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--tray-accent, #c4c9d6) 17%, rgba(255, 255, 255, 0.04)) 0%,
-    rgba(255, 255, 255, 0.075) 100%
+    95deg,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 46%, rgba(255, 255, 255, 0.05)) 0%,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 24%, rgba(255, 255, 255, 0.03)) 66%,
+    rgba(255, 255, 255, 0.09) 100%
   );
   color: #ffffff;
 }
 
+.tray-support-item .tray-item-left svg {
+  color: color-mix(in srgb, var(--tray-support-accent, #ffffff) 62%, #ffffff);
+}
+
+.tray-support-item:hover .tray-item-left svg {
+  color: #ffffff;
+}
+
 .tray-support-item .tray-support-ext {
-  color: rgba(255, 255, 255, 0.34);
+  color: rgba(255, 255, 255, 0.44);
   opacity: 0;
   transform: translate(-2px, 1px);
   transition: opacity 150ms ease, transform 150ms ease, color 150ms ease;
 }
 
 .tray-support-item:hover .tray-support-ext {
-  color: rgba(255, 255, 255, 0.68);
+  color: rgba(255, 255, 255, 0.78);
   opacity: 1;
   transform: translate(0, 0);
 }
@@ -3848,6 +3858,8 @@ img {
 .tray-cross-dissolve {
   display: inline-grid;
   align-items: center;
+  justify-items: start;
+  text-align: left;
 }
 
 .tray-cross-layer {

@@ -1,5 +1,17 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.2-dev.4 增强托盘「请作者喝杯咖啡」封面主色饱和/亮度 & 修复「断开 Spotify」左对齐偏移
+
+### 做了什么
+- **内部版本锚点 `v1.0.2-dev.4`（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css)）**：
+  - 新增 `buildVividSupportAccent(palette)`：基于当前封面色板提取高饱和主色并提亮（饱和度提升至 `0.70~0.94`、明度定在 `0.54~0.66`，纯黑白封面自动给高对比银白微光 `#d8dde8`），并将 `.tray-support-item` 默认渐变强度提升至 `32% → 15% → 7%`（悬浮 `46%`），咖啡图标同步染上封面提亮色，确保暗色封面下依然清晰醒目。
+  - 顺手修复截图中 `.tray-cross-dissolve` 缺省居中导致的「断开 Spotify」文案右偏约 14px 问题（补充 `justify-items: start; text-align: left;`），所有托盘行文案恢复像素级左对齐。
+
+### 验证
+- `npm run build` 通过（0 TypeScript / Vite 错误）。
+
+---
+
 ## 2026-12-21 — v1.0.2-dev.3 托盘菜单新增「请作者喝杯咖啡 / Buy Me a Coffee」入口
 
 ### 做了什么
