@@ -1,5 +1,18 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.2-dev.1 加固随机/重复模式回传 Spotify Desktop 可靠性 & 定向 `device_id` 缓解 `track → off` 音频闪断
+
+### 做了什么
+- **内部版本锚点 `v1.0.2-dev.1`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - **Rust 侧显式绑定活跃 `device_id` + 失败自动重试与落盘日志**：新增 `active_device_id` 内存缓存（在 `get_extra_state` / `get_devices` / `transfer_playback` 时零额外请求自动刷新）；`set_shuffle` 与 `set_repeat` 统一走 `send_player_mode_put`，显式附带 `&device_id={id}` 定向送达目标设备（减少 Connect 全设备广播重同步干扰），遇 `401` 自动刷新 token、遇 `404/502/503/504` 自动重查活跃设备重试 1 次，真实失败状态码与错误信息写入 `cymic_error.log`。
+  - **前端 140ms 合并防抖 + 单飞串行队列 + 900ms 写后闭环核验**：`toggleShuffle` / `cycleRepeat` 保持 0ms 乐观 UI 切换，底层通过 140ms 合并防抖与单飞串行队列（`flushShuffleSync` / `flushRepeatSync`）彻底消除快速连点并发乱序覆盖；写入后 900ms 静默核对一次云端 `repeat_mode` / `shuffle`，若 Connect 丢包未生效则自动静默补发 1 次；并将重复切换后的队列刷新间隔放宽至 `850ms`，避开桌面端退出单曲循环时的缓冲重建窗口。
+
+### 验证
+- `npm run build` 通过（0 TypeScript / Vite 错误）。
+- `cargo test --lib` 通过（3 passed, 0 failed）。
+
+---
+
 ## 2026-12-20 — v1.0.1 正式发版（全量版本号同步 `1.0.1`，整合 `v1.0.1-dev.1 ~ dev.5`）
 
 ### 做了什么

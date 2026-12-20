@@ -1549,6 +1549,14 @@ export function useMediaBridge(): MediaBridgeApi {
   const lastVolumeSentAtRef = useRef<number>(0);
   const queueReloadTimersRef = useRef<number[]>([]);
   const extraSyncTimersRef = useRef<number[]>([]);
+  const shuffleCoalesceTimerRef = useRef<number | null>(null);
+  const repeatCoalesceTimerRef = useRef<number | null>(null);
+  const shuffleInFlightRef = useRef<boolean>(false);
+  const repeatInFlightRef = useRef<boolean>(false);
+  const pendingShuffleRef = useRef<boolean | null>(null);
+  const pendingRepeatRef = useRef<RepeatMode | null>(null);
+  const modeVerifyTimerRef = useRef<number | null>(null);
+  const pendingVerifyKindsRef = useRef<Set<"shuffle" | "repeat">>(new Set());
   const playlistCacheRef = useRef<Map<string, PlaylistDetail>>(new Map());
   const queuePlaylistFetchedRef = useRef<Set<string>>(new Set());
   const playlistLoadSeqRef = useRef<number>(0);
@@ -2226,6 +2234,15 @@ export function useMediaBridge(): MediaBridgeApi {
       for (const id of extraSyncTimersRef.current) {
         window.clearTimeout(id);
       }
+      if (shuffleCoalesceTimerRef.current !== null) {
+        window.clearTimeout(shuffleCoalesceTimerRef.current);
+      }
+      if (repeatCoalesceTimerRef.current !== null) {
+        window.clearTimeout(repeatCoalesceTimerRef.current);
+      }
+      if (modeVerifyTimerRef.current !== null) {
+        window.clearTimeout(modeVerifyTimerRef.current);
+      }
     };
   }, [
     isTauri,
@@ -2696,49 +2713,156 @@ export function useMediaBridge(): MediaBridgeApi {
     }
   }, [isTauri, invokeTauri, showToast]);
 
+  // Post-write verification: confirms Spotify Desktop actually applied the latest Shuffle/Repeat
+  // state ~900ms after the PUT completes; if Connect dropped the packet, silently re-sends once.
+  const scheduleModeVerify = useCallback(
+    (verifyKind: "shuffle" | "repeat") => {
+      if (!isTauri || !byokRef.current.connected) return;
+      pendingVerifyKindsRef.current.add(verifyKind);
+      if (modeVerifyTimerRef.current !== null) {
+        window.clearTimeout(modeVerifyTimerRef.current);
+      }
+      modeVerifyTimerRef.current = window.setTimeout(() => {
+        modeVerifyTimerRef.current = null;
+        const kinds = new Set(pendingVerifyKindsRef.current);
+        pendingVerifyKindsRef.current.clear();
+        void syncSpotifyExtra().then((extra) => {
+          if (!extra || !extra.track_id) return;
+          if (
+            kinds.has("repeat") &&
+            !repeatInFlightRef.current &&
+            pendingRepeatRef.current === null
+          ) {
+            const desiredRepeat = mediaRef.current.repeatMode;
+            if (normalizeRepeat(extra.repeat_mode) !== desiredRepeat) {
+              void invokeTauri<RustControlReply>("media_set_repeat", { mode: desiredRepeat }).catch(
+                () => {}
+              );
+            }
+          }
+          if (
+            kinds.has("shuffle") &&
+            !shuffleInFlightRef.current &&
+            pendingShuffleRef.current === null
+          ) {
+            const desiredShuffle = mediaRef.current.shuffle;
+            // Skip shuffle re-push on managed `uris` batches (no context_uri) where Spotify locks shuffle_state=false
+            if (extra.context_uri && extra.shuffle !== desiredShuffle) {
+              void invokeTauri<RustControlReply>("media_set_shuffle", {
+                active: desiredShuffle,
+              }).catch(() => {});
+            }
+          }
+        });
+      }, 900);
+    },
+    [isTauri, invokeTauri, syncSpotifyExtra]
+  );
+
+  // Single-flight serialized Shuffle writer (coalesces rapid clicks, prevents out-of-order PUT overwrites)
+  const flushShuffleSync = useCallback(async () => {
+    if (shuffleInFlightRef.current) return;
+    shuffleInFlightRef.current = true;
+    let lastApplied = false;
+    try {
+      while (pendingShuffleRef.current !== null) {
+        const target = pendingShuffleRef.current;
+        pendingShuffleRef.current = null;
+        try {
+          const res = await invokeTauri<RustControlReply>("media_set_shuffle", { active: target });
+          lastApplied = Boolean(res?.applied);
+        } catch {
+          lastApplied = false;
+        }
+      }
+    } finally {
+      shuffleInFlightRef.current = false;
+    }
+    if (byokRef.current.connected) {
+      if (lastApplied) {
+        // Spotify updates its server-side queue asynchronously after shuffle toggle
+        scheduleQueueAutoRefresh([480, 1200]);
+      }
+      scheduleModeVerify("shuffle");
+    }
+  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify]);
+
+  // Single-flight serialized Repeat writer (coalesces rapid clicks, prevents out-of-order PUT overwrites)
+  const flushRepeatSync = useCallback(async () => {
+    if (repeatInFlightRef.current) return;
+    repeatInFlightRef.current = true;
+    let lastApplied = false;
+    try {
+      while (pendingRepeatRef.current !== null) {
+        const target = pendingRepeatRef.current;
+        pendingRepeatRef.current = null;
+        try {
+          const res = await invokeTauri<RustControlReply>("media_set_repeat", { mode: target });
+          lastApplied = Boolean(res?.applied);
+        } catch {
+          lastApplied = false;
+        }
+      }
+    } finally {
+      repeatInFlightRef.current = false;
+    }
+    if (byokRef.current.connected) {
+      if (lastApplied) {
+        // Gentle 850ms spacing avoids colliding with Desktop's repeat-track -> off queue re-sync
+        scheduleQueueAutoRefresh([850]);
+      }
+      scheduleModeVerify("repeat");
+    }
+  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify]);
+
   // Persistent Shuffle toggle: remembers user's preference permanently across restarts & playback states
   const toggleShuffle = useCallback(() => {
     const nextShuffle = !mediaRef.current.shuffle;
-    modeGuardUntilRef.current = performance.now() + 2200;
+    modeGuardUntilRef.current = performance.now() + 2600;
     managedShuffleRef.current = nextShuffle;
     savePlaybackModes(nextShuffle, mediaRef.current.repeatMode);
     setMedia((prev) => ({ ...prev, shuffle: nextShuffle }));
 
     if (!isTauri) return;
 
-    void invokeTauri<RustControlReply>("media_set_shuffle", { active: nextShuffle })
-      .then((res) => {
-        if (res?.applied && byokRef.current.connected) {
-          // Spotify updates its server-side queue asynchronously after shuffle toggle
-          scheduleQueueAutoRefresh([420, 1100]);
-        }
-      })
-      .catch(() => {
-        // Preserve user's saved preference even when Spotify is idle / on a managed `uris` batch
-      });
-  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh]);
+    if (modeVerifyTimerRef.current !== null) {
+      window.clearTimeout(modeVerifyTimerRef.current);
+      modeVerifyTimerRef.current = null;
+    }
+    pendingShuffleRef.current = nextShuffle;
+    if (shuffleCoalesceTimerRef.current !== null) {
+      window.clearTimeout(shuffleCoalesceTimerRef.current);
+    }
+    shuffleCoalesceTimerRef.current = window.setTimeout(() => {
+      shuffleCoalesceTimerRef.current = null;
+      void flushShuffleSync();
+    }, 140);
+  }, [isTauri, flushShuffleSync]);
 
   // Persistent Repeat toggle: remembers user's preference permanently across restarts & playback states
   const cycleRepeat = useCallback(() => {
     const order: RepeatMode[] = ["off", "context", "track"];
     const prevMode = mediaRef.current.repeatMode;
     const nextMode = order[(order.indexOf(prevMode) + 1) % order.length];
-    modeGuardUntilRef.current = performance.now() + 2200;
+    modeGuardUntilRef.current = performance.now() + 2600;
     savePlaybackModes(mediaRef.current.shuffle, nextMode);
     setMedia((prev) => ({ ...prev, repeatMode: nextMode }));
 
     if (!isTauri) return;
 
-    void invokeTauri<RustControlReply>("media_set_repeat", { mode: nextMode })
-      .then((res) => {
-        if (res?.applied && byokRef.current.connected) {
-          scheduleQueueAutoRefresh([450]);
-        }
-      })
-      .catch(() => {
-        // Preserve user's saved preference even when Spotify is currently idle
-      });
-  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh]);
+    if (modeVerifyTimerRef.current !== null) {
+      window.clearTimeout(modeVerifyTimerRef.current);
+      modeVerifyTimerRef.current = null;
+    }
+    pendingRepeatRef.current = nextMode;
+    if (repeatCoalesceTimerRef.current !== null) {
+      window.clearTimeout(repeatCoalesceTimerRef.current);
+    }
+    repeatCoalesceTimerRef.current = window.setTimeout(() => {
+      repeatCoalesceTimerRef.current = null;
+      void flushRepeatSync();
+    }, 140);
+  }, [isTauri, flushRepeatSync]);
 
   const toggleLike = useCallback(() => {
     if (!isTauri) {

@@ -234,6 +234,9 @@ pub struct SpotifyByokClient {
     /// Per-bucket Spotify Web API 429 cooldown deadlines ("playlists" | "liked" | "catalog" | "player")
     /// so a rate limit on one endpoint bucket never blocks unrelated endpoints like Liked Songs.
     rate_limits: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Opportunistically cached active Spotify Connect device ID (updated from /me/player, /devices, transfer).
+    /// Passed on player mode PUTs (shuffle/repeat) to target the exact device without Connect broadcast ambiguity.
+    active_device_id: Arc<Mutex<Option<String>>>,
 }
 
 fn build_spotify_http(accept_lang: &str) -> reqwest::Client {
@@ -322,6 +325,7 @@ impl SpotifyByokClient {
             cached_user_id: Arc::new(Mutex::new(None)),
             embed_track_cache: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            active_device_id: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -700,51 +704,96 @@ impl SpotifyByokClient {
         !guard.refresh_token.is_empty() || !guard.access_token.is_empty()
     }
 
+    async fn send_player_mode_put(
+        &self,
+        scope: &str,
+        base_url: &str,
+        err_label: &str,
+    ) -> Result<(), String> {
+        let mut token = self.valid_access_token().await?;
+        let mut target_dev = self.active_device_id.lock().await.clone();
+        let mut refreshed_on_401 = false;
+        let mut retried_device = false;
+
+        for attempt in 0..3 {
+            let url = match target_dev.as_deref().filter(|s| !s.is_empty()) {
+                Some(dev_id) => format!("{}&device_id={}", base_url, urlencoding::encode(dev_id)),
+                None => base_url.to_string(),
+            };
+            let resp = self
+                .client()
+                .put(&url)
+                .bearer_auth(&token)
+                .header("Content-Length", "0")
+                .send()
+                .await
+                .map_err(|e| {
+                    self.log_error(scope, &format!("url={} network_err={}", base_url, e));
+                    e.to_string()
+                })?;
+
+            let status = resp.status();
+            let code = status.as_u16();
+            if status.is_success() || code == 204 {
+                return Ok(());
+            }
+            if code == 401 && !refreshed_on_401 {
+                refreshed_on_401 = true;
+                self.log_error(scope, &format!("url={} status=401 -> force token refresh", base_url));
+                token = self.force_refresh_access_token().await?;
+                continue;
+            }
+            if matches!(code, 404 | 502 | 503 | 504) && !retried_device && attempt < 2 {
+                retried_device = true;
+                self.log_error(
+                    scope,
+                    &format!("url={} status={} -> refresh device_id and retry", base_url, status),
+                );
+                if matches!(code, 502 | 503 | 504) {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                }
+                let fresh = self.pick_best_device_id().await;
+                {
+                    let mut guard = self.active_device_id.lock().await;
+                    *guard = fresh.clone();
+                }
+                // If cached device_id failed with 404 and fresh matches or is None, fall back to bare endpoint
+                target_dev = if fresh == target_dev { None } else { fresh };
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let detail = extract_spotify_error_msg(&body);
+            self.log_error(
+                scope,
+                &format!("url={} status={} msg={}", base_url, status, detail),
+            );
+            return Err(format!("{} ({})", err_label, status));
+        }
+
+        Err(format!("{} (重试后仍未生效)", err_label))
+    }
+
     pub async fn set_shuffle(&self, active: bool) -> Result<(), String> {
-        let token = self.valid_access_token().await?;
-        let url = format!(
+        let base_url = format!(
             "https://api.spotify.com/v1/me/player/shuffle?state={}",
             if active { "true" } else { "false" }
         );
-        let resp = self
-            .client()
-            .put(&url)
-            .bearer_auth(token)
-            .header("Content-Length", "0")
-            .send()
+        self.send_player_mode_put("set_shuffle", &base_url, "Spotify 随机播放切换失败")
             .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() || resp.status().as_u16() == 204 {
-            Ok(())
-        } else {
-            Err(format!("Spotify 随机播放切换失败 ({})", resp.status()))
-        }
     }
 
     pub async fn set_repeat(&self, mode: &str) -> Result<(), String> {
-        let token = self.valid_access_token().await?;
         let valid_mode = match mode {
             "track" => "track",
             "context" => "context",
             _ => "off",
         };
-        let url = format!(
+        let base_url = format!(
             "https://api.spotify.com/v1/me/player/repeat?state={}",
             valid_mode
         );
-        let resp = self
-            .client()
-            .put(&url)
-            .bearer_auth(token)
-            .header("Content-Length", "0")
-            .send()
+        self.send_player_mode_put("set_repeat", &base_url, "Spotify 循环模式切换失败")
             .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() || resp.status().as_u16() == 204 {
-            Ok(())
-        } else {
-            Err(format!("Spotify 循环模式切换失败 ({})", resp.status()))
-        }
     }
 
     pub async fn get_extra_state(&self) -> Result<SpotifyExtraState, String> {
@@ -778,6 +827,15 @@ impl SpotifyByokClient {
         }
 
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(dev_id) = val
+            .get("device")
+            .and_then(|d| d.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let mut guard = self.active_device_id.lock().await;
+            *guard = Some(dev_id.to_string());
+        }
         let shuffle = val
             .get("shuffle_state")
             .and_then(|v| v.as_bool())
@@ -3044,6 +3102,10 @@ impl SpotifyByokClient {
                 });
             }
         }
+        if let Some(active) = out.iter().find(|d| d.is_active) {
+            let mut guard = self.active_device_id.lock().await;
+            *guard = Some(active.id.clone());
+        }
         Ok(out)
     }
 
@@ -3093,6 +3155,8 @@ impl SpotifyByokClient {
                 .map_err(|e| e.to_string())?;
             let status = resp.status();
             if status.is_success() || status.as_u16() == 204 {
+                let mut guard = self.active_device_id.lock().await;
+                *guard = Some(device_id);
                 return Ok(());
             }
             last_status = Some(status);
