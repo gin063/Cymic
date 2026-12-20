@@ -217,7 +217,7 @@ img {
 
 /* Vertical anchoring across all 9 dock positions (eliminates 166px bottom smear & 68px side vertical drift!) */
 .island-shell.is-anchor-bottom .island-content > .island-compact,
-.island-shell.is-anchor-bottom .island-content > .island-expanded,
+.island-shell.is-anchor-bottom .island-content > .island-expanded:not(.has-drawer),
 .island-shell.is-anchor-bottom .island-content > .poster-shell-row {
   top: auto;
   bottom: 0;
@@ -237,6 +237,14 @@ img {
   top: 0;
   height: 100%;
   margin-top: 0;
+}
+
+/* Lock Small Card + Drawer to fixed 468px top-anchored layout (mirrors Big Card's fixed 328px side panel):
+   eliminates per-frame Flexbox & SmoothScrollArea reflow during bottom-docked upward expand/collapse! */
+.island-shell .island-content > .island-expanded.has-drawer {
+  top: 0;
+  bottom: auto;
+  height: 468px;
 }
 
 /* =========================================================
@@ -543,6 +551,8 @@ img {
 
 .poster-shell-row.is-dock-right {
   flex-direction: row-reverse;
+  left: auto;
+  right: 0;
 }
 
 .island-compact-side .mini-spectrum {

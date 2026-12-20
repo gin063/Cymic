@@ -1,5 +1,14 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.1-dev.2 大卡未吸附原地左右展开抽屉 + 根治底吸附小卡抽屉掉帧重排
+
+### 做了什么
+- **内部版本锚点 `v1.0.1-dev.2`（[DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [global.css](src/styles/global.css)）**：
+  - **大卡片未吸附态主卡原地不动、抽屉自适应向右或向左展开**：新增 `resolvePosterUnfoldLeft` 并把 `computeRestRect` / `computeMagneticSnap` 中写死的 `150` 升级为随缩放联动计算的 `posterBaseW`——右侧空间够时主卡纹丝不动、抽屉向右展开；右侧不够且左侧空间够时主卡纹丝不动、抽屉自动切为向左展开（`lockRightEdge` 同步锁死未吸附左展时的右边缘，杜绝主卡位移）；两侧都不够时仅挪动最小缺口。
+  - **确认并根治底吸附小卡抽屉展开掉帧**：原 `.island-expanded` 使用动态 `height: 100%` + `.island-drawer { flex: 1 }`，在底部吸附同时向上平移 `yMV` 时，每一帧都触发全量 Flexbox 重排与 `SmoothScrollArea` `ResizeObserver` 抖动（且缩放非 100% 时 `bottom: 0` 会先裁掉顶部控件）。现与大卡定宽 `328px` 侧栏保持同一架构，将 `.island-expanded.has-drawer` 锁为固定 `height: 468px; top: 0; bottom: auto;`，展开/收起全程零重排，由外壳纯裁剪平滑揭开。
+
+---
+
 ## 2026-12-20 — v1.0.1-dev.1 歌词样式3代号同步 + 队列预载高清直出消偏移 + 渐变底边去灰 + 高清封面重取色
 
 ### 做了什么

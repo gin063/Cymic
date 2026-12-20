@@ -372,6 +372,36 @@ function applyRubberBand(val: number, min: number, max: number, maxOvershoot = 3
   return val;
 }
 
+function resolvePosterUnfoldLeft(
+  dock: DockPositionState,
+  viewW: number,
+  posterBaseW: number,
+  posterDrawerW: number
+): boolean {
+  if (
+    dock.dockEdge === "right" ||
+    dock.dockEdge === "top-right" ||
+    dock.dockEdge === "bottom-right"
+  ) {
+    return true;
+  }
+  if (
+    dock.dockEdge === "left" ||
+    dock.dockEdge === "top-left" ||
+    dock.dockEdge === "bottom-left"
+  ) {
+    return false;
+  }
+  const cx = Math.max(EDGE_MARGIN, Math.min(viewW - EDGE_MARGIN, dock.cxRatio * viewW));
+  const collapsedMaxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - posterBaseW);
+  const baseLeft = Math.max(EDGE_MARGIN, Math.min(collapsedMaxLeft, cx - posterBaseW / 2));
+  const spaceRight = viewW - EDGE_MARGIN - (baseLeft + posterBaseW);
+  const spaceLeft = baseLeft - EDGE_MARGIN;
+  if (spaceRight >= posterDrawerW) return false;
+  if (spaceLeft >= posterDrawerW) return true;
+  return spaceLeft > spaceRight;
+}
+
 function computeRestRect(
   dock: DockPositionState,
   viewW: number,
@@ -380,7 +410,9 @@ function computeRestRect(
   height: number,
   isPoster: boolean,
   posterSideOpen: boolean,
-  smallDrawerBaseH = 0
+  smallDrawerBaseH = 0,
+  posterBaseW = 300,
+  posterUnfoldLeft = false
 ): { left: number; top: number } {
   const maxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - width);
   const maxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - height);
@@ -401,8 +433,13 @@ function computeRestRect(
   ) {
     left = maxLeft;
   } else if (isPoster && posterSideOpen) {
-    // Keep the 300px Poster Card anchored at its exact left edge while the 328px side panel unfolds right
-    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, cx - 150));
+    // Keep the Big Card anchored in place (respecting effectiveScale!) while the side drawer unfolds
+    // right or left; shift by the exact shortfall ONLY when the chosen side lacks space
+    const collapsedMaxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - posterBaseW);
+    const baseLeft = Math.max(EDGE_MARGIN, Math.min(collapsedMaxLeft, cx - posterBaseW / 2));
+    const drawerW = Math.max(0, width - posterBaseW);
+    const desiredLeft = posterUnfoldLeft ? baseLeft - drawerW : baseLeft;
+    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, desiredLeft));
   } else {
     left = Math.max(EDGE_MARGIN, Math.min(maxLeft, cx - width / 2));
   }
@@ -442,7 +479,9 @@ function computeMagneticSnap(
   viewH: number,
   snapRadius: number,
   isPosterSideOpen = false,
-  smallDrawerBaseH = 0
+  smallDrawerBaseH = 0,
+  posterBaseW = 300,
+  posterUnfoldLeft = false
 ): DockPositionState {
   const minLeft = EDGE_MARGIN;
   const maxLeft = Math.max(minLeft, viewW - EDGE_MARGIN - width);
@@ -500,14 +539,17 @@ function computeMagneticSnap(
     }
   }
 
-  // When Big Poster + Side Panel (628px) is open on top/bottom/free, anchor cx to the
-  // 300px Poster Card's center (`finalLeft + 150`) so top/bottom snap NEVER shifts +164px right!
+  // When Big Poster + Side Panel is open, anchor cx to the Poster Card's exact center
+  // (accounting for effectiveScale & left/right unfold direction) so closing never shifts the main card!
   const isRightAligned =
     dockEdge === "right" || dockEdge === "top-right" || dockEdge === "bottom-right";
   const isBottomAligned =
     dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right";
-  const anchorCenterX =
-    isPosterSideOpen && !isRightAligned ? finalLeft + 150 : finalLeft + width / 2;
+  const anchorCenterX = isPosterSideOpen
+    ? posterUnfoldLeft || isRightAligned
+      ? finalLeft + width - posterBaseW / 2
+      : finalLeft + posterBaseW / 2
+    : finalLeft + width / 2;
   const anchorCenterY =
     smallDrawerBaseH > 0 && !isBottomAligned
       ? finalTop + smallDrawerBaseH / 2
@@ -2207,6 +2249,15 @@ export function DynamicIsland({
   }, [baseDims, effectiveScale]);
 
   const smallDrawerBaseH = drawerOpen ? Math.round(214 * effectiveScale) : 0;
+  const posterBaseW = Math.round(300 * effectiveScale);
+  const posterDrawerW = Math.round(328 * effectiveScale);
+  const posterUnfoldLeft = useMemo(
+    () =>
+      isTauri
+        ? resolvePosterUnfoldLeft(dockPos, viewSize.w, posterBaseW, posterDrawerW)
+        : false,
+    [isTauri, dockPos, viewSize.w, posterBaseW, posterDrawerW]
+  );
 
   const restRect = useMemo(
     () =>
@@ -2218,7 +2269,9 @@ export function DynamicIsland({
         dims.height,
         isPoster,
         posterSideOpen,
-        smallDrawerBaseH
+        smallDrawerBaseH,
+        posterBaseW,
+        posterUnfoldLeft
       ),
     [
       dockPos,
@@ -2229,6 +2282,8 @@ export function DynamicIsland({
       isPoster,
       posterSideOpen,
       smallDrawerBaseH,
+      posterBaseW,
+      posterUnfoldLeft,
     ]
   );
 
@@ -2300,15 +2355,17 @@ export function DynamicIsland({
     const activeSpring = useRebound ? REBOUND_SPRING : SPRING_TRANSITION;
     const anims: Array<{ stop: () => void }> = [];
 
-    const rightAnchorX = viewSize.w - EDGE_MARGIN;
+    const rightAnchorX =
+      isPoster && posterUnfoldLeft ? restRect.left + dims.width : viewSize.w - EDGE_MARGIN;
     const bottomAnchorY = viewSize.h - EDGE_MARGIN;
 
     // Exact sub-pixel right-edge lock: couple `x(t) = rightAnchorX - w(t)` on every animation frame
+    // Covers BOTH right-docked cards AND free-floating Big Cards unfolding their drawer to the left!
     const lockRightEdge =
       isTauri &&
-      isRightDocked &&
+      (isRightDocked || (isPoster && posterUnfoldLeft)) &&
       !useRebound &&
-      Math.abs(xMV.get() + wMV.get() - rightAnchorX) <= 3;
+      Math.abs(xMV.get() + wMV.get() - rightAnchorX) <= 4;
 
     // Exact sub-pixel bottom-edge lock: couple `y(t) = bottomAnchorY - h(t)` on every animation frame
     const lockBottomEdge =
@@ -2355,6 +2412,8 @@ export function DynamicIsland({
     isTauri,
     isRightDocked,
     isBottomDocked,
+    isPoster,
+    posterUnfoldLeft,
     viewSize.w,
     viewSize.h,
     restRect.left,
@@ -2750,7 +2809,9 @@ export function DynamicIsland({
         viewSize.h,
         effectiveMode === "compact" ? 68 : 56,
         posterSideOpen,
-        smallDrawerBaseH
+        smallDrawerBaseH,
+        posterBaseW,
+        posterUnfoldLeft
       );
 
       // Trigger lush ~460ms GPU magnetic rebound spring right back to the 10px margin!
@@ -5824,7 +5885,7 @@ export function DynamicIsland({
           {isPoster && (
             <motion.div
               key="poster-layout"
-              className={`poster-shell-row ${isRightDocked ? "is-dock-right" : ""}`}
+              className={`poster-shell-row ${posterUnfoldLeft ? "is-dock-right" : ""}`}
               style={
                 uiScale !== 1
                   ? ({
@@ -6118,7 +6179,7 @@ export function DynamicIsland({
                 uiScale !== 1
                   ? ({
                       width: baseDims.width,
-                      height: baseDims.height,
+                      height: keepDrawerLayout ? 468 : baseDims.height,
                       zoom: uiScale,
                     } as MotionStyle)
                   : undefined
