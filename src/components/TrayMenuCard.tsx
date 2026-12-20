@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 declare const __APP_VERSION__: string;
-import { ArrowUpRight, Coffee, Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Coffee, Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
 
 export interface TrayMenuState {
@@ -27,7 +27,7 @@ interface TrayMenuCardProps {
   onSelectLocale: (pref: LocalePref) => void;
   onConnectSpotify: () => void;
   onDisconnectByok: () => void;
-  onOpenSupport: () => void;
+  onOpenSupport: (channel: "kofi" | "afdian") => void;
   onQuit: () => void;
 }
 
@@ -170,11 +170,13 @@ export function TrayMenuCard({
   const localePref = useLocalePref();
   const openedAtRef = useRef(0);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [supportExpanded, setSupportExpanded] = useState(false);
   const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!menu.open) {
       setConfirmDisconnect(false);
+      setSupportExpanded(false);
       if (confirmTimerRef.current !== null) {
         window.clearTimeout(confirmTimerRef.current);
         confirmTimerRef.current = null;
@@ -202,18 +204,17 @@ export function TrayMenuCard({
     };
   }, [menu.open, onClose]);
 
-  const cardHeight = 358;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
   const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
 
-  // Anchor smoothly above/near the system tray icon, strictly clamped within work area
+  // Anchor smoothly above/near the system tray icon; bottom-anchor when near taskbar so expanding
+  // the dual support channel drawer grows upward smoothly with zero vertical jump or clipping
   const nearBottom = menu.y > vh * 0.55 || menu.y <= 0;
   const anchorX = menu.x > 0 ? menu.x - CARD_WIDTH + 22 : vw - CARD_WIDTH - EDGE_PAD;
   const left = Math.max(EDGE_PAD, Math.min(vw - CARD_WIDTH - EDGE_PAD, anchorX));
-  const rawTop = nearBottom
-    ? (menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD) - cardHeight
-    : Math.max(EDGE_PAD, menu.y + 8);
-  const top = Math.max(EDGE_PAD, Math.min(vh - cardHeight - EDGE_PAD, rawTop));
+  const anchorBottomY = menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD;
+  const bottom = Math.max(EDGE_PAD, vh - anchorBottomY);
+  const top = Math.max(EDGE_PAD, Math.min(vh - 430 - EDGE_PAD, menu.y + 8));
 
   const accent = palette[0] || "#c4c9d6";
   const supportAccent = buildVividSupportAccent(palette);
@@ -241,7 +242,8 @@ export function TrayMenuCard({
             style={
               {
                 left,
-                top,
+                top: nearBottom ? undefined : top,
+                bottom: nearBottom ? bottom : undefined,
                 width: CARD_WIDTH,
                 transformOrigin: nearBottom ? "bottom right" : "top right",
                 "--tray-accent": accent,
@@ -448,19 +450,59 @@ export function TrayMenuCard({
 
               <button
                 type="button"
-                className="tray-menu-item tray-support-item"
+                className={`tray-menu-item tray-support-item ${supportExpanded ? "is-open" : ""}`}
                 role="menuitem"
-                onClick={() => {
-                  onOpenSupport();
-                  onClose();
-                }}
+                aria-expanded={supportExpanded}
+                onClick={() => setSupportExpanded((v) => !v)}
               >
                 <span className="tray-item-left">
                   <Coffee size={13.5} strokeWidth={2.05} />
                   <span>{t("trayBuyCoffee", locale)}</span>
                 </span>
-                <ArrowUpRight size={11.5} strokeWidth={2} className="tray-support-ext" aria-hidden="true" />
+                <ChevronDown
+                  size={12}
+                  strokeWidth={2.1}
+                  className={`tray-support-chevron ${supportExpanded ? "is-open" : ""}`}
+                  aria-hidden="true"
+                />
               </button>
+
+              <div className={`tray-support-drawer ${supportExpanded ? "is-open" : ""}`}>
+                <div className="tray-support-drawer-inner">
+                  <button
+                    type="button"
+                    className="tray-menu-item tray-support-subitem"
+                    role="menuitem"
+                    tabIndex={supportExpanded ? 0 : -1}
+                    onClick={() => {
+                      onOpenSupport("kofi");
+                      onClose();
+                    }}
+                  >
+                    <span className="tray-support-sub-name">{t("traySupportKofi", locale)}</span>
+                    <span className="tray-support-sub-right">
+                      <span className="tray-support-sub-hint">{t("traySupportKofiHint", locale)}</span>
+                      <ArrowUpRight size={11} strokeWidth={2} className="tray-support-ext" aria-hidden="true" />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tray-menu-item tray-support-subitem"
+                    role="menuitem"
+                    tabIndex={supportExpanded ? 0 : -1}
+                    onClick={() => {
+                      onOpenSupport("afdian");
+                      onClose();
+                    }}
+                  >
+                    <span className="tray-support-sub-name">{t("traySupportAfdian", locale)}</span>
+                    <span className="tray-support-sub-right">
+                      <span className="tray-support-sub-hint">{t("traySupportAfdianHint", locale)}</span>
+                      <ArrowUpRight size={11} strokeWidth={2} className="tray-support-ext" aria-hidden="true" />
+                    </span>
+                  </button>
+                </div>
+              </div>
 
               <div className="tray-menu-divider" />
 

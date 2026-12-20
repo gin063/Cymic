@@ -1448,7 +1448,16 @@ export function useMediaBridge(): MediaBridgeApi {
   const lastTrackChangedAtRef = useRef<number>(0);
   const recentTracksRef = useRef(recentTracks);
   recentTracksRef.current = recentTracks;
-  const [byokStatus, setByokStatus] = useState<ByokStatus>(DEFAULT_BYOK);
+  const [byokStatus, setByokStatus] = useState<ByokStatus>(() => {
+    if (
+      !isTauri &&
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("connected") === "1"
+    ) {
+      return { ...DEFAULT_BYOK, connected: true, client_id: "demo-preview" };
+    }
+    return DEFAULT_BYOK;
+  });
   const [byokConnecting, setByokConnecting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 

@@ -1,5 +1,17 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.2-dev.5 托盘双渠道赞赏展开（Ko-fi + 爱发电）& GitHub README 4 张高清渲染图画廊
+
+### 做了什么
+- **内部版本锚点 `v1.0.2-dev.5`（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css) + [App.tsx](src/App.tsx) + [i18n/index.ts](src/i18n/index.ts) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [README.md](README.md) + `docs/showcase/*.png`）**：
+  - **托盘双渠道自选（方案 A）**：点击「请作者喝杯咖啡 / Buy Me a Coffee」后原地平滑向上展开 2 项独立支付渠道——**`Ko-fi`（PayPal）** 指向 `https://ko-fi.com/gin063`、**`爱发电 / Afdian`（微信 / 支付宝）** 指向 `https://afdian.com/a/gin063`；托盘靠底态改为底部锚定，展开时向下零裁切、零位置跳动。
+  - **GitHub 主页高清渲染画廊**：基于真实编译版前端 WebGL2 与定制安装器页面在 2× Retina 下实拍合成 4 张无版权风险高清展示图（`docs/showcase/01-hero.png` 四态总览、`02-spectrums.png` 三套频谱、`03-lyrics-queue.png` 歌词与队列抽屉、`04-tray-installer.png` 定制托盘与安装器），写入 `README.md` 并补充「支持作者」双渠道入口。
+
+### 验证
+- `npm run build`、`cargo test --lib` 与 4 张渲染图逐张视觉复检均通过。
+
+---
+
 ## 2026-12-21 — v1.0.2-dev.4 增强托盘「请作者喝杯咖啡」封面主色饱和/亮度 & 修复「断开 Spotify」左对齐偏移
 
 ### 做了什么

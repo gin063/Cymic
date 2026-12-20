@@ -718,8 +718,12 @@ fn tray_action_set_locale(app: tauri::AppHandle, state: State<'_, AppState>, pre
 }
 
 #[tauri::command]
-fn tray_action_open_support() -> Result<(), String> {
-    open::that("https://ko-fi.com/gin063").map_err(|e| e.to_string())
+fn tray_action_open_support(channel: Option<String>) -> Result<(), String> {
+    let url = match channel.as_deref() {
+        Some("afdian") => "https://afdian.com/a/gin063",
+        _ => "https://ko-fi.com/gin063",
+    };
+    open::that(url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

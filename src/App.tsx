@@ -187,15 +187,22 @@ export function App() {
     [bridge.isTauri]
   );
 
-  const handleTrayOpenSupport = useCallback(() => {
-    if (bridge.isTauri) {
-      void import("@tauri-apps/api/core").then(({ invoke }) =>
-        invoke("tray_action_open_support").catch(() => {})
-      );
-      return;
-    }
-    window.open("https://ko-fi.com/gin063", "_blank", "noopener,noreferrer");
-  }, [bridge.isTauri]);
+  const handleTrayOpenSupport = useCallback(
+    (channel: "kofi" | "afdian") => {
+      if (bridge.isTauri) {
+        void import("@tauri-apps/api/core").then(({ invoke }) =>
+          invoke("tray_action_open_support", { channel }).catch(() => {})
+        );
+        return;
+      }
+      const url =
+        channel === "afdian"
+          ? "https://afdian.com/a/gin063"
+          : "https://ko-fi.com/gin063";
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+    [bridge.isTauri]
+  );
 
   const handleTrayQuit = useCallback(() => {
     if (!bridge.isTauri) return;
@@ -326,6 +333,10 @@ export function App() {
     );
   }
 
+  const previewTrayOpen =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("tray") === "1";
+
   return (
     <PreviewStage
       backdrop={backdrop}
@@ -338,6 +349,31 @@ export function App() {
       onSelectTrack={bridge.selectDemoTrack}
     >
       {islandNode}
+      {previewTrayOpen && (
+        <TrayMenuCard
+          menu={{
+            open: true,
+            x: 420,
+            y: 520,
+            islandVisible: true,
+            spotifyOnly: true,
+          }}
+          palette={bridge.media.palette}
+          isPlaying={bridge.media.isPlaying}
+          liquidEnabled={true}
+          byokConnected={true}
+          onClose={() => {}}
+          onToggleIsland={() => {}}
+          onResetPosition={() => {}}
+          onToggleSpotifyOnly={() => {}}
+          onToggleLiquid={() => {}}
+          onSelectLocale={() => {}}
+          onConnectSpotify={() => {}}
+          onDisconnectByok={() => {}}
+          onOpenSupport={handleTrayOpenSupport}
+          onQuit={() => {}}
+        />
+      )}
     </PreviewStage>
   );
 }

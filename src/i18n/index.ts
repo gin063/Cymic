@@ -137,6 +137,10 @@ const DICT = {
     trayDisconnectSpotify: "断开 Spotify",
     trayConfirmDisconnect: "再次点击确认断开",
     trayBuyCoffee: "请作者喝杯咖啡",
+    traySupportKofi: "Ko-fi",
+    traySupportKofiHint: "PayPal",
+    traySupportAfdian: "爱发电",
+    traySupportAfdianHint: "微信 / 支付宝",
     trayQuit: "退出",
   },
   en: {
@@ -245,6 +249,10 @@ const DICT = {
     trayDisconnectSpotify: "Disconnect Spotify",
     trayConfirmDisconnect: "Click again to confirm",
     trayBuyCoffee: "Buy Me a Coffee",
+    traySupportKofi: "Ko-fi",
+    traySupportKofiHint: "PayPal",
+    traySupportAfdian: "Afdian",
+    traySupportAfdianHint: "WeChat / Alipay",
     trayQuit: "Quit",
   },
 } as const;
