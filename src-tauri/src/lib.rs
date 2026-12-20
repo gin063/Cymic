@@ -718,6 +718,11 @@ fn tray_action_set_locale(app: tauri::AppHandle, state: State<'_, AppState>, pre
 }
 
 #[tauri::command]
+fn tray_action_open_support() -> Result<(), String> {
+    open::that("https://ko-fi.com/gin063").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn tray_action_quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -1134,6 +1139,7 @@ pub fn run() {
             tray_action_reset_position,
             tray_action_toggle_spotify_only,
             tray_action_set_locale,
+            tray_action_open_support,
             tray_action_quit,
         ])
         .run(tauri::generate_context!())

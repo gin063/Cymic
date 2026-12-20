@@ -187,6 +187,16 @@ export function App() {
     [bridge.isTauri]
   );
 
+  const handleTrayOpenSupport = useCallback(() => {
+    if (bridge.isTauri) {
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("tray_action_open_support").catch(() => {})
+      );
+      return;
+    }
+    window.open("https://ko-fi.com/gin063", "_blank", "noopener,noreferrer");
+  }, [bridge.isTauri]);
+
   const handleTrayQuit = useCallback(() => {
     if (!bridge.isTauri) return;
     void import("@tauri-apps/api/core").then(({ invoke }) =>
@@ -309,6 +319,7 @@ export function App() {
           onSelectLocale={handleTraySelectLocale}
           onConnectSpotify={handleTrayConnectSpotify}
           onDisconnectByok={bridge.disconnectByok}
+          onOpenSupport={handleTrayOpenSupport}
           onQuit={handleTrayQuit}
         />
       </div>

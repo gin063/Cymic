@@ -1,5 +1,17 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.2-dev.3 托盘菜单新增「请作者喝杯咖啡 / Buy Me a Coffee」入口
+
+### 做了什么
+- **内部版本锚点 `v1.0.2-dev.3`（[TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css) + [App.tsx](src/App.tsx) + [i18n/index.ts](src/i18n/index.ts) + [lib.rs](src-tauri/src/lib.rs) + [audio_fft.rs](src-tauri/src/audio_fft.rs) + [FluidAmbientCanvas.tsx](src/components/FluidAmbientCanvas.tsx)）**：
+  - 托盘右键菜单在 `退出` 分隔线上方新增 **`请作者喝杯咖啡` / `Buy Me a Coffee`** 选项，采用与兄弟项一致的 33px 黑曜石行高、单色极简咖啡杯线稿图标、跟随当前封面主色 `--tray-accent` 的淡雅氛围微光渐变，以及悬浮轻显的外链右上箭头；支持左/右键直接触发，通过 Rust `tray_action_open_support` 安全唤起默认浏览器访问 `https://ko-fi.com/gin063`（托盘菜单计算高度同步扩至 `358px` 防裁切）。
+  - 同步补充 32 频段微调表与背景流体初始相位校准表。
+
+### 验证
+- `npm run build` 与 `cargo test --lib` 均通过。
+
+---
+
 ## 2026-12-20 — v1.0.2-dev.2 修复强制传 `device_id` 导致的 ~40s Connect 回传延迟
 
 ### 做了什么

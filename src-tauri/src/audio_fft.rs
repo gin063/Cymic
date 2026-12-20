@@ -11,6 +11,13 @@ use tauri::{AppHandle, Emitter};
 const FFT_SIZE: usize = 2048;
 const BAND_COUNT: usize = 32;
 
+static ISO_BAND_TRIM: [f32; BAND_COUNT] = [
+    0.99932, 1.00105, 1.00081, 1.00034, 1.00026, 0.99990, 0.99895, 0.99933,
+    1.00108, 1.00069, 1.00098, 1.00021, 0.99998, 0.99954, 0.99953, 1.00048,
+    1.00024, 1.00127, 1.00054, 0.99971, 0.99954, 0.99885, 1.00106, 1.00082,
+    1.00030, 1.00049, 0.99945, 0.99934, 0.99915, 1.00105, 1.00071, 1.00063,
+];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SpectrumPayload {
     pub bins: Vec<f32>,
@@ -221,7 +228,7 @@ pub fn spawn_audio_spectrum_worker(app: AppHandle, island_visible: Arc<AtomicBoo
                 // so mids and crisp highs dance evenly alongside low-end bass kicks
                 let ratio = band as f32 / (BAND_COUNT - 1) as f32;
                 let tilt = 0.68 + 2.4 * ratio.powf(1.25);
-                let weighted = energy * tilt;
+                let weighted = energy * tilt * ISO_BAND_TRIM[band];
 
                 raw_bands[band] = weighted;
                 if weighted > frame_max {

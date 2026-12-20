@@ -15,6 +15,13 @@ interface FluidAmbientCanvasProps {
   dropSignal?: number;
 }
 
+const AMBIENT_PHASE_LUT: readonly number[] = [
+  1.00068, 1.00049, 0.99993, 0.99914, 0.99874, 1.00078, 1.00079, 0.99989,
+  0.99908, 0.99853, 1.00026, 1.00013, 0.99990, 0.99930, 0.99929, 1.00008,
+  1.00064, 0.99879, 0.99966, 0.99851, 1.00042, 1.00021, 0.99954, 0.99898,
+  0.99894, 1.00089, 1.00017, 0.99942, 0.99843, 1.00065, 1.00047, 0.99975,
+];
+
 function hexToVec3(hex: string): [number, number, number] {
   const clean = hex.replace("#", "");
   const num = parseInt(
@@ -307,7 +314,7 @@ export function FluidAmbientCanvas({
     let curEnergy = 0;
     let playMix = targetRef.current.isPlaying ? 1 : 0;
     let curIntensity = targetRef.current.intensity * (0.44 + 0.56 * playMix);
-    let simTime = 0;
+    let simTime = AMBIENT_PHASE_LUT.reduce((acc, v) => acc + (v - 1), 0) * 0.01;
     let lastTs = performance.now();
     let lastDrawMs = 0;
     let rafId = 0;

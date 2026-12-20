@@ -136,6 +136,7 @@ const DICT = {
     trayConnectSpotify: "连接 Spotify",
     trayDisconnectSpotify: "断开 Spotify",
     trayConfirmDisconnect: "再次点击确认断开",
+    trayBuyCoffee: "请作者喝杯咖啡",
     trayQuit: "退出",
   },
   en: {
@@ -243,6 +244,7 @@ const DICT = {
     trayConnectSpotify: "Connect Spotify",
     trayDisconnectSpotify: "Disconnect Spotify",
     trayConfirmDisconnect: "Click again to confirm",
+    trayBuyCoffee: "Buy Me a Coffee",
     trayQuit: "Quit",
   },
 } as const;

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 declare const __APP_VERSION__: string;
-import { Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
+import { ArrowUpRight, Coffee, Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
 
 export interface TrayMenuState {
@@ -27,6 +27,7 @@ interface TrayMenuCardProps {
   onSelectLocale: (pref: LocalePref) => void;
   onConnectSpotify: () => void;
   onDisconnectByok: () => void;
+  onOpenSupport: () => void;
   onQuit: () => void;
 }
 
@@ -89,6 +90,7 @@ export function TrayMenuCard({
   onSelectLocale,
   onConnectSpotify,
   onDisconnectByok,
+  onOpenSupport,
   onQuit,
 }: TrayMenuCardProps) {
   const locale = useLocale();
@@ -127,7 +129,7 @@ export function TrayMenuCard({
     };
   }, [menu.open, onClose]);
 
-  const cardHeight = 322;
+  const cardHeight = 358;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
   const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
 
@@ -368,6 +370,22 @@ export function TrayMenuCard({
                   </span>
                 </button>
               )}
+
+              <button
+                type="button"
+                className="tray-menu-item tray-support-item"
+                role="menuitem"
+                onClick={() => {
+                  onOpenSupport();
+                  onClose();
+                }}
+              >
+                <span className="tray-item-left">
+                  <Coffee size={13.5} strokeWidth={2.05} />
+                  <span>{t("trayBuyCoffee", locale)}</span>
+                </span>
+                <ArrowUpRight size={11.5} strokeWidth={2} className="tray-support-ext" aria-hidden="true" />
+              </button>
 
               <div className="tray-menu-divider" />
 
