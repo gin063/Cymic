@@ -1381,11 +1381,13 @@ function useLinearFlipList(
 const QueueTrackList = memo(function QueueTrackList({
   items,
   activeMenuUri,
+  localTag,
   onPlayTrack,
   onOpenMenu,
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   activeMenuUri: string | null;
+  localTag: string;
   onPlayTrack: (idx: number) => void;
   onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
@@ -1397,6 +1399,7 @@ const QueueTrackList = memo(function QueueTrackList({
     <div ref={listRef} className="queue-list-inner">
       {items.map(({ key, item }, idx) => {
         const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+        const canDirectPlay = !item.is_local || idx === 0;
         return (
           <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
             <div className="queue-cover-wrap">
@@ -1405,21 +1408,32 @@ const QueueTrackList = memo(function QueueTrackList({
               ) : (
                 <div className="queue-cover queue-cover-empty" />
               )}
-              <button
-                type="button"
-                className="queue-cover-play"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPlayTrack(idx);
-                }}
-                aria-label={`播放 ${item.title}`}
-              >
-                <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-              </button>
+              {canDirectPlay && (
+                <button
+                  type="button"
+                  className="queue-cover-play"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlayTrack(idx);
+                  }}
+                  aria-label={`播放 ${item.title}`}
+                >
+                  <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                </button>
+              )}
             </div>
             <div className="queue-meta">
               <ListGlideText className="queue-title">{item.title}</ListGlideText>
-              <ListGlideText className="queue-artist">{item.artist}</ListGlideText>
+              <ListGlideText className="queue-artist">
+                {item.is_local ? (
+                  <>
+                    <span className="local-track-tag">{localTag}</span>
+                    {item.artist}
+                  </>
+                ) : (
+                  item.artist
+                )}
+              </ListGlideText>
             </div>
             {!item.is_local && trUri && (
               <button
@@ -4278,6 +4292,7 @@ export function DynamicIsland({
               <QueueTrackList
                 items={keyedQueue}
                 activeMenuUri={trackMenu && !trackMenu.playlistId ? trackMenu.trackUri : null}
+                localTag={t("localTag", locale)}
                 onPlayTrack={onPlayQueueTrack}
                 onOpenMenu={stableOpenTrackMenu}
               />

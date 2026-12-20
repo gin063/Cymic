@@ -1279,6 +1279,136 @@ function isSameTrackTitle(aTitle: string, aArtist: string, bTitle: string, bArti
   return aa === ab || aa.includes(ab) || ab.includes(aa);
 }
 
+/**
+ * Sequential-mode local track recovery for Queue:
+ * Spotify's `/v1/me/player/queue` strips all `spotify:local:` entries.
+ * When playing sequentially (`!shuffle`) inside a playlist whose tracks we have cached,
+ * splice local tracks back in ONLY where adjacent cloud tracks in the queue straddle
+ * exclusively local tracks in the playlist (supports both ascending & descending order).
+ */
+function interleavePlaylistLocalTracks(
+  queue: QueueTrackItem[],
+  cur: { trackId?: string; trackUri?: string; title: string; artist: string; shuffle: boolean },
+  playlistTracks: QueueTrackItem[]
+): QueueTrackItem[] {
+  if (cur.shuffle || queue.length === 0 || playlistTracks.length === 0) return queue;
+  if (!playlistTracks.some((t) => t.is_local)) return queue;
+
+  const findIndices = (
+    id: string | undefined,
+    uri: string | undefined,
+    title: string,
+    artist: string
+  ): number[] => {
+    const out: number[] = [];
+    for (let i = 0; i < playlistTracks.length; i++) {
+      const p = playlistTracks[i];
+      if (
+        (uri && p.uri && p.uri === uri) ||
+        (id && p.id && p.id === id) ||
+        isSameTrackTitle(title, artist, p.title, p.artist)
+      ) {
+        out.push(i);
+      }
+    }
+    return out;
+  };
+
+  const findPureLocalGap = (
+    fromIndices: number[],
+    toIndices: number[],
+    preferredDir: number
+  ): { items: QueueTrackItem[]; dir: number } | null => {
+    let best: { items: QueueTrackItem[]; dir: number; score: number } | null = null;
+    for (const a of fromIndices) {
+      for (const b of toIndices) {
+        const diff = b - a;
+        const absDiff = Math.abs(diff);
+        if (absDiff < 2 || absDiff > 9) continue; // 1..8 local tracks strictly between a and b
+        const dir = diff > 0 ? 1 : -1;
+        let allLocal = true;
+        const locals: QueueTrackItem[] = [];
+        for (let k = a + dir; k !== b; k += dir) {
+          const entry = playlistTracks[k];
+          if (!entry?.is_local) {
+            allLocal = false;
+            break;
+          }
+          locals.push(entry);
+        }
+        if (!allLocal || locals.length === 0) continue;
+        const dirBonus = preferredDir === 0 || preferredDir === dir ? 0 : 100;
+        const score = dirBonus + locals.length;
+        if (!best || score < best.score) {
+          best = { items: locals, dir, score };
+        }
+      }
+    }
+    return best ? { items: best.items, dir: best.dir } : null;
+  };
+
+  const queueIndices = queue.map((q) => findIndices(q.id, q.uri, q.title, q.artist));
+
+  // Infer sequential playback direction (+1 or -1) from adjacent cloud items in the queue
+  let dirVotes = 0;
+  for (let i = 0; i < queueIndices.length - 1; i++) {
+    const aList = queueIndices[i];
+    const bList = queueIndices[i + 1];
+    if (aList.length === 0 || bList.length === 0) continue;
+    let bestDiff = 0;
+    let bestAbs = 999;
+    for (const a of aList) {
+      for (const b of bList) {
+        const d = b - a;
+        const ad = Math.abs(d);
+        if (ad >= 1 && ad <= 9 && ad < bestAbs) {
+          bestAbs = ad;
+          bestDiff = d;
+        }
+      }
+    }
+    if (bestDiff > 0) dirVotes += 1;
+    else if (bestDiff < 0) dirVotes -= 1;
+  }
+  const preferredDir = dirVotes > 0 ? 1 : dirVotes < 0 ? -1 : 0;
+
+  const result: QueueTrackItem[] = [];
+  const alreadyPresent = (cand: QueueTrackItem) =>
+    queue.some(
+      (q) =>
+        (cand.uri && q.uri && q.uri === cand.uri) ||
+        isSameTrackTitle(cand.title, cand.artist, q.title, q.artist)
+    );
+
+  // 1. Check local tracks sitting right between currently playing track and queue[0]
+  if (!isWaitingPlaceholder(cur.title) && queueIndices[0].length > 0) {
+    const curIndices = findIndices(cur.trackId, cur.trackUri, cur.title, cur.artist);
+    if (curIndices.length > 0) {
+      const leadGap = findPureLocalGap(curIndices, queueIndices[0], preferredDir);
+      if (leadGap) {
+        for (const loc of leadGap.items) {
+          if (!alreadyPresent(loc)) result.push(loc);
+        }
+      }
+    }
+  }
+
+  // 2. Check local tracks sitting between each adjacent pair in the cloud queue
+  for (let i = 0; i < queue.length; i++) {
+    result.push(queue[i]);
+    if (i + 1 < queue.length && queueIndices[i].length > 0 && queueIndices[i + 1].length > 0) {
+      const midGap = findPureLocalGap(queueIndices[i], queueIndices[i + 1], preferredDir);
+      if (midGap) {
+        for (const loc of midGap.items) {
+          if (!alreadyPresent(loc)) result.push(loc);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
 export function useMediaBridge(): MediaBridgeApi {
   const isTauri = isTauriRuntime();
   const initialCacheRef = useRef<CachedSessionSnapshot | null | undefined>(undefined);
@@ -1420,6 +1550,7 @@ export function useMediaBridge(): MediaBridgeApi {
   const queueReloadTimersRef = useRef<number[]>([]);
   const extraSyncTimersRef = useRef<number[]>([]);
   const playlistCacheRef = useRef<Map<string, PlaylistDetail>>(new Map());
+  const queuePlaylistFetchedRef = useRef<Set<string>>(new Set());
   const playlistLoadSeqRef = useRef<number>(0);
   const playlistsInFlightRef = useRef(false);
   const playlistsLastFetchRef = useRef(0);
@@ -1695,6 +1826,39 @@ export function useMediaBridge(): MediaBridgeApi {
               if (!cpMatchesCurrent && !cpIsStalePrev && !alreadyHead) {
                 cleaned = [cp, ...cleaned];
               }
+            }
+          }
+
+          // In sequential playback (shuffle OFF), interleave any local tracks omitted by Spotify Cloud
+          // from the active playlist's cached track order (zero false insertions, 1 lazy fetch max per playlist).
+          if (
+            cleaned.length > 0 &&
+            !cur.shuffle &&
+            cur.contextUri?.startsWith("spotify:playlist:") &&
+            !cur.contextUri.startsWith("spotify:playlist:37i9d")
+          ) {
+            const plId = cur.contextUri.slice("spotify:playlist:".length);
+            const cachedPl = lruGet(playlistCacheRef.current, plId);
+            if (cachedPl && cachedPl.tracks.length > 0) {
+              cleaned = interleavePlaylistLocalTracks(cleaned, cur, cachedPl.tracks);
+            } else if (!queuePlaylistFetchedRef.current.has(plId)) {
+              queuePlaylistFetchedRef.current.add(plId);
+              void invokeTauri<PlaylistDetail>("spotify_get_playlist_detail", {
+                playlistId: plId,
+              })
+                .then((detail) => {
+                  if (!detail || detail.tracks.length === 0) return;
+                  lruSet(playlistCacheRef.current, plId, detail, 12);
+                  const liveCur = mediaRef.current;
+                  if (
+                    !liveCur.shuffle &&
+                    liveCur.contextUri === `spotify:playlist:${plId}` &&
+                    queueRef.current.length > 0
+                  ) {
+                    setQueue((prevQ) => interleavePlaylistLocalTracks(prevQ, liveCur, detail.tracks));
+                  }
+                })
+                .catch(() => {});
             }
           }
 
@@ -2615,8 +2779,50 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
 
+      // Local files cannot be started via Spotify Web API `PUT /play`:
+      // - At queue index 0: trigger native SMTC `media_next` (1-hop skip cleanly plays the local track!)
+      // - At queue index > 0: preserve read-only status and notify user clearly
+      if (target.is_local || (target.uri && target.uri.startsWith("spotify:local:"))) {
+        if (index === 0) {
+          skipGuardRef.current = {
+            oldTitle: mediaRef.current.title,
+            targetTitle: target.title,
+            untilMs: performance.now() + 1600,
+          };
+          setQueue(list.slice(1));
+          clockAnchorRef.current = {
+            posSec: 0,
+            capturedAtMs: performance.now(),
+            isPlaying: true,
+          };
+          setMedia((prev) => ({
+            ...prev,
+            title: target.title,
+            artist: target.artist,
+            album: target.album,
+            coverUrl: target.cover_url || prev.coverUrl,
+            hdCoverUrl: undefined,
+            positionSec: 0,
+            durationSec: Math.max(1, target.duration_sec || prev.durationSec),
+            isPlaying: true,
+          }));
+          void invokeTauri("media_next")
+            .then(() => {
+              scheduleQueueAutoRefresh([550, 1400]);
+            })
+            .catch(() => {
+              skipGuardRef.current.untilMs = 0;
+              void refreshQueue(true);
+            });
+          return;
+        }
+        showToast("本地曲目请在 Spotify 中播放");
+        return;
+      }
+
       const uris = list
         .slice(index)
+        .filter((item) => !item.is_local && !(item.uri && item.uri.startsWith("spotify:local:")))
         .map((item) => item.uri || (item.id ? `spotify:track:${item.id}` : ""))
         .filter(Boolean);
 
