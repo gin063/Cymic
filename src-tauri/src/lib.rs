@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -956,29 +955,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-fn setup_global_shortcuts(app: &tauri::App) {
-    let play_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-    let next_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::ArrowRight);
-    let prev_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::ArrowLeft);
-
-    let gs = app.global_shortcut();
-    let _ = gs.on_shortcut(play_sc, |app, _sc, ev| {
-        if ev.state == ShortcutState::Pressed {
-            let _ = app.state::<AppState>().smtc.toggle_play();
-        }
-    });
-    let _ = gs.on_shortcut(next_sc, |app, _sc, ev| {
-        if ev.state == ShortcutState::Pressed {
-            let _ = app.state::<AppState>().smtc.next_track();
-        }
-    });
-    let _ = gs.on_shortcut(prev_sc, |app, _sc, ev| {
-        if ev.state == ShortcutState::Pressed {
-            let _ = app.state::<AppState>().smtc.prev_track();
-        }
-    });
-}
-
 /// Prevents Windows 11 Task Scheduler from demoting this always-on-top unfocused overlay
 /// into Efficiency Mode (EcoQoS), which otherwise causes periodic multi-second stutters.
 #[cfg(target_os = "windows")]
@@ -1009,7 +985,6 @@ pub fn run() {
     disable_windows_ecoqos();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -1093,7 +1068,6 @@ pub fn run() {
             }
 
             let _ = setup_tray(app);
-            setup_global_shortcuts(app);
 
             // Delay background Spotify warm-launch by 650ms so Pulse Island's own window
             // renders first without competing for cold-start CPU & disk I/O.

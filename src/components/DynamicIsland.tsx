@@ -1847,6 +1847,104 @@ export function DynamicIsland({
     return () => window.clearTimeout(id);
   }, [catalogSearchOpen, catalogSearchQuery, onSearchCatalog, onClearSearch]);
 
+  // Window-scoped Spotify-parity keyboard shortcuts (active ONLY while Cymic window has focus;
+  // automatically bypassed while typing in any input/textarea so text editing is never interrupted)
+  const shortcutCtxRef = useRef({
+    volume: media.volume,
+    onTogglePlay,
+    onNext,
+    onPrev,
+    onVolumeChange,
+    onToggleMute,
+    onToggleShuffle,
+    onCycleRepeat,
+  });
+  shortcutCtxRef.current = {
+    volume: media.volume,
+    onTogglePlay,
+    onNext,
+    onPrev,
+    onVolumeChange,
+    onToggleMute,
+    onToggleShuffle,
+    onCycleRepeat,
+  };
+
+  useEffect(() => {
+    const isEditableTarget = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented || e.altKey || e.metaKey) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+
+      const ctx = shortcutCtxRef.current;
+
+      // Space: Play / Pause
+      if (!e.ctrlKey && !e.shiftKey && (e.code === "Space" || e.key === " ")) {
+        e.preventDefault();
+        if (!e.repeat) ctx.onTogglePlay();
+        return;
+      }
+
+      if (!e.ctrlKey) return;
+
+      // Ctrl + Shift + ArrowDown: Toggle Mute (Spotify Desktop parity)
+      if (e.shiftKey && e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!e.repeat) ctx.onToggleMute();
+        return;
+      }
+
+      if (e.shiftKey) return;
+
+      // Ctrl + ArrowRight / ArrowLeft: Next / Previous Track
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (!e.repeat) ctx.onNext();
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (!e.repeat) ctx.onPrev();
+        return;
+      }
+
+      // Ctrl + ArrowUp / ArrowDown: Volume +5% / -5% (supports smooth hold-to-repeat)
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const nextVol = Math.min(1, Math.round((ctx.volume + 0.05) * 100) / 100);
+        ctx.onVolumeChange(nextVol);
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextVol = Math.max(0, Math.round((ctx.volume - 0.05) * 100) / 100);
+        ctx.onVolumeChange(nextVol);
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      // Ctrl + S: Toggle Shuffle
+      if (lower === "s") {
+        e.preventDefault();
+        if (!e.repeat) ctx.onToggleShuffle();
+        return;
+      }
+      // Ctrl + R: Cycle Repeat (F5 remains available for WebView reload)
+      if (lower === "r") {
+        e.preventDefault();
+        if (!e.repeat) ctx.onCycleRepeat();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // Close floating track/shortcut menus on panel/mode switches or Escape key
   useEffect(() => {
     setTrackMenu(null);

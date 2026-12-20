@@ -1,5 +1,14 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.1-dev.3 移除系统全局劫持热键 + 新增窗口级 Spotify 同款全套快捷键
+
+### 做了什么
+- **内部版本锚点 `v1.0.1-dev.3`（[lib.rs](src-tauri/src/lib.rs) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx) + [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)）**：
+  - 移除 `lib.rs` 中通过 `RegisterHotKey` 注册的 3 个系统级全局快捷键（`Ctrl+Shift+Space / ← / →`），彻底消除对其他软件按词选字、输入法及全屏游戏的按键劫持。
+  - 在 `DynamicIsland.tsx` 新增仅在 Cymic 窗口激活且非输入框打字态时生效的 Spotify 同款全套快捷键：`Space`（播放/暂停）、`Ctrl + ← / →`（上/下一首）、`Ctrl + ↑ / ↓`（音量 ±5%，支持长按连调）、`Ctrl + Shift + ↓`（静音/取消静音）、`Ctrl + S`（Shuffle 随机）、`Ctrl + R`（Repeat 重复模式）；页面刷新保留 `F5`；同步更新 [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) §5.4。
+
+---
+
 ## 2026-12-20 — v1.0.1-dev.2 大卡未吸附原地左右展开抽屉 + 根治底吸附小卡抽屉掉帧重排
 
 ### 做了什么
