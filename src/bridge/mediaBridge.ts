@@ -1314,6 +1314,8 @@ export function useMediaBridge(): MediaBridgeApi {
   const hdCoverCacheRef = useRef<Map<string, string>>(new Map());
   const lastPaletteSrcRef = useRef<string>("");
   const preloadedHdRef = useRef<Set<string>>(new Set());
+  const prevTrackMetaRef = useRef<{ title: string; artist: string } | null>(null);
+  const lastTrackChangedAtRef = useRef<number>(0);
   const recentTracksRef = useRef(recentTracks);
   recentTracksRef.current = recentTracks;
   const [byokStatus, setByokStatus] = useState<ByokStatus>(DEFAULT_BYOK);
@@ -1649,11 +1651,15 @@ export function useMediaBridge(): MediaBridgeApi {
       const showSpinner = !silent && queueRef.current.length === 0;
       if (showSpinner) setQueueLoading(true);
       try {
-        const list = await invokeTauri<QueueTrackItem[]>("spotify_get_queue");
-        if (list) {
+        const res = await invokeTauri<{
+          currently_playing: QueueTrackItem | null;
+          queue: QueueTrackItem[];
+        }>("spotify_get_queue");
+        if (res) {
           // Strip stale leading track(s) if Spotify's cloud queue hasn't popped the newly playing track yet
           const cur = mediaRef.current;
-          let cleaned = list;
+          let cleaned = Array.isArray(res.queue) ? res.queue : [];
+          let curFoundInQueueHead = false;
           if (!isWaitingPlaceholder(cur.title)) {
             let stripIdx = 0;
             while (
@@ -1663,8 +1669,33 @@ export function useMediaBridge(): MediaBridgeApi {
                 isSameTrackTitle(cur.title, cur.artist, cleaned[stripIdx].title, cleaned[stripIdx].artist))
             ) {
               stripIdx += 1;
+              curFoundInQueueHead = true;
             }
             if (stripIdx > 0) cleaned = cleaned.slice(stripIdx);
+
+            // Local-file playback fix: Spotify Cloud cannot represent `spotify:local:` tracks, so
+            // `/v1/me/player/queue` promotes the REAL next cloud track into `currently_playing` and
+            // omits it from `queue[]`. Restore it at index 0 unless it is the current track or a
+            // transient (<1.8s) stale cloud echo of the just-left track.
+            const cp = res.currently_playing;
+            if (cp && cp.title && !curFoundInQueueHead) {
+              const cpMatchesCurrent =
+                (Boolean(cur.trackId) && Boolean(cp.id) && cp.id === cur.trackId) ||
+                isSameTrackTitle(cur.title, cur.artist, cp.title, cp.artist);
+              const prev = prevTrackMetaRef.current;
+              const inCloudLagWindow = Date.now() - lastTrackChangedAtRef.current < 1800;
+              const cpIsStalePrev =
+                inCloudLagWindow &&
+                Boolean(prev?.title) &&
+                isSameTrackTitle(prev!.title, prev!.artist, cp.title, cp.artist);
+              const alreadyHead =
+                cleaned.length > 0 &&
+                ((Boolean(cp.id) && cleaned[0].id === cp.id) ||
+                  isSameTrackTitle(cp.title, cp.artist, cleaned[0].title, cleaned[0].artist));
+              if (!cpMatchesCurrent && !cpIsStalePrev && !alreadyHead) {
+                cleaned = [cp, ...cleaned];
+              }
+            }
           }
 
           // Preload upcoming 2 covers (both thumbnail + 640px HD) into WebView cache for 0ms HD switch
@@ -1826,7 +1857,8 @@ export function useMediaBridge(): MediaBridgeApi {
 
         if (trackChanged) {
           const prevMedia = mediaRef.current;
-          if (prevMedia.title && prevMedia.title !== "等待播放...") {
+          if (prevMedia.title && prevMedia.title !== "等待播放..." && prevMedia.title !== "Waiting...") {
+            prevTrackMetaRef.current = { title: prevMedia.title, artist: prevMedia.artist };
             setHistory((h) => [
               {
                 id: `${Date.now()}`,
@@ -1841,6 +1873,7 @@ export function useMediaBridge(): MediaBridgeApi {
                 .slice(0, 14),
             ]);
           }
+          lastTrackChangedAtRef.current = Date.now();
           lastTrackKeyRef.current = trackKey;
 
           // 0ms immediate queue pop + 640px HD cover reuse on ANY track advance:

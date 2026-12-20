@@ -9,7 +9,8 @@ use serde::Serialize;
 use smtc::{MediaStatePayload, SmtcController};
 use spotify_byok::{
     AlbumDetail, ArtistDetail, ByokStatus, DeviceItem, PlaylistDetail, PlaylistItem,
-    QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState, TrackSavedProbe,
+    QueueResponse, QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState,
+    TrackSavedProbe,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -350,7 +351,7 @@ async fn spotify_byok_disconnect(state: State<'_, AppState>) -> Result<ByokStatu
 }
 
 #[tauri::command]
-async fn spotify_get_queue(state: State<'_, AppState>) -> Result<Vec<QueueTrackItem>, String> {
+async fn spotify_get_queue(state: State<'_, AppState>) -> Result<QueueResponse, String> {
     state.spotify.get_queue().await
 }
 

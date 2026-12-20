@@ -49,6 +49,12 @@ pub struct QueueTrackItem {
     pub playlist_position: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueResponse {
+    pub currently_playing: Option<QueueTrackItem>,
+    pub queue: Vec<QueueTrackItem>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrackSavedProbe {
     #[serde(default)]
@@ -897,7 +903,7 @@ impl SpotifyByokClient {
         }
     }
 
-    pub async fn get_queue(&self) -> Result<Vec<QueueTrackItem>, String> {
+    pub async fn get_queue(&self) -> Result<QueueResponse, String> {
         let token = self.valid_access_token().await?;
         let resp = self
             .client()
@@ -912,14 +918,11 @@ impl SpotifyByokClient {
         }
 
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        let items = val
-            .get("queue")
-            .and_then(|q| q.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        for item in items.into_iter().take(20) {
+        let parse_queue_entry = |item: &serde_json::Value| -> Option<QueueTrackItem> {
+            let title = item.get("name").and_then(|v| v.as_str()).unwrap_or_default().trim();
+            if title.is_empty() {
+                return None;
+            }
             let id = item
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -936,11 +939,6 @@ impl SpotifyByokClient {
                         format!("spotify:track:{}", id)
                     }
                 });
-            let title = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown")
-                .to_string();
             let artist = item
                 .get("artists")
                 .and_then(|a| a.as_array())
@@ -992,17 +990,16 @@ impl SpotifyByokClient {
                 .and_then(|d| d.as_f64())
                 .unwrap_or(0.0)
                 / 1000.0;
-
             let is_local = item
                 .get("is_local")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 || uri.starts_with("spotify:local:");
 
-            out.push(QueueTrackItem {
+            Some(QueueTrackItem {
                 id,
                 uri,
-                title,
+                title: title.to_string(),
                 artist,
                 artist_id,
                 album,
@@ -1014,9 +1011,29 @@ impl SpotifyByokClient {
                 added_at: String::new(),
                 context_uri: String::new(),
                 playlist_position: None,
-            });
+            })
+        };
+
+        let currently_playing = val
+            .get("currently_playing")
+            .and_then(parse_queue_entry);
+
+        let items = val
+            .get("queue")
+            .and_then(|q| q.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut queue = Vec::new();
+        for item in items.into_iter().take(20) {
+            if let Some(parsed) = parse_queue_entry(&item) {
+                queue.push(parsed);
+            }
         }
-        Ok(out)
+        Ok(QueueResponse {
+            currently_playing,
+            queue,
+        })
     }
 
     pub async fn play_uris(&self, uris: Vec<String>) -> Result<(), String> {
@@ -1978,19 +1995,25 @@ impl SpotifyByokClient {
             .map(|s| s.to_string());
 
         // Fast 1-hop path for the immediate next track (index 0): preserves full context & exact queue
+        // Also checks `currently_playing` for the local-file case where Spotify Cloud promotes next track there!
         if queue_index == Some(0) {
             if let Ok(live_queue) = self.get_queue().await {
-                if let Some(first) = live_queue.first() {
+                let candidates = [
+                    live_queue.queue.first(),
+                    live_queue.currently_playing.as_ref(),
+                ];
+                let matched_next = candidates.into_iter().flatten().any(|cand| {
                     let uri_match = target_uri_clean
                         .as_deref()
-                        .is_some_and(|u| !first.uri.is_empty() && first.uri == u);
+                        .is_some_and(|u| !cand.uri.is_empty() && cand.uri == u);
                     let title_match = target_title_clean
                         .as_deref()
-                        .is_some_and(|t| !first.title.is_empty() && first.title == t);
-                    if uri_match || title_match {
-                        let token = self.valid_access_token().await?;
-                        return self.skip_next_once(&token).await;
-                    }
+                        .is_some_and(|t| !cand.title.is_empty() && cand.title == t);
+                    uri_match || title_match
+                });
+                if matched_next {
+                    let token = self.valid_access_token().await?;
+                    return self.skip_next_once(&token).await;
                 }
             }
         }

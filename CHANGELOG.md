@@ -1,5 +1,14 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.1-dev.4 修复播放本地歌曲时队列缺失下一首的隐藏 Bug
+
+### 做了什么
+- **内部版本锚点 `v1.0.1-dev.4`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [lib.rs](src-tauri/src/lib.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因确认：当 Spotify Desktop 播放本地导入曲目（`spotify:local:`）时，Spotify 云端 `/v1/me/player/queue` 无法识别本地曲目，会将**真正的下一首云端歌曲**顶进 `currently_playing` 字段占位，并从 `queue[]` 中移除该曲目（导致截图中 `Fairy Tale` 在 Cymic 队列凭空消失）。
+  - 修复：Rust 侧新增 `QueueResponse { currently_playing, queue }` 一并返回；前端 `refreshQueue` 在确认 `currently_playing` 既非当前本地曲、也非切歌 `1.8s` 云端同步延迟窗口内的上一首旧曲、且当前曲不在队首时，自动将其无损补回队列第 1 位；同时 `play_queue_track_preserving_context` 点击队首第 1 首时兼容识别 `currently_playing`，走 `skip_next_once` 完整保留歌单上下文。
+
+---
+
 ## 2026-12-20 — v1.0.1-dev.3 移除系统全局劫持热键 + 新增窗口级 Spotify 同款全套快捷键
 
 ### 做了什么
