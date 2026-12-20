@@ -1,7 +1,7 @@
 {
   "name": "cymic",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "description": "Obsidian Dynamic Island floating mini-player for Windows (SMTC + WASAPI + WebGL2)",
   "type": "module",
