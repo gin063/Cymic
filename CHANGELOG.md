@@ -1,5 +1,16 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.2 正式发版（全量版本号同步 `1.0.2`，整合 `v1.0.2-dev.1 ~ dev.5` + 文档与高清渲染画廊升级）
+
+### 做了什么
+- **全库版本号同步至 `1.0.2`**（`package.json`、`vite.config.ts`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/src/lyrics.rs`、`installer/Cargo.toml`、`installer/build.rs`、`installer/ui/index.html`、`README.md`、`docs/USER_GUIDE.md`、`docs/DESIGN_SYSTEM.md`；托盘菜单自动显示 `v1.0.2`）。
+- **核心改进汇总（覆盖 `v1.0.2-dev.1 ~ dev.5`）**：
+  - **随机 / 重复 Connect 回传可靠性加固**：前端新增 `65ms` 合并防抖 + 单飞串行队列 + `900ms` 写后静默核验与 `850ms` 队列错峰刷新，Rust 侧优先直连活跃会话裸端点（遇 `404/5xx` 自动刷新并附带 `device_id` 重试、异常落盘日志），彻底消除连点并发乱序与 `track → off` 队列抢刷；
+  - **托盘「请作者喝杯咖啡 / Buy Me a Coffee」双渠道自选**：基于当前封面主色高饱和提亮微光（黑白封面给高对比银白微光），底部锚定原地平滑展开 `Ko-fi（PayPal）` 与 `爱发电（微信 / 支付宝）` 双渠道；顺手修复「断开 Spotify」左对齐偏移；
+  - **GitHub 主页与用户手册全面升级**：新增 6 张 2× Retina 无版权风险真实前端高清展示图（`docs/showcase/01~06.png`），全面审计更新 `README.md`、`docs/USER_GUIDE.md`（修正过时交互说明与配图）与 `docs/DESIGN_SYSTEM.md`（沉淀全部最新视觉与交互规范）。
+
+---
+
 ## 2026-12-21 — v1.0.2-dev.5 托盘双渠道赞赏展开（Ko-fi + 爱发电）& GitHub README 4 张高清渲染图画廊
 
 ### 做了什么
