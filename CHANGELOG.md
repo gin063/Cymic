@@ -1,5 +1,14 @@
 # CHANGELOG — Cymic
 
+## 2026-12-20 — v1.0.2-dev.2 修复强制传 `device_id` 导致的 ~40s Connect 回传延迟
+
+### 做了什么
+- **内部版本锚点 `v1.0.2-dev.2`（[spotify_byok.rs](src-tauri/src/spotify_byok.rs) + [mediaBridge.ts](src/bridge/mediaBridge.ts)）**：
+  - 根因定位：Spotify Desktop 对显式携带 `&device_id=` 的 `/me/player/repeat` 与 `/me/player/shuffle` 请求存在已知 Connect 同步特性——HTTP 立即返回 `204`，但桌面端界面要等到下一轮约 30–40 秒的 Connect 心跳周期才刷新。
+  - 修复：`send_player_mode_put` 改为**默认优先直连活跃会话裸端点**（与 `put_play_with_auto_wake` 一致，毫秒级送达），**仅在遇到 `404/502/503/504` 时才降级带上 `device_id` 重试**；前端合并防抖从 `140ms` 收紧到 `65ms`，同时保留单飞串行队列、`850ms` 队列刷新错峰与 `900ms` 写后静默核验。
+
+---
+
 ## 2026-12-20 — v1.0.2-dev.1 加固随机/重复模式回传 Spotify Desktop 可靠性 & 定向 `device_id` 缓解 `track → off` 音频闪断
 
 ### 做了什么

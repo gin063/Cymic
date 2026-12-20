@@ -711,7 +711,10 @@ impl SpotifyByokClient {
         err_label: &str,
     ) -> Result<(), String> {
         let mut token = self.valid_access_token().await?;
-        let mut target_dev = self.active_device_id.lock().await.clone();
+        // Always hit the bare active-session endpoint FIRST (matches `put_play_with_auto_wake`):
+        // passing `&device_id=` unconditionally on Desktop can trigger Spotify's ~30-40s stale Connect
+        // heartbeat delay even when HTTP returns 204. Only fall back to explicit `device_id` on 404/5xx.
+        let mut target_dev: Option<String> = None;
         let mut refreshed_on_401 = false;
         let mut retried_device = false;
 
@@ -747,19 +750,25 @@ impl SpotifyByokClient {
                 retried_device = true;
                 self.log_error(
                     scope,
-                    &format!("url={} status={} -> refresh device_id and retry", base_url, status),
+                    &format!("url={} status={} -> fallback with device_id", base_url, status),
                 );
                 if matches!(code, 502 | 503 | 504) {
-                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
                 }
-                let fresh = self.pick_best_device_id().await;
-                {
-                    let mut guard = self.active_device_id.lock().await;
-                    *guard = fresh.clone();
+                let cached = self.active_device_id.lock().await.clone();
+                let fresh = match cached {
+                    Some(id) if !id.is_empty() && code != 404 => Some(id),
+                    _ => {
+                        let picked = self.pick_best_device_id().await;
+                        let mut guard = self.active_device_id.lock().await;
+                        *guard = picked.clone();
+                        picked
+                    }
+                };
+                if fresh.is_some() {
+                    target_dev = fresh;
+                    continue;
                 }
-                // If cached device_id failed with 404 and fresh matches or is None, fall back to bare endpoint
-                target_dev = if fresh == target_dev { None } else { fresh };
-                continue;
             }
             let body = resp.text().await.unwrap_or_default();
             let detail = extract_spotify_error_msg(&body);

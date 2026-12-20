@@ -2836,7 +2836,7 @@ export function useMediaBridge(): MediaBridgeApi {
     shuffleCoalesceTimerRef.current = window.setTimeout(() => {
       shuffleCoalesceTimerRef.current = null;
       void flushShuffleSync();
-    }, 140);
+    }, 65);
   }, [isTauri, flushShuffleSync]);
 
   // Persistent Repeat toggle: remembers user's preference permanently across restarts & playback states
@@ -2861,7 +2861,7 @@ export function useMediaBridge(): MediaBridgeApi {
     repeatCoalesceTimerRef.current = window.setTimeout(() => {
       repeatCoalesceTimerRef.current = null;
       void flushRepeatSync();
-    }, 140);
+    }, 65);
   }, [isTauri, flushRepeatSync]);
 
   const toggleLike = useCallback(() => {
