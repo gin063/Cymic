@@ -1,5 +1,16 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.3 正式发版（应用内自动更新 + 全站多语言彻底补齐）
+
+### 做了什么
+- **全库版本号同步至 `1.0.3`**（`package.json`、`vite.config.ts`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/src/lyrics.rs`、`installer/Cargo.toml`、`installer/build.rs`、`installer/ui/index.html`、`README.md`、`docs/USER_GUIDE.md`、`docs/DESIGN_SYSTEM.md`；托盘菜单自动显示 `v1.0.3`）。
+- **核心特性（整合 `v1.0.3-dev.1`）**：
+  - **应用内自动更新（托盘单行 5 态 + Windows 原子热替换）**：启动后静默检查 `GitHub Releases/latest`（不弹桌面 Toast 打扰），支持托盘内手动检查、同位确认、单进度条流式下载与 PE/SHA-256 完整性校验（0% → 100%，关闭托盘后台不中断），100% 后明确提示「重启 Cymic？」并原地 ~2ms 原子热替换，完整保留原安装路径与快捷方式（同时兼容便携版）；
+  - **全站多语言遗漏清零**：新增 `localizeRuntimeMessage` 全面本地化全部 Rust 运行态提示（含未播放态静音键 Toast、Spotify 接口限流、歌单/设备/更新提示等），补齐前端 6 处未走 `t(...)` 的残留中文与英文报错 Toast 红字判定；
+  - 同步刷新 `docs/showcase/04-tray-installer.png`（展示 `v1.0.3` 托盘含「检查更新」与安装器）并更新手册与设计规范。
+
+---
+
 ## 2026-12-21 — v1.0.3-dev.1 应用内自动更新（托盘单行 5 态 + 原子热替换）& 全站多语言遗漏修复
 
 ### 做了什么
