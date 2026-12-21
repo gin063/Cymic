@@ -63,8 +63,8 @@ Zero generic system white menus or legacy install wizards. Both the right-click 
 
 Download the latest binaries from **[Releases](../../releases)**:
 
-- **Installer (Recommended)**: `Cymic_1.0.6_x64-setup.exe` — Borderless obsidian WebView2 installer with custom directory, desktop/Start Menu shortcuts, and standard Windows uninstall support.
-- **Portable (No Install)**: `Cymic_1.0.6_x64_portable.exe` — Run directly with zero registry writes; also supports in-app updates.
+- **Installer (Recommended)**: `Cymic_1.0.7_x64-setup.exe` — Borderless obsidian WebView2 installer with custom directory, desktop/Start Menu shortcuts, and standard Windows uninstall support.
+- **Portable (No Install)**: `Cymic_1.0.7_x64_portable.exe` — Run directly with zero registry writes; also supports in-app updates.
 
 > Requires Microsoft Edge WebView2 Runtime (built into Windows 11; automatically prompted on Windows 10 if absent).
 

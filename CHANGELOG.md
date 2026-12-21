@@ -4,6 +4,21 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.7 — 2026-12-21
+
+### Improved
+- **Scroll-Preserving 2D GPU FLIP & Top-to-Bottom Refill Cascade**: Playing a playlist or track deep inside a scrolled Library, Queue, or Recently Played view now keeps your viewport anchored in place while items glide smoothly via GPU FLIP (`520ms cubic-bezier(0.16, 1, 0.3, 1)`). Reaching the last track in Queue cleanly resets scroll to top and cascades newly refilled cloud tracks top-to-bottom via pure CSS `@keyframes`.
+- **Drawer Sub-View Auto-Reset**: Collapsing or closing the drawer / side panel automatically resets open search bars, playlist detail sub-views, inline forms, and popovers so re-opening always starts clean.
+- **Pixel-Aligned Headers, Covers & Matte Toast Surface**:
+  - Unified Small Card drawer header height (`22px`) across Lyrics, Queue, and Library with zero vertical jump while preserving all bottom-edge row calibrations.
+  - Pixel-aligned Big Card Library left-column covers (`left: 6px, top: 5px`) flush over Queue covers during cross-dissolve.
+  - Aligned bottom Toast and confirmation bar material with the flat matte obsidian surface of the `...` context menu.
+
+### Fixed
+- **Long Playlist Scrollbar Drag Twitch & Proportional Thumb**: Locked deterministic heights for virtualized 500–2000+ track playlist rows, isolated active thumb dragging from `ResizeObserver` / `zoom` conflicts, and lowered the minimum proportional thumb floor (with an invisible `±8px` vertical grab cushion) so short and ultra-long playlists remain visibly distinct and effortless to drag.
+
+---
+
 ## v1.0.6 — 2026-12-21
 
 ### Improved
