@@ -1464,7 +1464,7 @@ const QueueTrackList = memo(function QueueTrackList({
           >
             <div className="queue-cover-wrap">
               {item.cover_url ? (
-                <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+                <img src={item.cover_url} alt={item.title} className="queue-cover" decoding="async" />
               ) : (
                 <div className="queue-cover queue-cover-empty" />
               )}
@@ -1540,7 +1540,7 @@ const RecentTrackList = memo(function RecentTrackList({
           <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
             <div className="queue-cover-wrap">
               {item.cover_url ? (
-                <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
+                <img src={item.cover_url} alt={item.title} className="queue-cover" decoding="async" />
               ) : (
                 <div className="queue-cover queue-cover-empty" />
               )}
@@ -1615,7 +1615,7 @@ const PlaylistDetailTrackList = memo(function PlaylistDetailTrackList({
         >
           <div className="queue-cover-wrap">
             {tr.cover_url ? (
-              <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+              <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" decoding="async" />
             ) : (
               <div className="queue-cover queue-cover-empty" />
             )}
@@ -5123,7 +5123,7 @@ export function DynamicIsland({
                           <Heart size={30} strokeWidth={1.9} fill="currentColor" />
                         </div>
                       ) : pl.cover_url ? (
-                        <img src={pl.cover_url} alt={pl.name} className="release-cover" loading="lazy" />
+                        <img src={pl.cover_url} alt={pl.name} className="release-cover" decoding="async" />
                       ) : (
                         <div className="release-cover queue-cover-empty" />
                       )}
@@ -5176,7 +5176,7 @@ export function DynamicIsland({
                       >
                         <div className="release-cover-wrap">
                           {sc.cover_url ? (
-                            <img src={sc.cover_url} alt={sc.name} className="release-cover" loading="lazy" />
+                            <img src={sc.cover_url} alt={sc.name} className="release-cover" decoding="async" />
                           ) : (
                             <div className="release-cover shortcut-cover-placeholder">
                               <Link2 size={24} strokeWidth={1.9} />
@@ -5230,7 +5230,7 @@ export function DynamicIsland({
                         <Heart size={15} strokeWidth={2.1} fill="currentColor" />
                       </div>
                     ) : pl.cover_url ? (
-                      <img src={pl.cover_url} alt={pl.name} className="queue-cover" loading="lazy" />
+                      <img src={pl.cover_url} alt={pl.name} className="queue-cover" decoding="async" />
                     ) : (
                       <div className="queue-cover queue-cover-empty" />
                     )}

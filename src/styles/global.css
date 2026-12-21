@@ -1000,7 +1000,7 @@ img {
   width: 100%;
   overflow-x: hidden;
   overflow-y: auto;
-  overflow-anchor: none;
+  overscroll-behavior: contain;
   scrollbar-width: none;
 }
 
@@ -1196,6 +1196,11 @@ img {
 
 .poster-side-panel .release-grid.is-search-albums .release-card {
   padding: 8px;
+}
+
+/* Pixel-align Big Card Library left-column covers (left: 6px, top: 5px) flush over Queue covers during cross-dissolve */
+.poster-side-panel .queue-scroll .release-grid:not(.is-search-albums) > .release-card {
+  padding: 5px 6px 7px;
 }
 
 .release-card {
@@ -2974,7 +2979,11 @@ img {
 
 .queue-item.is-virtualized {
   content-visibility: auto;
-  contain-intrinsic-size: 42px;
+  contain-intrinsic-size: auto 44px;
+}
+
+.island-drawer .queue-item.is-virtualized {
+  contain-intrinsic-size: auto 40px;
 }
 
 .local-track-tag {

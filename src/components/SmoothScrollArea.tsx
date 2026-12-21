@@ -131,7 +131,11 @@ export function SmoothScrollArea({
   }, [positionThumbFast]);
 
   const wakeScrollbar = useCallback(() => {
-    measureMetrics();
+    // Avoid forcing synchronous layout reflow on every wheel tick while scrollbar is already awake;
+    // ResizeObserver keeps metrics up-to-date asynchronously whenever content/container changes.
+    if (!visibleRef.current || metricsRef.current.maxScroll <= 2) {
+      measureMetrics();
+    }
     if (metricsRef.current.maxScroll <= 2) return;
     setVisibleSafe(true);
     scheduleHide();
