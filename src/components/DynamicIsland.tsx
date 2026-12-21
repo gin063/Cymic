@@ -1607,7 +1607,7 @@ const PlaylistDetailTrackList = memo(function PlaylistDetailTrackList({
   ) => void;
 }) {
   return (
-    <>
+    <div className="queue-list-inner">
       {tracks.map((tr, idx) => (
         <div
           key={`${tr.uri || tr.id || tr.title}-${tr.playlist_position ?? idx}`}
@@ -1657,7 +1657,7 @@ const PlaylistDetailTrackList = memo(function PlaylistDetailTrackList({
           <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
         </div>
       ))}
-    </>
+    </div>
   );
 });
 

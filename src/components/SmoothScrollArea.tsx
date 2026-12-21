@@ -52,11 +52,13 @@ export function SmoothScrollArea({
     startScrollTop: number;
     maxScroll: number;
     maxTravel: number;
+    zoomScale: number;
   }>({
     startClientY: 0,
     startScrollTop: 0,
     maxScroll: 0,
     maxTravel: 1,
+    zoomScale: 1,
   });
 
   const setVisibleSafe = useCallback((next: boolean) => {
@@ -122,12 +124,17 @@ export function SmoothScrollArea({
     setScrollable((prev) => (prev ? prev : true));
 
     const railH = rail.clientHeight || Math.max(20, clientH - 8);
-    const thumbH = Math.max(26, Math.min(railH * 0.82, (clientH / scrollH) * railH));
+    // True proportional thumb height down to 12px (10px on compact drawer) so 40 / 150 / 500+ track
+    // playlists remain visibly distinct; invisible ::before hit pad keeps short thumbs effortless to grab.
+    const minThumbH = railH > 260 ? 12 : 10;
+    const thumbH = Math.max(minThumbH, Math.min(railH * 0.82, (clientH / scrollH) * railH));
     const maxTravel = Math.max(1, railH - thumbH);
 
     metricsRef.current = { maxScroll, maxTravel, thumbH };
     thumb.style.height = `${thumbH.toFixed(1)}px`;
-    positionThumbFast(vp.scrollTop);
+    if (!draggingRef.current) {
+      positionThumbFast(vp.scrollTop);
+    }
   }, [positionThumbFast]);
 
   const wakeScrollbar = useCallback(() => {
@@ -152,11 +159,13 @@ export function SmoothScrollArea({
     // Coalesce resize/mutation measurements so animating a sibling (like search bar collapse)
     // NEVER forces synchronous layout thrashing on every frame while scrollbar is hidden!
     const scheduleMeasure = () => {
+      // Never fight active pointer thumb dragging with asynchronous ResizeObserver re-measures
+      if (draggingRef.current) return;
       if (visibleRef.current) {
         if (!rafId) {
           rafId = requestAnimationFrame(() => {
             rafId = 0;
-            measureMetrics();
+            if (!draggingRef.current) measureMetrics();
           });
         }
         return;
@@ -166,20 +175,21 @@ export function SmoothScrollArea({
       }
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
-        measureMetrics();
+        if (!draggingRef.current) measureMetrics();
       }, 140);
     };
 
     const ro = new ResizeObserver(scheduleMeasure);
-    ro.observe(vp);
-    const observeChildren = () => {
+    const reobserveAll = () => {
+      ro.disconnect();
+      ro.observe(vp);
       for (const child of Array.from(vp.children)) {
         ro.observe(child);
       }
     };
-    observeChildren();
+    reobserveAll();
     const mo = new MutationObserver(() => {
-      observeChildren();
+      reobserveAll();
       scheduleMeasure();
     });
     mo.observe(vp, { childList: true, subtree: false });
@@ -193,9 +203,9 @@ export function SmoothScrollArea({
     };
   }, [measureMetrics, clearHideTimer]);
 
-  // Zero-layout-read scroll handler: skips DOM completely when scrollbar is hidden!
+  // Zero-layout-read scroll handler: skips DOM completely when scrollbar is hidden or under direct thumb drag!
   const handleViewportScroll = () => {
-    if (!visibleRef.current) return;
+    if (!visibleRef.current || draggingRef.current) return;
     const vp = internalRef.current;
     if (vp) positionThumbFast(vp.scrollTop);
   };
@@ -237,14 +247,17 @@ export function SmoothScrollArea({
 
     const railRect = rail.getBoundingClientRect();
     const thumbRect = thumb.getBoundingClientRect();
+    const railH = rail.clientHeight || Math.max(20, vp.clientHeight - 8);
+    const zoomScale = railH > 0 && railRect.height > 0 ? railRect.height / railH : 1;
 
-    // If clicked outside the thumb, jump directly so thumb centers on click point
-    const clickedThumb = e.clientY >= thumbRect.top && e.clientY <= thumbRect.bottom;
+    // If clicked outside the thumb (+8px invisible cushion), jump directly so thumb centers on click point
+    const clickedThumb = e.clientY >= thumbRect.top - 8 && e.clientY <= thumbRect.bottom + 8;
     if (!clickedThumb) {
-      const clickOffset = e.clientY - railRect.top - thumbH / 2;
+      const clickOffset = (e.clientY - railRect.top) / zoomScale - thumbH / 2;
       const ratio = Math.max(0, Math.min(1, clickOffset / maxTravel));
-      vp.scrollTop = ratio * maxScroll;
-      positionThumbFast(vp.scrollTop);
+      const jumped = Math.round(ratio * maxScroll);
+      vp.scrollTop = jumped;
+      positionThumbFast(jumped);
     }
 
     dragStateRef.current = {
@@ -252,6 +265,7 @@ export function SmoothScrollArea({
       startScrollTop: vp.scrollTop,
       maxScroll,
       maxTravel,
+      zoomScale,
     };
 
     draggingRef.current = true;
@@ -265,11 +279,10 @@ export function SmoothScrollArea({
     if (!draggingRef.current) return;
     const vp = internalRef.current;
     if (!vp) return;
-    const { startClientY, startScrollTop, maxScroll, maxTravel } = dragStateRef.current;
-    const dy = e.clientY - startClientY;
-    const nextScroll = Math.max(
-      0,
-      Math.min(maxScroll, startScrollTop + (dy / maxTravel) * maxScroll)
+    const { startClientY, startScrollTop, maxScroll, maxTravel, zoomScale } = dragStateRef.current;
+    const dy = (e.clientY - startClientY) / zoomScale;
+    const nextScroll = Math.round(
+      Math.max(0, Math.min(maxScroll, startScrollTop + (dy / maxTravel) * maxScroll))
     );
     vp.scrollTop = nextScroll;
     positionThumbFast(nextScroll);
@@ -279,6 +292,7 @@ export function SmoothScrollArea({
     if (!draggingRef.current) return;
     draggingRef.current = false;
     setDragging(false);
+    measureMetrics();
     scheduleHide();
     onDragEnd?.();
   };
