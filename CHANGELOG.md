@@ -4,6 +4,20 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.6 — 2026-12-21
+
+### Improved
+- **Unified Bottom-Bar Active Indicators**: Aligned Lyrics, Queue, Library, and Device buttons with Spotify Desktop semantics across both Small and Poster cards — white icon + 3px glowing indicator dot when the panel is open, returning to muted grey when closed; active device icon (Desktop / Phone) now updates automatically from `/v1/me/player` with zero extra API requests.
+- **Persistent HD Cover Cache & Pre-Seeding**: Persisted the 400-track 640px HD cover LRU cache across restarts and pre-seeded it from Queue, Recently Played, Playlists, Artist Top Tracks, and Albums, eliminating SMTC-to-HD framing shifts on first play.
+
+### Fixed
+- **Cold-Start Spotify Playback Handshake**: Actively wakes newly launched or idle Spotify Connect devices via `PUT /v1/me/player` on initial `404/502`, falls back cleanly if a sampled playlist offset URI was removed remotely, and logs detailed play errors to `cymic_error.log`.
+
+### Docs
+- Added full-English 2× Retina UI showcase visuals (`docs/showcase/en/`) for [README_EN.md](README_EN.md) and [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md).
+
+---
+
 ## v1.0.5 — 2026-12-21
 
 ### Fixed
