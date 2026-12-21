@@ -1253,24 +1253,65 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
 }
 
 /**
- * Shared key-matched GPU FLIP hook for Queue & Recently Played lists:
- * - Captures exact `offsetTop` per row key (immune to CSS `zoom` & scroll offset)
- * - Releases the inverted transform on `requestAnimationFrame` so Blink/WebView2 never coalesces
- *   the initial frame — guaranteeing a silky smooth linear slide on ANY skip distance (1..20 rows)
- *   and on new-item insertion at the top of Recently Played!
- * - Zero Framer Motion layout reflow overhead -> 0 impact on 60fps spectrum rendering.
+ * Shared scroll-preserving 2D GPU FLIP hook for Queue, Recently Played, and Library (both 1D list & 2D grid):
+ * - Tracks live viewport `scrollTop` via a zero-cost passive scroll listener so clicking items deep
+ *   inside a scrolled list NEVER snaps the viewport to top (`scrollTop` stays anchored in place,
+ *   clamped only when the list shrinks shorter than the previous scroll offset).
+ * - Computes exact viewport-relative `(dx, dy)` using `offsetLeft`/`offsetTop` (immune to CSS `zoom`),
+ *   skipping off-screen items so only visible cards/rows get GPU layers -> locked 60-120fps.
+ * - Releases the inverted `translate3d` on `requestAnimationFrame` with Cymic's soft deceleration curve.
  */
-function useLinearFlipList(
+function useViewportFlip(
   listRef: MutableRefObject<HTMLDivElement | null>,
   keySignature: string
 ) {
-  const prevTopsRef = useRef<Map<string, number>>(new Map());
+  const prevRectsRef = useRef<Map<string, { left: number; top: number; height: number }>>(new Map());
+  const lastListElRef = useRef<HTMLDivElement | null>(null);
+  const boundScrollElRef = useRef<HTMLElement | null>(null);
+  const scrollCleanupRef = useRef<(() => void) | null>(null);
+  const liveScrollTopRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
 
+  // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport whenever mounted
+  useEffect(() => {
+    const listEl = listRef.current;
+    const scrollEl = (listEl?.closest(".smooth-scroll-viewport") as HTMLElement | null) ?? null;
+    if (scrollEl === boundScrollElRef.current) return;
+
+    scrollCleanupRef.current?.();
+    scrollCleanupRef.current = null;
+    boundScrollElRef.current = scrollEl;
+
+    if (scrollEl) {
+      liveScrollTopRef.current = scrollEl.scrollTop;
+      const onScroll = () => {
+        liveScrollTopRef.current = scrollEl.scrollTop;
+      };
+      scrollEl.addEventListener("scroll", onScroll, { passive: true });
+      scrollCleanupRef.current = () => {
+        scrollEl.removeEventListener("scroll", onScroll);
+      };
+    } else {
+      liveScrollTopRef.current = 0;
+    }
+  }, [listRef, keySignature]);
+
+  useEffect(() => {
+    return () => {
+      scrollCleanupRef.current?.();
+      scrollCleanupRef.current = null;
+      boundScrollElRef.current = null;
+    };
+  }, []);
+
   useLayoutEffect(() => {
     const listEl = listRef.current;
-    if (!listEl) return;
+    if (!listEl) {
+      prevRectsRef.current = new Map();
+      lastListElRef.current = null;
+      return;
+    }
 
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
@@ -1281,36 +1322,81 @@ function useLinearFlipList(
       timerRef.current = null;
     }
 
+    const scrollEl = (listEl.closest(".smooth-scroll-viewport") as HTMLElement | null) ?? null;
+    const isFreshMount = lastListElRef.current !== listEl;
+    lastListElRef.current = listEl;
+
+    const prevScrollTop = isFreshMount
+      ? (scrollEl?.scrollTop ?? 0)
+      : liveScrollTopRef.current;
+
+    // Anchor viewport strictly at previous coordinate (only clamping if list shrunk shorter)
+    let nextScrollTop = scrollEl?.scrollTop ?? 0;
+    if (scrollEl && !isFreshMount) {
+      const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const pinned = Math.max(0, Math.min(prevScrollTop, maxScroll));
+      if (Math.abs(scrollEl.scrollTop - pinned) >= 0.5) {
+        scrollEl.scrollTop = pinned;
+      }
+      nextScrollTop = scrollEl.scrollTop;
+      liveScrollTopRef.current = nextScrollTop;
+    } else if (scrollEl) {
+      liveScrollTopRef.current = nextScrollTop;
+    }
+
+    const viewportH = scrollEl?.clientHeight || 420;
     const rows = Array.from(listEl.children) as HTMLElement[];
-    // Reset any in-flight inline transform before measuring true resting `offsetTop`
+
+    // Reset any in-flight inline transform before measuring true resting layout positions
     for (const el of rows) {
       el.style.transition = "none";
       el.style.transform = "";
       el.style.opacity = "";
+      el.style.willChange = "";
     }
 
-    const prevTops = prevTopsRef.current;
-    const nextTops = new Map<string, number>();
-    const moved: Array<{ el: HTMLElement; delta: number }> = [];
+    const prevRects = isFreshMount ? new Map() : prevRectsRef.current;
+    const nextRects = new Map<string, { left: number; top: number; height: number }>();
+    const moved: Array<{ el: HTMLElement; dx: number; dy: number }> = [];
     const newcomers: HTMLElement[] = [];
 
     for (const el of rows) {
       const k = el.dataset.flipKey;
       if (!k) continue;
+      const left = el.offsetLeft;
       const top = el.offsetTop;
-      nextTops.set(k, top);
-      const prev = prevTops.get(k);
+      const height = el.offsetHeight || 44;
+      nextRects.set(k, { left, top, height });
+
+      const prev = prevRects.get(k);
       if (prev !== undefined) {
-        const delta = prev - top;
-        if (Math.abs(delta) >= 1) {
-          moved.push({ el, delta: Math.max(-340, Math.min(340, delta)) });
+        const prevVisY = prev.top - prevScrollTop;
+        const nextVisY = top - nextScrollTop;
+        const dx = prev.left - left;
+        const dy = prevVisY - nextVisY;
+
+        if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+          // Skip animating elements that are completely off-screen BOTH before & after
+          const wasVisible = prevVisY + prev.height >= -48 && prevVisY <= viewportH + 48;
+          const isVisible = nextVisY + height >= -48 && nextVisY <= viewportH + 48;
+          if (wasVisible || isVisible) {
+            const maxY = viewportH * 2.1;
+            moved.push({
+              el,
+              dx,
+              dy: Math.max(-maxY, Math.min(maxY, dy)),
+            });
+          }
         }
-      } else if (prevTops.size > 0) {
-        newcomers.push(el);
+      } else if (prevRects.size > 0) {
+        const nextVisY = top - nextScrollTop;
+        if (nextVisY + height >= -48 && nextVisY <= viewportH + 48) {
+          newcomers.push(el);
+        }
       }
     }
 
-    prevTopsRef.current = nextTops;
+    prevRectsRef.current = nextRects;
 
     if (moved.length === 0) {
       for (const el of rows) {
@@ -1319,18 +1405,21 @@ function useLinearFlipList(
       return;
     }
 
-    // Infer dominant shift direction so newly revealed rows glide in along the exact same vector
-    const dominantDelta = moved[0].delta;
+    // Infer dominant vertical motion vector so newly revealed rows enter smoothly along the same flow
+    const dominantDy = moved[0].dy;
     const animated: HTMLElement[] = [];
 
-    for (const { el, delta } of moved) {
+    for (const { el, dx, dy } of moved) {
       el.style.transition = "none";
-      el.style.transform = `translate3d(0, ${delta.toFixed(1)}px, 0)`;
+      el.style.willChange = "transform";
+      el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
       animated.push(el);
     }
     for (const el of newcomers) {
+      const enterDy = Math.max(-84, Math.min(84, dominantDy || 36));
       el.style.transition = "none";
-      el.style.transform = `translate3d(0, ${Math.max(-96, Math.min(96, dominantDelta)).toFixed(1)}px, 0)`;
+      el.style.willChange = "transform, opacity";
+      el.style.transform = `translate3d(0, ${enterDy.toFixed(1)}px, 0)`;
       el.style.opacity = "0";
       animated.push(el);
     }
@@ -1341,8 +1430,8 @@ function useLinearFlipList(
       rafRef.current = null;
       for (const el of animated) {
         el.style.transition =
-          "transform 280ms cubic-bezier(0.25, 0.46, 0.45, 0.94), opacity 240ms linear";
-        el.style.transform = "translate3d(0, 0px, 0)";
+          "transform 360ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out";
+        el.style.transform = "translate3d(0, 0, 0)";
         el.style.opacity = "";
       }
       timerRef.current = window.setTimeout(() => {
@@ -1351,8 +1440,9 @@ function useLinearFlipList(
           el.style.transition = "";
           el.style.transform = "";
           el.style.opacity = "";
+          el.style.willChange = "";
         }
-      }, 310);
+      }, 390);
     });
 
     return () => {
@@ -1368,6 +1458,7 @@ function useLinearFlipList(
         el.style.transition = "";
         el.style.transform = "";
         el.style.opacity = "";
+        el.style.willChange = "";
       }
     };
   }, [listRef, keySignature]);
@@ -1393,7 +1484,7 @@ const QueueTrackList = memo(function QueueTrackList({
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
-  useLinearFlipList(listRef, keySig);
+  useViewportFlip(listRef, keySig);
 
   return (
     <div ref={listRef} className="queue-list-inner">
@@ -1414,6 +1505,7 @@ const QueueTrackList = memo(function QueueTrackList({
                   className="queue-cover-play"
                   onClick={(e) => {
                     e.stopPropagation();
+                    e.currentTarget.blur();
                     onPlayTrack(idx);
                   }}
                   aria-label={`播放 ${item.title}`}
@@ -1469,7 +1561,7 @@ const RecentTrackList = memo(function RecentTrackList({
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
-  useLinearFlipList(listRef, keySig);
+  useViewportFlip(listRef, keySig);
 
   return (
     <div ref={listRef} className="queue-list-inner">
@@ -1489,6 +1581,7 @@ const RecentTrackList = memo(function RecentTrackList({
                   className="queue-cover-play"
                   onClick={(e) => {
                     e.stopPropagation();
+                    e.currentTarget.blur();
                     onPlayUri(item.uri!);
                   }}
                   aria-label={`播放 ${item.title}`}
@@ -2244,6 +2337,16 @@ export function DynamicIsland({
       .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx))
       .map((x) => x.pl);
   }, [playlists, recentPlaylistTs]);
+
+  const libraryListRef = useRef<HTMLDivElement | null>(null);
+  const libraryKeySig = useMemo(
+    () =>
+      `${isPoster ? "grid" : "list"}:${sidePanel === "playlists" || drawer === "playlists" ? "1" : "0"}:${playlistDetail ? "d" : "h"}:${catalogSearchQuery.trim() ? "s" : "n"}:${sortedPlaylists
+        .map((p) => p.id)
+        .join("|")}`,
+    [isPoster, sidePanel, drawer, playlistDetail, catalogSearchQuery, sortedPlaylists]
+  );
+  useViewportFlip(libraryListRef, libraryKeySig);
 
   // Writable playlists for the Add/Remove picker (own playlists + Liked Songs only)
   const writableSortedPlaylists = useMemo(() => {
@@ -5009,10 +5112,11 @@ export function DynamicIsland({
             <div className="drawer-empty">{t("emptyPlaylists", locale)}</div>
           ) : inSideCard ? (
             <>
-              <div className="release-grid">
+              <div ref={libraryListRef} className="release-grid">
                 {sortedPlaylists.map((pl) => (
                   <div
                     key={pl.id}
+                    data-flip-key={pl.id}
                     className="release-card"
                     onClick={() => onLoadPlaylistDetail(pl.id)}
                   >
@@ -5045,6 +5149,7 @@ export function DynamicIsland({
                         className="playlist-grid-play-btn"
                         onClick={(e) => {
                           e.stopPropagation();
+                          e.currentTarget.blur();
                           recordPlaylistPlay(pl.id);
                           onPlayContext(pl.uri);
                         }}
@@ -5093,6 +5198,7 @@ export function DynamicIsland({
                             className="playlist-grid-play-btn"
                             onClick={(e) => {
                               e.stopPropagation();
+                              e.currentTarget.blur();
                               onPlayContext(sc.uri);
                             }}
                             aria-label={`播放快捷歌单 ${sc.name}`}
@@ -5113,10 +5219,11 @@ export function DynamicIsland({
               )}
             </>
           ) : (
-            <div className="playlist-list-compact">
+            <div ref={libraryListRef} className="playlist-list-compact">
               {sortedPlaylists.map((pl) => (
                 <div
                   key={pl.id}
+                  data-flip-key={pl.id}
                   className="queue-item is-playable"
                   onClick={() => onLoadPlaylistDetail(pl.id)}
                 >
@@ -5135,6 +5242,7 @@ export function DynamicIsland({
                       className="queue-cover-play"
                       onClick={(e) => {
                         e.stopPropagation();
+                        e.currentTarget.blur();
                         recordPlaylistPlay(pl.id);
                         onPlayContext(pl.uri);
                       }}
@@ -5192,6 +5300,7 @@ export function DynamicIsland({
                           className="queue-cover-play"
                           onClick={(e) => {
                             e.stopPropagation();
+                            e.currentTarget.blur();
                             onPlayContext(sc.uri);
                           }}
                           aria-label={`播放快捷歌单 ${sc.name}`}
