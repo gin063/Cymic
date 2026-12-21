@@ -2054,6 +2054,38 @@ export function DynamicIsland({
   const isPoster = effectiveMode === "expanded" && posterMode;
   const posterSideOpen = isPoster && sidePanel !== "none";
   const drawerOpen = effectiveMode === "expanded" && !isPoster && drawer !== "none";
+  const anyPanelOpen = drawerOpen || posterSideOpen;
+  const prevAnyPanelOpenRef = useRef(anyPanelOpen);
+
+  // Reset all drawer-internal sub-views, search bars, inline forms & popovers whenever the drawer/side panel closes
+  useEffect(() => {
+    const wasAnyOpen = prevAnyPanelOpenRef.current;
+    prevAnyPanelOpenRef.current = anyPanelOpen;
+    if (wasAnyOpen && !anyPanelOpen) {
+      setCatalogSearchOpen(false);
+      setCatalogSearchQuery("");
+      setSearchTab("tracks");
+      onClearSearch();
+      setPlaylistSearchOpen(false);
+      setPlaylistSearchQuery("");
+      onClearPlaylistDetail();
+      setShortcutBarOpen(false);
+      setShortcutLinkInput("");
+      setCreatingPlaylist(false);
+      setNewPlName("");
+      setNewPlDesc("");
+      setNewPlPublic(false);
+      setEditingPlaylist(null);
+      setPendingAddTrack(null);
+      setAddSheetMode("add");
+      setQueueTab("queue");
+      setNavStack([]);
+      setTrackMenu(null);
+      setShortcutMenu(null);
+      setConfirmAction(null);
+      setInputFocused(false);
+    }
+  }, [anyPanelOpen, onClearSearch, onClearPlaylistDetail]);
 
   // Keep `.has-drawer` top-anchored while a drawer closes (468px -> 214px) on left/right/free
   // so `.island-expanded` never jumps +127px downward for 1 frame before shrinking!
