@@ -1,5 +1,22 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.3-dev.1 应用内自动更新（托盘单行 5 态 + 原子热替换）& 全站多语言遗漏修复
+
+### 做了什么
+- **内部版本锚点 `v1.0.3-dev.1`（[updater.rs](src-tauri/src/updater.rs) + [lib.rs](src-tauri/src/lib.rs) + [App.tsx](src/App.tsx) + [TrayMenuCard.tsx](src/components/TrayMenuCard.tsx) + [global.css](src/styles/global.css) + [i18n/index.ts](src/i18n/index.ts) + [mediaBridge.ts](src/bridge/mediaBridge.ts) + [DynamicIsland.tsx](src/components/DynamicIsland.tsx)）**：
+  - **应用内更新引擎（`updater.rs`）**：
+    - 对比 `CARGO_PKG_VERSION` 与 `GitHub Releases/latest`，启动 3.5 秒后静默检查一次（不弹桌面 Toast 打扰，仅在托盘内高亮提示），同时支持托盘手动实时检查；
+    - 流式下载对应 Release 的单文件主程序（0% → 92%），校验文件大小、Windows PE `MZ` 头与 SHA-256 摘要（92% → 100%），全程后台执行不因关闭托盘中断；
+    - 100% 就绪后在托盘原位明确询问「**重启 Cymic？** / **Restart Cymic?**」，确认后通过 Windows 原子重命名热替换（`cymic.exe` → `.old`，`.new` → `cymic.exe`，耗时 ~2ms、零黑框、保留原安装路径并同步更新已安装版注册表 `DisplayVersion`），下次启动静默清理 `.old`；开发态（`debug_assertions`）自动保护防覆盖本地 dev 进程。
+  - **全站多语言遗漏修复**：
+    - 在 `src/i18n/index.ts` 新增 `localizeRuntimeMessage` 统一将全部 Rust 后端运行态错误/提示（含未播放态点击静音键返回的 `未找到 Spotify 的活跃音频会话`、Spotify 接口限流、设备/歌单操作错误、更新提示等）按当前语言准确本地化，同步修复 `mediaBridge.ts` 中 6 处未走 `t(...)` 的残留中文提示及英文报错 Toast 的玫瑰红高亮判定。
+
+### 验证
+- `npm run build` 通过（0 TypeScript / Vite 错误）。
+- `cargo test --lib` 通过（含 `updater::tests::test_semver_comparison` 与 `test_sibling_suffix` 共 5 项单测全过）。
+
+---
+
 ## 2026-12-21 — v1.0.2 正式发版（全量版本号同步 `1.0.2`，整合 `v1.0.2-dev.1 ~ dev.5` + 文档与高清渲染画廊升级）
 
 ### 做了什么

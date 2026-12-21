@@ -3804,6 +3804,165 @@ img {
   color: #ffffff;
 }
 
+/* In-app updater single-row 5-state styling inside obsidian tray menu */
+@keyframes traySpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tray-spin {
+  animation: traySpin 0.9s linear infinite;
+}
+
+.tray-update-available {
+  background: color-mix(in srgb, var(--tray-support-accent, #d8dde8) 15%, rgba(255, 255, 255, 0.03));
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.tray-update-available:hover {
+  background: color-mix(in srgb, var(--tray-support-accent, #d8dde8) 26%, rgba(255, 255, 255, 0.05));
+  color: #ffffff;
+}
+
+.tray-update-available .tray-item-left svg {
+  color: color-mix(in srgb, var(--tray-support-accent, #ffffff) 68%, #ffffff);
+}
+
+.tray-update-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.tray-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tray-support-accent, #ffffff) 70%, #ffffff);
+  flex-shrink: 0;
+}
+
+.tray-update-error {
+  color: #fca5a5;
+}
+
+.tray-update-error .tray-item-left svg {
+  color: #fca5a5;
+}
+
+.tray-update-inline-row {
+  width: 100%;
+  height: 33px;
+  padding: 0 6px 0 8px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tray-update-inline-row.is-ready {
+  background: color-mix(in srgb, var(--tray-support-accent, #d8dde8) 20%, rgba(255, 255, 255, 0.04));
+}
+
+.tray-update-inline-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tray-update-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tray-inline-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.tray-inline-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.tray-inline-btn.is-primary {
+  background: rgba(255, 255, 255, 0.94);
+  color: #08080c;
+  font-weight: 600;
+}
+
+.tray-inline-btn.is-primary:hover {
+  background: #ffffff;
+  color: #08080c;
+}
+
+.tray-update-progress-row {
+  position: relative;
+  width: 100%;
+  height: 33px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.tray-update-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 46%, rgba(255, 255, 255, 0.08)) 0%,
+    color-mix(in srgb, var(--tray-support-accent, #d8dde8) 30%, rgba(255, 255, 255, 0.04)) 100%
+  );
+  transition: width 160ms linear;
+  pointer-events: none;
+}
+
+.tray-update-progress-content {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.tray-update-pct {
+  font-family: "Michroma", "Inter", sans-serif;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.84);
+  font-variant-numeric: tabular-nums;
+}
+
 .tray-support-item {
   background: linear-gradient(
     95deg,

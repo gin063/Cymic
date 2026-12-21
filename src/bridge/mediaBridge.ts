@@ -18,7 +18,7 @@ import type {
   SpectrumGradientSpec,
 } from "../types/media";
 import { createProceduralSpectrumSampler, DEMO_TRACKS } from "./mockTracks";
-import { getResolvedLocale, setAppLocalePref, t } from "../i18n";
+import { getResolvedLocale, localizeRuntimeMessage, setAppLocalePref, t } from "../i18n";
 import type { LocalePref } from "../i18n";
 
 export function isTauriRuntime(): boolean {
@@ -1580,7 +1580,7 @@ export function useMediaBridge(): MediaBridgeApi {
   const albumReqSeqRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
-    setToast(msg);
+    setToast(localizeRuntimeMessage(msg));
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
@@ -2156,7 +2156,7 @@ export function useMediaBridge(): MediaBridgeApi {
         }
 
         setMedia((prev) => {
-          const nextTitle = payload.title || "等待播放...";
+          const nextTitle = payload.title || t("waitingTitle");
           const nextArtist = payload.artist || "";
           const nextAlbum = payload.album || "";
           const nextCover = cover || prev.coverUrl;
@@ -2879,7 +2879,7 @@ export function useMediaBridge(): MediaBridgeApi {
       return;
     }
     if (!byokRef.current.connected || !mediaRef.current.trackId) {
-      showToast("在队列面板连接个人 Spotify Client ID 即可一键红心收藏");
+      showToast(t("needByokLikeToast"));
       return;
     }
     const prevLiked = Boolean(mediaRef.current.isLiked);
@@ -2949,7 +2949,7 @@ export function useMediaBridge(): MediaBridgeApi {
             });
           return;
         }
-        showToast("本地曲目请在 Spotify 中播放");
+        showToast(t("localUnsupportedToast"));
         return;
       }
 
@@ -3406,7 +3406,7 @@ export function useMediaBridge(): MediaBridgeApi {
         playlistCacheRef.current.delete(playlistId);
       }
       const cached = force ? undefined : lruGet(playlistCacheRef.current, playlistId);
-      const resolvedName = fallbackMeta?.name || meta?.name || "歌单";
+      const resolvedName = fallbackMeta?.name || meta?.name || t("playlistFallbackName");
       const resolvedCover = fallbackMeta?.cover_url || meta?.cover_url || "";
 
       // 1. 0ms instant navigation into detail view — if cached and not forced, skip redundant API
@@ -3683,7 +3683,7 @@ export function useMediaBridge(): MediaBridgeApi {
       return;
     }
     if (!byokRef.current.connected) {
-      if (!silent) showToast("请在队列页绑定个人 Spotify Client ID 后切换设备");
+      if (!silent) showToast(t("needByokDevicesToast"));
       return;
     }
     if (!silent) setDevicesLoading(true);
@@ -3722,7 +3722,7 @@ export function useMediaBridge(): MediaBridgeApi {
       deviceTransferHoldRef.current = { deviceId, until: Date.now() + 3000 };
       setDevices((list) => list.map((d) => ({ ...d, is_active: d.id === deviceId })));
       if (!isTauri) {
-        showToast(`已切换至 ${deviceName}`);
+        showToast(`${t("switchedDevicePrefix")}${deviceName}`);
         return;
       }
       const keepPlaying = mediaRef.current.isPlaying;
@@ -4202,7 +4202,7 @@ export function useMediaBridge(): MediaBridgeApi {
   const connectByok = useCallback(
     async (clientId: string): Promise<boolean> => {
       if (!isTauri) {
-        showToast("请在 Tauri 桌面客户端中执行 Spotify PKCE 授权");
+        showToast(t("tauriOnlyPkceToast"));
         return false;
       }
       setByokConnecting(true);

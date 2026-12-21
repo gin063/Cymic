@@ -2,8 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { useMediaBridge } from "./bridge/mediaBridge";
 import { DynamicIsland } from "./components/DynamicIsland";
 import { PreviewStage } from "./components/PreviewStage";
-import { TrayMenuCard, type TrayMenuState } from "./components/TrayMenuCard";
-import type { LocalePref } from "./i18n";
+import {
+  TrayMenuCard,
+  type AppUpdateState,
+  type TrayMenuState,
+} from "./components/TrayMenuCard";
+import { localizeRuntimeMessage, type LocalePref } from "./i18n";
 import type { IslandMode, SpectrumStyle, StageBackdrop } from "./types/media";
 
 const SPECTRUM_ORDER: SpectrumStyle[] = ["caps", "matrix", "needles"];
@@ -27,6 +31,11 @@ const CLOSED_TRAY_MENU: TrayMenuState = {
   spotifyOnly: true,
 };
 
+const INITIAL_UPDATE_STATE: AppUpdateState = {
+  phase: "idle",
+  percent: 0,
+};
+
 export function App() {
   const bridge = useMediaBridge();
   const [backdrop, setBackdrop] = useState<StageBackdrop>("dark-desktop");
@@ -36,6 +45,7 @@ export function App() {
   const [liquidEnabled, setLiquidEnabled] = useState<boolean>(loadLiquidEnabled);
   const [trayMenu, setTrayMenu] = useState<TrayMenuState>(CLOSED_TRAY_MENU);
   const [connectSpotifyTick, setConnectSpotifyTick] = useState(0);
+  const [updateState, setUpdateState] = useState<AppUpdateState>(INITIAL_UPDATE_STATE);
 
   useEffect(() => {
     document.documentElement.classList.toggle("tauri-runtime", bridge.isTauri);
@@ -47,6 +57,8 @@ export function App() {
     let disposed = false;
     let unlistenMenu: (() => void) | null = null;
     let unlistenVis: (() => void) | null = null;
+    let unlistenUpdate: (() => void) | null = null;
+    let bootCheckTimer: number | null = null;
 
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
       if (disposed) return;
@@ -75,12 +87,68 @@ export function App() {
         setIslandVisible(Boolean(ev.payload));
         setTrayMenu((cur) => ({ ...cur, islandVisible: Boolean(ev.payload) }));
       });
+      unlistenUpdate = await listen<{
+        phase: string;
+        percent: number;
+        version: string;
+        message?: string | null;
+      }>("app://update-progress", (ev) => {
+        const p = ev.payload;
+        if (p.phase === "ready") {
+          setUpdateState({
+            phase: "ready",
+            latestVersion: p.version,
+            percent: 100,
+          });
+        } else if (p.phase === "error") {
+          setUpdateState((cur) => ({
+            phase: "error",
+            latestVersion: p.version || cur.latestVersion,
+            percent: 0,
+            errorMsg: p.message ? localizeRuntimeMessage(p.message) : undefined,
+          }));
+        } else if (p.phase === "verifying") {
+          setUpdateState({
+            phase: "verifying",
+            latestVersion: p.version,
+            percent: Math.min(99, Math.max(92, p.percent)),
+          });
+        } else {
+          setUpdateState({
+            phase: "downloading",
+            latestVersion: p.version,
+            percent: Math.min(92, Math.max(1, p.percent)),
+          });
+        }
+      });
     });
+
+    // Silent background update check 3.5s after launch (zero Toast interruption; highlights inside tray only)
+    bootCheckTimer = window.setTimeout(() => {
+      if (disposed) return;
+      void import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke<{ has_update: boolean; latest_version: string }>("updater_check")
+          .then((res) => {
+            if (!disposed && res?.has_update && res.latest_version) {
+              setUpdateState((cur) =>
+                cur.phase === "idle"
+                  ? { phase: "available", latestVersion: res.latest_version, percent: 0 }
+                  : cur
+              );
+            }
+          })
+          .catch(() => {
+            // Stay silent on boot if offline or GitHub unreachable
+          })
+      );
+    }, 3500);
 
     return () => {
       disposed = true;
+      if (bootCheckTimer !== null) window.clearTimeout(bootCheckTimer);
       unlistenMenu?.();
       unlistenVis?.();
+      unlistenUpdate?.();
     };
   }, [bridge.isTauri]);
 
@@ -204,6 +272,80 @@ export function App() {
     [bridge.isTauri]
   );
 
+  const handleCheckUpdate = useCallback(() => {
+    if (!bridge.isTauri) {
+      setUpdateState({ phase: "up_to_date", percent: 0 });
+      window.setTimeout(() => {
+        setUpdateState((cur) => (cur.phase === "up_to_date" ? INITIAL_UPDATE_STATE : cur));
+      }, 2400);
+      return;
+    }
+    setUpdateState((cur) => ({
+      phase: "checking",
+      latestVersion: cur.latestVersion,
+      percent: 0,
+    }));
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<{ has_update: boolean; latest_version: string }>("updater_check")
+        .then((res) => {
+          if (res?.has_update && res.latest_version) {
+            setUpdateState({
+              phase: "available",
+              latestVersion: res.latest_version,
+              percent: 0,
+            });
+          } else {
+            setUpdateState({ phase: "up_to_date", percent: 0 });
+            window.setTimeout(() => {
+              setUpdateState((cur) => (cur.phase === "up_to_date" ? INITIAL_UPDATE_STATE : cur));
+            }, 2500);
+          }
+        })
+        .catch((err) => {
+          const localized = localizeRuntimeMessage(String(err));
+          setUpdateState({ phase: "error", percent: 0, errorMsg: localized });
+        })
+    );
+  }, [bridge.isTauri]);
+
+  const handleStartUpdate = useCallback(() => {
+    if (!bridge.isTauri) return;
+    setUpdateState((cur) => ({
+      phase: "downloading",
+      latestVersion: cur.latestVersion,
+      percent: 1,
+    }));
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke<string>("updater_start_update")
+        .then((ver) => {
+          setUpdateState({
+            phase: "ready",
+            latestVersion: ver,
+            percent: 100,
+          });
+        })
+        .catch((err) => {
+          const localized = localizeRuntimeMessage(String(err));
+          bridge.showToast(localized);
+          setUpdateState((cur) => ({
+            phase: "error",
+            latestVersion: cur.latestVersion,
+            percent: 0,
+            errorMsg: localized,
+          }));
+        })
+    );
+  }, [bridge]);
+
+  const handleApplyRestart = useCallback(() => {
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke("updater_apply_and_restart").catch((err) => {
+        bridge.showToast(localizeRuntimeMessage(String(err)));
+      })
+    );
+  }, [bridge]);
+
   const handleTrayQuit = useCallback(() => {
     if (!bridge.isTauri) return;
     void import("@tauri-apps/api/core").then(({ invoke }) =>
@@ -326,6 +468,10 @@ export function App() {
           onSelectLocale={handleTraySelectLocale}
           onConnectSpotify={handleTrayConnectSpotify}
           onDisconnectByok={bridge.disconnectByok}
+          updateState={updateState}
+          onCheckUpdate={handleCheckUpdate}
+          onStartUpdate={handleStartUpdate}
+          onApplyRestart={handleApplyRestart}
           onOpenSupport={handleTrayOpenSupport}
           onQuit={handleTrayQuit}
         />
@@ -370,6 +516,10 @@ export function App() {
           onSelectLocale={() => {}}
           onConnectSpotify={() => {}}
           onDisconnectByok={() => {}}
+          updateState={updateState}
+          onCheckUpdate={handleCheckUpdate}
+          onStartUpdate={handleStartUpdate}
+          onApplyRestart={handleApplyRestart}
           onOpenSupport={handleTrayOpenSupport}
           onQuit={() => {}}
         />

@@ -2,8 +2,36 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 declare const __APP_VERSION__: string;
-import { ArrowUpRight, ChevronDown, Coffee, Eye, Globe, Link2, Power, RotateCcw, Unlink } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  Coffee,
+  Download,
+  Eye,
+  Globe,
+  Link2,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  Unlink,
+} from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
+
+export interface AppUpdateState {
+  phase:
+    | "idle"
+    | "checking"
+    | "up_to_date"
+    | "available"
+    | "downloading"
+    | "verifying"
+    | "ready"
+    | "error";
+  latestVersion?: string;
+  percent: number;
+  errorMsg?: string;
+}
 
 export interface TrayMenuState {
   open: boolean;
@@ -19,6 +47,7 @@ interface TrayMenuCardProps {
   isPlaying: boolean;
   liquidEnabled: boolean;
   byokConnected: boolean;
+  updateState: AppUpdateState;
   onClose: () => void;
   onToggleIsland: () => void;
   onResetPosition: () => void;
@@ -27,6 +56,9 @@ interface TrayMenuCardProps {
   onSelectLocale: (pref: LocalePref) => void;
   onConnectSpotify: () => void;
   onDisconnectByok: () => void;
+  onCheckUpdate: () => void;
+  onStartUpdate: () => void;
+  onApplyRestart: () => void;
   onOpenSupport: (channel: "kofi" | "afdian") => void;
   onQuit: () => void;
 }
@@ -155,6 +187,7 @@ export function TrayMenuCard({
   isPlaying,
   liquidEnabled,
   byokConnected,
+  updateState,
   onClose,
   onToggleIsland,
   onResetPosition,
@@ -163,6 +196,9 @@ export function TrayMenuCard({
   onSelectLocale,
   onConnectSpotify,
   onDisconnectByok,
+  onCheckUpdate,
+  onStartUpdate,
+  onApplyRestart,
   onOpenSupport,
   onQuit,
 }: TrayMenuCardProps) {
@@ -171,12 +207,15 @@ export function TrayMenuCard({
   const openedAtRef = useRef(0);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [supportExpanded, setSupportExpanded] = useState(false);
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [restartDeferred, setRestartDeferred] = useState(false);
   const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!menu.open) {
       setConfirmDisconnect(false);
       setSupportExpanded(false);
+      setConfirmUpdate(false);
       if (confirmTimerRef.current !== null) {
         window.clearTimeout(confirmTimerRef.current);
         confirmTimerRef.current = null;
@@ -203,6 +242,15 @@ export function TrayMenuCard({
       }
     };
   }, [menu.open, onClose]);
+
+  useEffect(() => {
+    if (updateState.phase !== "available") {
+      setConfirmUpdate(false);
+    }
+    if (updateState.phase === "ready") {
+      setRestartDeferred(false);
+    }
+  }, [updateState.phase]);
 
   const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
   const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
@@ -444,6 +492,133 @@ export function TrayMenuCard({
                   <span className="tray-item-left">
                     <Link2 size={13.5} strokeWidth={2.05} />
                     <span>{t("trayConnectSpotify", locale)}</span>
+                  </span>
+                </button>
+              )}
+
+              {updateState.phase === "downloading" || updateState.phase === "verifying" ? (
+                <div
+                  className="tray-update-progress-row"
+                  role="progressbar"
+                  aria-valuenow={updateState.percent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className="tray-update-fill"
+                    style={{ width: `${Math.max(2, Math.min(100, updateState.percent))}%` }}
+                    aria-hidden="true"
+                  />
+                  <span className="tray-update-progress-content">
+                    <span className="tray-item-left">
+                      <Download size={13.5} strokeWidth={2.05} />
+                      <span>{t("trayUpdating", locale)}</span>
+                    </span>
+                    <span className="tray-update-pct">{updateState.percent}%</span>
+                  </span>
+                </div>
+              ) : updateState.phase === "ready" && !restartDeferred ? (
+                <div className="tray-update-inline-row is-ready" role="menuitem">
+                  <span className="tray-update-inline-label">
+                    {t("trayRestartPrompt", locale)}
+                  </span>
+                  <span className="tray-update-inline-actions">
+                    <button
+                      type="button"
+                      className="tray-inline-btn is-primary"
+                      onClick={onApplyRestart}
+                    >
+                      {t("trayRestartNow", locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="tray-inline-btn"
+                      onClick={() => setRestartDeferred(true)}
+                    >
+                      {t("trayRestartLater", locale)}
+                    </button>
+                  </span>
+                </div>
+              ) : updateState.phase === "ready" && restartDeferred ? (
+                <button
+                  type="button"
+                  className="tray-menu-item tray-update-available"
+                  role="menuitem"
+                  onClick={() => setRestartDeferred(false)}
+                >
+                  <span className="tray-item-left">
+                    <RotateCcw size={13.5} strokeWidth={2.05} />
+                    <span>{t("trayRestartReady", locale)}</span>
+                  </span>
+                  <span className="tray-update-dot" aria-hidden="true" />
+                </button>
+              ) : updateState.phase === "available" && confirmUpdate ? (
+                <div className="tray-update-inline-row" role="menuitem">
+                  <span className="tray-update-inline-label">
+                    {`${t("trayUpdateConfirmPrefix", locale)}v${updateState.latestVersion ?? ""}${locale === "zh-CN" ? "？" : "?"}`}
+                  </span>
+                  <span className="tray-update-inline-actions">
+                    <button
+                      type="button"
+                      className="tray-inline-btn is-primary"
+                      onClick={() => {
+                        setConfirmUpdate(false);
+                        onStartUpdate();
+                      }}
+                    >
+                      {t("trayUpdateYes", locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="tray-inline-btn"
+                      onClick={() => setConfirmUpdate(false)}
+                    >
+                      {t("trayUpdateNo", locale)}
+                    </button>
+                  </span>
+                </div>
+              ) : updateState.phase === "available" ? (
+                <button
+                  type="button"
+                  className="tray-menu-item tray-update-available"
+                  role="menuitem"
+                  onClick={() => setConfirmUpdate(true)}
+                >
+                  <span className="tray-item-left">
+                    <Download size={13.5} strokeWidth={2.05} />
+                    <span>
+                      {`${t("trayUpdateFoundPrefix", locale)}v${updateState.latestVersion ?? ""}`}
+                    </span>
+                  </span>
+                  <span className="tray-update-badge">{t("trayUpdateAction", locale)}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`tray-menu-item ${updateState.phase === "error" ? "tray-update-error" : ""}`}
+                  role="menuitem"
+                  disabled={updateState.phase === "checking"}
+                  onClick={onCheckUpdate}
+                >
+                  <span className="tray-item-left">
+                    {updateState.phase === "up_to_date" ? (
+                      <Check size={13.5} strokeWidth={2.15} />
+                    ) : (
+                      <RefreshCw
+                        size={13.5}
+                        strokeWidth={2.05}
+                        className={updateState.phase === "checking" ? "tray-spin" : undefined}
+                      />
+                    )}
+                    <span>
+                      {updateState.phase === "checking"
+                        ? t("trayCheckingUpdate", locale)
+                        : updateState.phase === "up_to_date"
+                          ? t("trayUpToDate", locale)
+                          : updateState.phase === "error"
+                            ? t("trayUpdateFailed", locale)
+                            : t("trayCheckUpdate", locale)}
+                    </span>
                   </span>
                 </button>
               )}

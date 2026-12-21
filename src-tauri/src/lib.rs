@@ -3,6 +3,7 @@ mod audio_vol;
 mod lyrics;
 mod smtc;
 mod spotify_byok;
+mod updater;
 
 use lyrics::{LyricsCache, LyricsResult};
 use serde::Serialize;
@@ -72,6 +73,7 @@ struct AppState {
     smtc: SmtcController,
     lyrics: LyricsCache,
     spotify: SpotifyByokClient,
+    updater: Arc<updater::AppUpdater>,
     bounds: Arc<Mutex<IslandBounds>>,
     geom: Arc<OverlayGeom>,
     tray_menu_open: Arc<AtomicBool>,
@@ -727,6 +729,27 @@ fn tray_action_open_support(channel: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn updater_check(state: State<'_, AppState>) -> Result<updater::UpdateCheckResult, String> {
+    state.updater.check_latest_release().await
+}
+
+#[tauri::command]
+async fn updater_start_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state.updater.download_and_stage(&app).await
+}
+
+#[tauri::command]
+async fn updater_apply_and_restart(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.updater.apply_and_restart(&app).await
+}
+
+#[tauri::command]
 fn tray_action_quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -1013,9 +1036,12 @@ pub fn run() {
                 }
             }
 
+            updater::AppUpdater::cleanup_stale_old_exe();
+
             let smtc = SmtcController::new();
             let lyrics = LyricsCache::new(Some(config_dir.clone()));
             let spotify = SpotifyByokClient::new(config_dir);
+            let updater = updater::AppUpdater::new();
             let bounds = Arc::new(Mutex::new(IslandBounds {
                 left: 400.0,
                 top: 10.0,
@@ -1046,6 +1072,7 @@ pub fn run() {
                 smtc,
                 lyrics,
                 spotify,
+                updater,
                 bounds,
                 geom: Arc::clone(&geom),
                 tray_menu_open,
@@ -1144,6 +1171,9 @@ pub fn run() {
             tray_action_toggle_spotify_only,
             tray_action_set_locale,
             tray_action_open_support,
+            updater_check,
+            updater_start_update,
+            updater_apply_and_restart,
             tray_action_quit,
         ])
         .run(tauri::generate_context!())

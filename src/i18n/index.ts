@@ -116,7 +116,7 @@ const DICT = {
     createdPlaylistWithTrackPrefix: "已新建「",
     createdPlaylistWithTrackSuffix: "」并加入",
     enterPlaylistNameToast: "请输入歌单名称",
-    needByokLikeToast: "请先在歌单页连接 Spotify",
+    needByokLikeToast: "请先连接 Spotify",
     needByokArtistToast: "请先连接 Spotify",
     needByokAlbumToast: "请先连接 Spotify",
     needByokPlaylistsToast: "请先连接 Spotify",
@@ -125,7 +125,11 @@ const DICT = {
     missingArtistIdToast: "无歌手信息",
     missingAlbumIdToast: "无专辑信息",
     missingTrackUriToast: "无曲目信息",
+    playlistFallbackName: "歌单",
     tauriOnlyPkceToast: "请在客户端中授权",
+    lyricModeBeam: "流光",
+    lyricModeWave: "涟漪",
+    lyricModeSweep: "扫光",
     trayShowIsland: "显示浮岛",
     trayHideIsland: "隐藏浮岛",
     trayResetPos: "重置位置",
@@ -136,6 +140,20 @@ const DICT = {
     trayConnectSpotify: "连接 Spotify",
     trayDisconnectSpotify: "断开 Spotify",
     trayConfirmDisconnect: "再次点击确认断开",
+    trayCheckUpdate: "检查更新",
+    trayCheckingUpdate: "正在检查...",
+    trayUpToDate: "已是最新版本",
+    trayUpdateFoundPrefix: "发现 ",
+    trayUpdateAction: "更新",
+    trayUpdateConfirmPrefix: "更新 ",
+    trayUpdateYes: "是",
+    trayUpdateNo: "否",
+    trayUpdating: "正在更新",
+    trayRestartPrompt: "重启 Cymic？",
+    trayRestartNow: "重启",
+    trayRestartLater: "稍后",
+    trayRestartReady: "重启 Cymic 应用更新",
+    trayUpdateFailed: "检查失败 · 重试",
     trayBuyCoffee: "请作者喝杯咖啡",
     traySupportKofi: "Ko-fi",
     traySupportKofiHint: "PayPal",
@@ -228,7 +246,7 @@ const DICT = {
     createdPlaylistWithTrackPrefix: "Created \"",
     createdPlaylistWithTrackSuffix: "\" & added",
     enterPlaylistNameToast: "Enter a playlist name",
-    needByokLikeToast: "Connect Spotify in Playlists first",
+    needByokLikeToast: "Connect Spotify first",
     needByokArtistToast: "Connect Spotify first",
     needByokAlbumToast: "Connect Spotify first",
     needByokPlaylistsToast: "Connect Spotify first",
@@ -237,7 +255,11 @@ const DICT = {
     missingArtistIdToast: "Artist ID unavailable",
     missingAlbumIdToast: "Album ID unavailable",
     missingTrackUriToast: "Track URI unavailable",
+    playlistFallbackName: "Playlist",
     tauriOnlyPkceToast: "Authorize inside the desktop app",
+    lyricModeBeam: "Beam",
+    lyricModeWave: "Ripple",
+    lyricModeSweep: "Sweep",
     trayShowIsland: "Show Island",
     trayHideIsland: "Hide Island",
     trayResetPos: "Reset Position",
@@ -248,6 +270,20 @@ const DICT = {
     trayConnectSpotify: "Connect Spotify",
     trayDisconnectSpotify: "Disconnect Spotify",
     trayConfirmDisconnect: "Click again to confirm",
+    trayCheckUpdate: "Check Updates",
+    trayCheckingUpdate: "Checking...",
+    trayUpToDate: "Up to Date",
+    trayUpdateFoundPrefix: "New ",
+    trayUpdateAction: "Update",
+    trayUpdateConfirmPrefix: "Update ",
+    trayUpdateYes: "Yes",
+    trayUpdateNo: "No",
+    trayUpdating: "Updating",
+    trayRestartPrompt: "Restart Cymic?",
+    trayRestartNow: "Restart",
+    trayRestartLater: "Later",
+    trayRestartReady: "Restart Cymic to Apply",
+    trayUpdateFailed: "Check Failed · Retry",
     trayBuyCoffee: "Buy Me a Coffee",
     traySupportKofi: "Ko-fi",
     traySupportKofiHint: "PayPal",
@@ -286,6 +322,106 @@ export function useLocalePref(): LocalePref {
 
 export function t(key: I18nKey, locale: ResolvedLocale = currentLocale): string {
   return DICT[locale][key];
+}
+
+/**
+ * Translates runtime error / status messages emitted by Rust backend commands into English
+ * whenever active locale is `en`, eliminating hardcoded Chinese toasts in English UI mode.
+ */
+export function localizeRuntimeMessage(
+  raw: string,
+  locale: ResolvedLocale = currentLocale
+): string {
+  const msg = (raw || "").trim();
+  if (!msg || locale === "zh-CN") return msg;
+
+  // Dynamic patterns with captured parameters
+  const audioSess = msg.match(/^未找到\s*(.+?)\s*的活跃音频会话$/);
+  if (audioSess) return `No active audio session for ${audioSess[1]}`;
+
+  const rateLimit = msg.match(/Spotify 接口限流，请\s*(\d+)\s*秒后重试/);
+  if (rateLimit) return `Spotify rate-limited, retry in ${rateLimit[1]}s`;
+
+  const switchedTo = msg.match(/^已切换至\s+(.+)$/);
+  if (switchedTo) return `Switched to ${switchedTo[1]}`;
+
+  const authFail = msg.match(/^Spotify 授权被取消或失败[:：]\s*(.+)$/);
+  if (authFail) return `Spotify authorization failed: ${authFail[1]}`;
+
+  const statusSuffix = (m: RegExpMatchArray | null, prefix: string) =>
+    m ? `${prefix}${m[1] ? ` (${m[1]})` : ""}` : null;
+
+  const statusMap: Array<[RegExp, string]> = [
+    [/^检查更新失败\s*(?:\(([^)]+)\))?/, "Update check failed"],
+    [/^下载更新失败\s*(?:\(([^)]+)\))?/, "Update download failed"],
+    [/^获取播放设备失败\s*(?:\(([^)]+)\))?/, "Failed to load devices"],
+    [/^切换播放设备失败\s*(?:\(([^)]+)\))?/, "Failed to switch device"],
+    [/^新建歌单失败\s*(?:\(([^)]+)\))?/, "Failed to create playlist"],
+    [/^加入歌单失败\s*(?:\(([^)]+)\))?/, "Failed to add to playlist"],
+    [/^移出歌单失败\s*(?:\(([^)]+)\))?/, "Failed to remove from playlist"],
+    [/^编辑歌单失败\s*(?:\(([^)]+)\))?/, "Failed to update playlist"],
+    [/^收藏歌单失败\s*(?:\(([^)]+)\))?/, "Failed to save playlist"],
+    [/^移出曲库失败\s*(?:\(([^)]+)\))?/, "Failed to remove from library"],
+    [/^跳过曲目失败\s*(?:\(([^)]+)\))?/, "Failed to skip track"],
+    [/^切换曲目失败\s*(?:\(([^)]+)\))?/, "Failed to switch track"],
+    [/^恢复播放失败\s*(?:\(([^)]+)\))?/, "Failed to resume playback"],
+    [/^播放上下文失败\s*(?:\(([^)]+)\))?/, "Failed to start playback"],
+    [/^读取歌手信息失败\s*(?:\(([^)]+)\))?/, "Failed to load artist"],
+    [/^读取专辑信息失败\s*(?:\(([^)]+)\))?/, "Failed to load album"],
+    [/^读取个人歌单(?:受限|失败)\s*(?:\(([^)]+)\))?/, "Failed to load library"],
+    [/^读取歌单(?:受限|失败)\s*(?:\(([^)]+)\))?/, "Failed to load playlist"],
+    [/^读取最近播放(?:受限|失败)\s*(?:\(([^)]+)\))?/, "Failed to load recent tracks"],
+    [/^读取已点赞(?:受限|失败)\s*(?:\(([^)]+)\))?/, "Failed to load Liked Songs"],
+    [/^搜索失败\s*(?:\(([^)]+)\))?/, "Search failed"],
+  ];
+  for (const [re, label] of statusMap) {
+    const out = statusSuffix(msg.match(re), label);
+    if (out) return out;
+  }
+
+  // Exact / substring rules
+  const exactRules: Array<[string, string]> = [
+    ["本地曲目请在 Spotify 中播放", "Play local files directly in Spotify"],
+    ["Spotify API 不支持远程直跳本地导入曲目", "Play local files directly in Spotify"],
+    ["已在后台启动 Spotify", "Started Spotify in background, please try again"],
+    ["已后台唤醒 Spotify", "Woke Spotify in background, please retry shortly"],
+    ["未在本机找到 Spotify 客户端", "Spotify desktop app not found"],
+    ["无法识别歌单链接", "Invalid Spotify playlist URL or URI"],
+    ["已点赞中暂无可播曲目", "No playable tracks in Liked Songs"],
+    ["请输入歌单名称", "Enter a playlist name"],
+    ["缺少歌单写入权限", "Missing playlist write scope — reconnect Spotify"],
+    ["缺少歌单读取权限", "Missing playlist read scope — reconnect Spotify"],
+    ["缺少歌单编辑权限", "Missing playlist edit scope — reconnect Spotify"],
+    ["缺少喜欢曲库读取权限", "Missing Liked Songs scope — reconnect Spotify"],
+    ["Spotify Token 刷新失败", "Spotify token refresh failed — reconnect Spotify"],
+    ["缺少曲目 ID", "Track ID unavailable"],
+    ["缺少歌单 ID", "Playlist ID unavailable"],
+    ["缺少目标设备 ID", "Device ID unavailable"],
+    ["未找到专辑信息", "Album info unavailable"],
+    ["无法移除该歌单", "Cannot remove this playlist"],
+    ["无法编辑该歌单", "Cannot edit this playlist"],
+    ["桌面端屏蔽了系统随机写入", "Connect Spotify Client ID to toggle Shuffle"],
+    ["桌面端屏蔽了系统循环写入", "Connect Spotify Client ID to toggle Repeat"],
+    ["开发模式不支持应用内自替换更新", "In-app self-update is disabled in dev mode"],
+    ["当前安装目录无写入权限", "Install folder is read-only — download from GitHub Releases"],
+    ["检查更新超时或网络不可达", "Update check timed out — check network"],
+    ["GitHub 接口访问频繁", "GitHub API rate-limited — try again later"],
+    ["更新包完整性校验失败", "Update package verification failed"],
+    ["更新包大小不匹配", "Update file size mismatch — retry"],
+    ["更新包 SHA-256 校验未通过", "Update SHA-256 verification failed"],
+    ["替换旧程序失败", "Failed to replace executable — check file lock"],
+    ["写入新版本失败", "Failed to apply update — rolled back safely"],
+    ["更新已就绪，请手动重新启动 Cymic", "Update ready — please relaunch Cymic manually"],
+    ["当前已是最新版本", "Already up to date"],
+    ["正在下载更新", "Update already downloading"],
+    ["下载中断", "Download interrupted — retry"],
+    ["下载更新失败", "Update download failed"],
+  ];
+  for (const [needle, enText] of exactRules) {
+    if (msg.includes(needle)) return enText;
+  }
+
+  return msg;
 }
 
 export function formatTrackCount(count: number, locale: ResolvedLocale = currentLocale): string {

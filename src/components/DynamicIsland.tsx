@@ -968,7 +968,7 @@ function handleListGlideLeave(e: React.MouseEvent<HTMLDivElement>) {
 }
 
 function isErrorToastMessage(msg: string): boolean {
-  return /(失败|缺少|错误|请先|无法|过期|受限|未获取|不支持|仅在|failed|error|connect|reconnect|unavailable|missing|invalid|400|401|403|404|429|500|502|503)/i.test(
+  return /(失败|缺少|错误|请先|无法|过期|受限|未获取|未找到|不支持|仅在|中断|无写入权限|failed|error|connect|reconnect|unavailable|missing|invalid|no active|not found|disabled|rate-limited|timed out|read-only|mismatch|interrupted|400|401|403|404|429|500|502|503)/i.test(
     msg
   );
 }
