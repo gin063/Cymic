@@ -4,6 +4,19 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.5 — 2026-12-21
+
+### Fixed
+- **Zero Browser Video Grey-Screen on Interaction**: Permanently enforced Win32 `WS_EX_TOOLWINDOW` on the full-work-area transparent overlay across click-through toggles, preventing Chromium/Electron native window occlusion tracking from blanking YouTube / browser videos to grey while hovering, dragging, or opening the tray menu (also hides Cymic cleanly from `Alt+Tab`).
+- **Multi-Source SMTC Mode ("Spotify Only" Off)**:
+  - Prioritizes actively playing media sessions (e.g., YouTube Music, YouTube, Bilibili, local players) even when Spotify Desktop remains paused in the background; expands browser audio volume matching to Chrome, Edge, Firefox, Brave, Opera, Vivaldi, and Arc.
+  - Added a 6-second thumbnail settle re-check with raw byte comparison so late-arriving browser artwork replaces stale cached covers automatically, and prevented stale Spotify HD covers/IDs from carrying over to non-Spotify sources.
+- **Installer & Uninstaller**:
+  - Uninstaller corner version badge now reads the live `DisplayVersion` from registry first so in-app atomic updates stay reflected after upgrades.
+  - Localized all Rust-side disk error messages in the installer/uninstaller to follow the active Chinese/English UI language.
+
+---
+
 ## v1.0.4 — 2026-12-21
 
 ### Fixed

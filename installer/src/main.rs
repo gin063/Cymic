@@ -77,12 +77,16 @@ enum IpcMsg {
         path: String,
         shortcuts: bool,
         auto_launch: bool,
+        #[serde(default)]
+        lang: String,
     },
     Launch {
         path: String,
     },
     Uninstall {
         remove_data: bool,
+        #[serde(default)]
+        lang: String,
     },
 }
 
@@ -107,6 +111,15 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
         CoTaskMemFree(Some(raw.0 as *const _));
         path_str.map(PathBuf::from)
     }
+}
+
+fn installed_display_version() -> Option<String> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(UNINSTALL_REG_PATH)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("DisplayVersion").ok())
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn default_install_dir() -> PathBuf {
@@ -246,6 +259,7 @@ fn run_install(
     install_dir: PathBuf,
     create_shortcuts: bool,
     auto_launch: bool,
+    is_en: bool,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
     let emit_progress = |pct: u32, stage: &str| {
@@ -255,8 +269,13 @@ fn run_install(
 
     let result: Result<bool, String> = (|| {
         emit_progress(6, "prepare");
-        fs::create_dir_all(&install_dir)
-            .map_err(|e| format!("无法创建安装目录：{} ({e})", install_dir.display()))?;
+        fs::create_dir_all(&install_dir).map_err(|e| {
+            if is_en {
+                format!("Failed to create installation folder: {} ({e})", install_dir.display())
+            } else {
+                format!("无法创建安装目录：{} ({e})", install_dir.display())
+            }
+        })?;
 
         // Ensure running Cymic instance releases file lock before upgrade/reinstall
         kill_running_cymic();
@@ -265,22 +284,36 @@ fn run_install(
         let target_exe = install_dir.join("cymic.exe");
         let total_bytes: u64 = CYMIC_PAYLOAD_BYTES.parse().unwrap_or(24_000_000).max(1);
         let mut decoder = GzDecoder::new(PAYLOAD_GZ);
-        let mut out = File::create(&target_exe)
-            .map_err(|e| format!("无法写入主程序：{} ({e})", target_exe.display()))?;
+        let mut out = File::create(&target_exe).map_err(|e| {
+            if is_en {
+                format!("Failed to write application binary: {} ({e})", target_exe.display())
+            } else {
+                format!("无法写入主程序：{} ({e})", target_exe.display())
+            }
+        })?;
 
         let mut buf = [0u8; 64 * 1024];
         let mut written: u64 = 0;
         let mut last_pct: u32 = 12;
 
         loop {
-            let n = decoder
-                .read(&mut buf)
-                .map_err(|e| format!("解压主程序失败：{e}"))?;
+            let n = decoder.read(&mut buf).map_err(|e| {
+                if is_en {
+                    format!("Failed to extract application payload: {e}")
+                } else {
+                    format!("解压主程序失败：{e}")
+                }
+            })?;
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n])
-                .map_err(|e| format!("写入磁盘失败：{e}"))?;
+            out.write_all(&buf[..n]).map_err(|e| {
+                if is_en {
+                    format!("Failed to write files to disk: {e}")
+                } else {
+                    format!("写入磁盘失败：{e}")
+                }
+            })?;
             written += n as u64;
             let pct = 12 + ((written.min(total_bytes) * 70) / total_bytes) as u32;
             if pct > last_pct {
@@ -288,7 +321,13 @@ fn run_install(
                 emit_progress(pct, "extract");
             }
         }
-        out.flush().map_err(|e| format!("刷新磁盘失败：{e}"))?;
+        out.flush().map_err(|e| {
+            if is_en {
+                format!("Failed to flush files to disk: {e}")
+            } else {
+                format!("刷新磁盘失败：{e}")
+            }
+        })?;
         drop(out);
 
         emit_progress(86, "shortcuts");
@@ -302,8 +341,13 @@ fn run_install(
                 .map(|(a, b)| a == b)
                 .unwrap_or(false);
             if !same {
-                fs::copy(&cur_exe, &uninstaller_path)
-                    .map_err(|e| format!("写入卸载程序失败：{e}"))?;
+                fs::copy(&cur_exe, &uninstaller_path).map_err(|e| {
+                    if is_en {
+                        format!("Failed to write uninstaller: {e}")
+                    } else {
+                        format!("写入卸载程序失败：{e}")
+                    }
+                })?;
             }
         }
 
@@ -359,6 +403,7 @@ fn run_install(
 
 fn run_uninstall(
     remove_data: bool,
+    is_en: bool,
     deferred_cleanup: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
@@ -386,8 +431,13 @@ fn run_uninstall(
         // Remove main binary
         let exe_path = install_dir.join("cymic.exe");
         if exe_path.exists() {
-            fs::remove_file(&exe_path)
-                .map_err(|e| format!("无法移除主程序：{} ({e})", exe_path.display()))?;
+            fs::remove_file(&exe_path).map_err(|e| {
+                if is_en {
+                    format!("Failed to remove application binary: {} ({e})", exe_path.display())
+                } else {
+                    format!("无法移除主程序：{} ({e})", exe_path.display())
+                }
+            })?;
         }
 
         // Remove Apps & Features registry key
@@ -579,9 +629,17 @@ fn main() {
                 };
                 match msg {
                     IpcMsg::Ready => {
+                        // In uninstall mode, prefer live DisplayVersion from registry so in-app
+                        // atomic updates stay reflected in the uninstaller corner badge.
+                        let display_ver = if is_uninstall {
+                            installed_display_version()
+                                .unwrap_or_else(|| CYMIC_VERSION.to_string())
+                        } else {
+                            CYMIC_VERSION.to_string()
+                        };
                         let cfg = serde_json::json!({
                             "mode": if is_uninstall { "uninstall" } else { "install" },
-                            "version": CYMIC_VERSION,
+                            "version": display_ver,
                             "payloadMb": payload_mb,
                             "defaultDir": init_dir.to_string_lossy(),
                             "lang": init_lang,
@@ -623,15 +681,21 @@ fn main() {
                         path,
                         shortcuts,
                         auto_launch,
+                        lang,
                     } => {
                         let dest = if path.trim().is_empty() {
                             default_install_dir()
                         } else {
                             PathBuf::from(path.trim())
                         };
+                        let is_en = if lang.is_empty() {
+                            init_lang == "en"
+                        } else {
+                            lang.eq_ignore_ascii_case("en")
+                        };
                         let p = proxy.clone();
                         thread::spawn(move || {
-                            run_install(dest, shortcuts, auto_launch, p);
+                            run_install(dest, shortcuts, auto_launch, is_en, p);
                         });
                     }
                     IpcMsg::Launch { path } => {
@@ -647,11 +711,16 @@ fn main() {
                         }
                         let _ = proxy.send_event(UserEvent::Exit);
                     }
-                    IpcMsg::Uninstall { remove_data } => {
+                    IpcMsg::Uninstall { remove_data, lang } => {
+                        let is_en = if lang.is_empty() {
+                            init_lang == "en"
+                        } else {
+                            lang.eq_ignore_ascii_case("en")
+                        };
                         let p = proxy.clone();
                         let cleanup = Arc::clone(&deferred_cleanup);
                         thread::spawn(move || {
-                            run_uninstall(remove_data, cleanup, p);
+                            run_uninstall(remove_data, is_en, cleanup, p);
                         });
                     }
                 }
