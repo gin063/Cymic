@@ -43,6 +43,7 @@ impl Default for MediaStatePayload {
 pub struct SmtcController {
     latest: Arc<Mutex<Option<MediaStatePayload>>>,
     spotify_only: Arc<AtomicBool>,
+    media_playing: Arc<AtomicBool>,
 }
 
 impl SmtcController {
@@ -50,7 +51,12 @@ impl SmtcController {
         Self {
             latest: Arc::new(Mutex::new(None)),
             spotify_only: Arc::new(AtomicBool::new(true)),
+            media_playing: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn media_playing_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.media_playing)
     }
 
     pub fn latest_state(&self) -> Option<MediaStatePayload> {
@@ -75,13 +81,14 @@ impl SmtcController {
     pub fn spawn_watcher(&self, app: AppHandle) {
         let latest = Arc::clone(&self.latest);
         let spotify_only = Arc::clone(&self.spotify_only);
+        let media_playing = Arc::clone(&self.media_playing);
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
-            windows_impl::run_watcher_loop(app, latest, spotify_only);
+            windows_impl::run_watcher_loop(app, latest, spotify_only, media_playing);
 
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = (app, latest, spotify_only);
+                let _ = (app, latest, spotify_only, media_playing);
             }
         });
     }
@@ -453,6 +460,7 @@ mod windows_impl {
         app: AppHandle,
         latest: Arc<Mutex<Option<MediaStatePayload>>>,
         spotify_only: Arc<AtomicBool>,
+        media_playing: Arc<AtomicBool>,
     ) {
         let Ok(manager) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .and_then(|op| op.get())
@@ -469,6 +477,7 @@ mod windows_impl {
         loop {
             let only = spotify_only.load(Ordering::Relaxed);
             let mut is_playing_now = false;
+            let mut is_audible_now = false;
             if let Some(session) = pick_session(&manager, only) {
                 if let Some((payload, cover_changed)) = snapshot_session(
                     &session,
@@ -478,6 +487,7 @@ mod windows_impl {
                     &mut last_vol_poll,
                 ) {
                     is_playing_now = payload.is_playing;
+                    is_audible_now = payload.is_playing && !payload.muted && payload.volume > 0.01;
                     // Keep full snapshot (including cover) in `latest` for `media_get_state`
                     if let Ok(mut guard) = latest.lock() {
                         *guard = Some(payload.clone());
@@ -525,6 +535,7 @@ mod windows_impl {
                     }
                 }
             }
+            media_playing.store(is_audible_now, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(if is_playing_now { 120 } else { 220 }));
         }
     }

@@ -1116,8 +1116,13 @@ pub fn run() {
             let island_visible = Arc::new(AtomicBool::new(true));
 
             let app_handle = app.handle().clone();
+            let media_playing = smtc.media_playing_flag();
             smtc.spawn_watcher(app_handle.clone());
-            audio_fft::spawn_audio_spectrum_worker(app_handle, Arc::clone(&island_visible));
+            audio_fft::spawn_audio_spectrum_worker(
+                app_handle,
+                Arc::clone(&island_visible),
+                media_playing,
+            );
 
             let bounds_for_poller = Arc::clone(&bounds);
             let geom_for_poller = Arc::clone(&geom);

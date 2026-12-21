@@ -157,7 +157,7 @@ interface DynamicIslandProps {
     addCurrentTrack: boolean,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  onPlayUri: (uri: string) => void;
+  onPlayUri: (uri: string, queueUris?: string[]) => void;
   onPlayAlbumTrack: (albumUri: string, offsetPosition: number) => void;
   onPlayContext: (contextUri: string, offsetPosition?: number, offsetUri?: string) => void;
   onConnectByok: (clientId: string) => Promise<boolean>;
@@ -1252,6 +1252,14 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
   });
 }
 
+function buildOrderedQueueUris(tracks: QueueTrackItem[], startIdx: number): string[] {
+  if (tracks.length === 0) return [];
+  const ordered = [...tracks.slice(startIdx), ...tracks.slice(0, startIdx)];
+  return ordered
+    .map((tr) => tr.uri || (tr.id ? `spotify:track:${tr.id}` : ""))
+    .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+}
+
 /**
  * Shared scroll-preserving 2D GPU FLIP hook for Queue, Recently Played, and Library (both 1D list & 2D grid):
  * - Tracks live viewport `scrollTop` via a zero-cost passive scroll listener so clicking items deep
@@ -1525,7 +1533,7 @@ const RecentTrackList = memo(function RecentTrackList({
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   activeMenuUri: string | null;
-  onPlayUri: (uri: string) => void;
+  onPlayUri: (uri: string, queueUris?: string[]) => void;
   onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -5021,7 +5029,7 @@ export function DynamicIsland({
                   <div className="drawer-empty">{t("noMatchingTracks", locale)}</div>
                 ) : (
                   <div className="catalog-section">
-                    {searchResults!.tracks.map((tr) => {
+                    {searchResults!.tracks.map((tr, idx) => {
                       const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
                       return (
                         <div key={tr.id} className="queue-item is-cover-play-only">
@@ -5036,7 +5044,7 @@ export function DynamicIsland({
                               className="queue-cover-play"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onPlayUri(trUri);
+                                onPlayUri(trUri, buildOrderedQueueUris(searchResults!.tracks, idx));
                               }}
                               aria-label={`播放 ${tr.title}`}
                             >
@@ -5674,7 +5682,7 @@ export function DynamicIsland({
                           className="queue-cover-play"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onPlayUri(trUri);
+                            onPlayUri(trUri, buildOrderedQueueUris(artistDetail.top_tracks, i));
                           }}
                           aria-label={`播放 ${tr.title}`}
                         >

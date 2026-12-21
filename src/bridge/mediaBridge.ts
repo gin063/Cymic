@@ -1255,7 +1255,7 @@ export interface MediaBridgeApi {
     addCurrentTrack: boolean,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  playUri: (uri: string) => void;
+  playUri: (uri: string, queueUris?: string[]) => void;
   playAlbumTrack: (albumUri: string, offsetPosition: number) => void;
   playContext: (contextUri: string, offsetPosition?: number, offsetUri?: string) => void;
   connectByok: (clientId: string) => Promise<boolean>;
@@ -3350,10 +3350,35 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const playUri = useCallback(
-    (uri: string) => {
+    (uri: string, queueUris?: string[]) => {
       if (!uri) return;
       if (!isTauri) return;
-      void invokeTauri("spotify_play_uris", { uris: [uri] })
+
+      // Build ordered deduplicated URI batch starting with `uri` so Search results & Artist Top Tracks
+      // populate Spotify's Up Next queue instead of stopping after a single track.
+      const seen = new Set<string>([uri]);
+      const rest: string[] = [];
+      if (Array.isArray(queueUris)) {
+        for (const candidate of queueUris) {
+          if (!candidate || candidate.startsWith("spotify:local:") || seen.has(candidate)) {
+            continue;
+          }
+          seen.add(candidate);
+          rest.push(candidate);
+        }
+      }
+      if (rest.length > 1 && mediaRef.current.shuffle) {
+        for (let i = rest.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = rest[i];
+          rest[i] = rest[j];
+          rest[j] = tmp;
+        }
+        managedShuffleRef.current = true;
+      }
+      const batch = [uri, ...rest].slice(0, 75);
+
+      void invokeTauri("spotify_play_uris", { uris: batch })
         .then(() => {
           scheduleQueueAutoRefresh([550, 1400]);
         })
