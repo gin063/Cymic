@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   Unlink,
+  X,
 } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
 
@@ -58,6 +59,7 @@ interface TrayMenuCardProps {
   onDisconnectByok: () => void;
   onCheckUpdate: () => void;
   onStartUpdate: () => void;
+  onCancelUpdate: () => void;
   onApplyRestart: () => void;
   onOpenSupport: (channel: "kofi" | "afdian") => void;
   onQuit: () => void;
@@ -198,6 +200,7 @@ export function TrayMenuCard({
   onDisconnectByok,
   onCheckUpdate,
   onStartUpdate,
+  onCancelUpdate,
   onApplyRestart,
   onOpenSupport,
   onQuit,
@@ -514,7 +517,23 @@ export function TrayMenuCard({
                       <Download size={13.5} strokeWidth={2.05} />
                       <span>{t("trayUpdating", locale)}</span>
                     </span>
-                    <span className="tray-update-pct">{updateState.percent}%</span>
+                    <span className="tray-update-progress-right">
+                      <span className="tray-update-pct">{updateState.percent}%</span>
+                      {updateState.phase === "downloading" && (
+                        <button
+                          type="button"
+                          className="tray-update-cancel-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCancelUpdate();
+                          }}
+                          title={t("trayCancelUpdate", locale)}
+                          aria-label={t("trayCancelUpdate", locale)}
+                        >
+                          <X size={11.5} strokeWidth={2.2} />
+                        </button>
+                      )}
+                    </span>
                   </span>
                 </div>
               ) : updateState.phase === "ready" && !restartDeferred ? (

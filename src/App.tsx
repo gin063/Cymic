@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMediaBridge } from "./bridge/mediaBridge";
 import { DynamicIsland } from "./components/DynamicIsland";
 import { PreviewStage } from "./components/PreviewStage";
@@ -46,6 +46,7 @@ export function App() {
   const [trayMenu, setTrayMenu] = useState<TrayMenuState>(CLOSED_TRAY_MENU);
   const [connectSpotifyTick, setConnectSpotifyTick] = useState(0);
   const [updateState, setUpdateState] = useState<AppUpdateState>(INITIAL_UPDATE_STATE);
+  const updateCancelGuardRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("tauri-runtime", bridge.isTauri);
@@ -95,18 +96,31 @@ export function App() {
       }>("app://update-progress", (ev) => {
         const p = ev.payload;
         if (p.phase === "ready") {
+          updateCancelGuardRef.current = false;
           setUpdateState({
             phase: "ready",
             latestVersion: p.version,
             percent: 100,
           });
+        } else if (p.phase === "cancelled") {
+          updateCancelGuardRef.current = false;
+          setUpdateState((cur) => {
+            const ver = p.version || cur.latestVersion;
+            return ver
+              ? { phase: "available", latestVersion: ver, percent: 0 }
+              : INITIAL_UPDATE_STATE;
+          });
         } else if (p.phase === "error") {
+          updateCancelGuardRef.current = false;
           setUpdateState((cur) => ({
             phase: "error",
             latestVersion: p.version || cur.latestVersion,
             percent: 0,
             errorMsg: p.message ? localizeRuntimeMessage(p.message) : undefined,
           }));
+        } else if (updateCancelGuardRef.current) {
+          // Ignore stale in-flight downloading/verifying events emitted right before cancel landed
+          return;
         } else if (p.phase === "verifying") {
           setUpdateState({
             phase: "verifying",
@@ -310,6 +324,7 @@ export function App() {
 
   const handleStartUpdate = useCallback(() => {
     if (!bridge.isTauri) return;
+    updateCancelGuardRef.current = false;
     setUpdateState((cur) => ({
       phase: "downloading",
       latestVersion: cur.latestVersion,
@@ -325,7 +340,16 @@ export function App() {
           });
         })
         .catch((err) => {
-          const localized = localizeRuntimeMessage(String(err));
+          const raw = String(err);
+          if (raw.includes("__UPDATE_CANCELLED__")) {
+            setUpdateState((cur) =>
+              cur.latestVersion
+                ? { phase: "available", latestVersion: cur.latestVersion, percent: 0 }
+                : INITIAL_UPDATE_STATE
+            );
+            return;
+          }
+          const localized = localizeRuntimeMessage(raw);
           bridge.showToast(localized);
           setUpdateState((cur) => ({
             phase: "error",
@@ -336,6 +360,19 @@ export function App() {
         })
     );
   }, [bridge]);
+
+  const handleCancelUpdate = useCallback(() => {
+    updateCancelGuardRef.current = true;
+    setUpdateState((cur) =>
+      cur.latestVersion
+        ? { phase: "available", latestVersion: cur.latestVersion, percent: 0 }
+        : INITIAL_UPDATE_STATE
+    );
+    if (!bridge.isTauri) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke("updater_cancel_update").catch(() => {})
+    );
+  }, [bridge.isTauri]);
 
   const handleApplyRestart = useCallback(() => {
     if (!bridge.isTauri) return;
@@ -471,6 +508,7 @@ export function App() {
           updateState={updateState}
           onCheckUpdate={handleCheckUpdate}
           onStartUpdate={handleStartUpdate}
+          onCancelUpdate={handleCancelUpdate}
           onApplyRestart={handleApplyRestart}
           onOpenSupport={handleTrayOpenSupport}
           onQuit={handleTrayQuit}
@@ -519,6 +557,7 @@ export function App() {
           updateState={updateState}
           onCheckUpdate={handleCheckUpdate}
           onStartUpdate={handleStartUpdate}
+          onCancelUpdate={handleCancelUpdate}
           onApplyRestart={handleApplyRestart}
           onOpenSupport={handleTrayOpenSupport}
           onQuit={() => {}}

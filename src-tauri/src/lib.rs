@@ -800,6 +800,11 @@ async fn updater_start_update(
 }
 
 #[tauri::command]
+fn updater_cancel_update(state: State<'_, AppState>) {
+    state.updater.cancel_download();
+}
+
+#[tauri::command]
 async fn updater_apply_and_restart(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1236,6 +1241,7 @@ pub fn run() {
             tray_action_open_support,
             updater_check,
             updater_start_update,
+            updater_cancel_update,
             updater_apply_and_restart,
             tray_action_quit,
         ])

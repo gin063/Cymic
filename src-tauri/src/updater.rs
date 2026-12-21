@@ -15,13 +15,14 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/gin063/Cymic/releases/latest";
@@ -64,6 +65,8 @@ struct StagedUpdate {
 
 pub struct AppUpdater {
     busy: AtomicBool,
+    cancelled: AtomicBool,
+    cancel_notify: Notify,
     latest_info: Mutex<Option<UpdateCheckResult>>,
     staged: Mutex<Option<StagedUpdate>>,
 }
@@ -72,9 +75,16 @@ impl AppUpdater {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             busy: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
             latest_info: Mutex::new(None),
             staged: Mutex::new(None),
         })
+    }
+
+    pub fn cancel_download(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn current_version() -> &'static str {
@@ -115,6 +125,7 @@ impl AppUpdater {
         let resp = client
             .get(GITHUB_LATEST_RELEASE_URL)
             .header("Accept", "application/vnd.github+json")
+            .header("Cache-Control", "no-cache")
             .send()
             .await
             .map_err(|_| "检查更新超时或网络不可达".to_string())?;
@@ -227,7 +238,9 @@ impl AppUpdater {
             return Err("正在下载更新，请稍候".to_string());
         }
 
+        self.cancelled.store(false, Ordering::SeqCst);
         let res = self.download_and_stage_inner(app).await;
+        self.cancelled.store(false, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
         res
     }
@@ -288,7 +301,16 @@ impl AppUpdater {
                 format!("初始化下载失败: {e}")
             })?;
 
-        let mut resp = client.get(url).send().await.map_err(|_| {
+        let Some(send_res) =
+            race_with_cancel(client.get(url).send(), &self.cancelled, &self.cancel_notify).await
+        else {
+            drop(out_file);
+            let _ = fs::remove_file(&staged_path);
+            emit("cancelled", 0, None);
+            return Err("__UPDATE_CANCELLED__".to_string());
+        };
+
+        let mut resp = send_res.map_err(|_| {
             let _ = fs::remove_file(&staged_path);
             let msg = "下载更新失败，请检查网络连接".to_string();
             emit("error", 0, Some(msg.clone()));
@@ -310,12 +332,24 @@ impl AppUpdater {
         let mut header_len: usize = 0;
 
         loop {
-            let chunk = match resp.chunk().await {
+            let Some(chunk_res) =
+                race_with_cancel(resp.chunk(), &self.cancelled, &self.cancel_notify).await
+            else {
+                drop(out_file);
+                let _ = fs::remove_file(&staged_path);
+                emit("cancelled", 0, None);
+                return Err("__UPDATE_CANCELLED__".to_string());
+            };
+            let chunk = match chunk_res {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(_) => {
                     drop(out_file);
                     let _ = fs::remove_file(&staged_path);
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        emit("cancelled", 0, None);
+                        return Err("__UPDATE_CANCELLED__".to_string());
+                    }
                     let msg = "下载中断，请重试".to_string();
                     emit("error", 0, Some(msg.clone()));
                     return Err(msg);
@@ -437,6 +471,37 @@ impl AppUpdater {
     }
 }
 
+async fn race_with_cancel<F, T>(
+    fut: F,
+    cancelled: &AtomicBool,
+    cancel_notify: &Notify,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut notified = std::pin::pin!(cancel_notify.notified());
+    std::future::poll_fn(|cx| {
+        if cancelled.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(val) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(val));
+        }
+        if notified.as_mut().poll(cx).is_ready() {
+            if cancelled.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(None);
+            }
+            notified.set(cancel_notify.notified());
+            if notified.as_mut().poll(cx).is_ready() && cancelled.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(None);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 fn sibling_with_suffix(exe_path: &Path, suffix: &str) -> Option<PathBuf> {
     let file_name = exe_path.file_name()?.to_string_lossy();
     Some(exe_path.with_file_name(format!("{}{}", file_name, suffix)))
@@ -533,5 +598,28 @@ mod tests {
             sibling_with_suffix(&p, ".old"),
             Some(PathBuf::from(r"C:\Users\Demo\AppData\Local\Cymic\cymic.exe.old"))
         );
+    }
+
+    #[test]
+    fn test_race_with_cancel_aborts_stalled_future() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let updater = AppUpdater::new();
+        let updater_clone = Arc::clone(&updater);
+        let result = rt.block_on(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                updater_clone.cancel_download();
+            });
+            race_with_cancel(
+                std::future::pending::<u32>(),
+                &updater.cancelled,
+                &updater.cancel_notify,
+            )
+            .await
+        });
+        assert_eq!(result, None);
     }
 }
