@@ -1,5 +1,18 @@
 # CHANGELOG — Cymic
 
+## 2026-12-21 — v1.0.4-dev.1 英文版 README / 用户手册双语切换 + 修复卸载程序直点进安装页与安装器四角白边
+
+### 做了什么
+- **内部版本锚点 `v1.0.4-dev.1`（[installer/src/main.rs](installer/src/main.rs) + [installer/Cargo.toml](installer/Cargo.toml) + [installer/ui/index.html](installer/ui/index.html) + [README.md](README.md) + [README_EN.md](README_EN.md) + [docs/USER_GUIDE.md](docs/USER_GUIDE.md) + [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)）**：
+  - **修复直接双击 `uninstall.exe` 打开安装界面**：`installer/src/main.rs` 除识别系统控制面板传入的 `--uninstall` 参数外，同时检测当前可执行文件名包含 `uninstall` 即自动进入卸载模式（窗口标题同步为 `Uninstall Cymic`）。
+  - **彻底根除安装器四角裁切白边**：启用 Win32 `CreateRoundRectRgn` + `SetWindowRgn` 按当前显示器 DPI 精确裁切 24px 圆角轮廓，配合 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` 消除 Win11 默认矩形描边光晕，并将 WebView2/页面底色统一为 `#08080c`（零启动白闪、零四角白三角），且在 `ScaleFactorChanged / Resized / Ready` 事件同步重裁。
+  - **GitHub 主页与用户手册双语化**：新增完整地道英文版 [README_EN.md](README_EN.md) 与 [docs/USER_GUIDE_EN.md](docs/USER_GUIDE_EN.md)（内嵌全部高清渲染图），并在中英两版顶部加入醒目的一键双语切换导航。
+
+### 验证
+- `installer` `cargo build --release` 通过（0 警告）。
+
+---
+
 ## 2026-12-21 — v1.0.3 正式发版（应用内自动更新 + 全站多语言彻底补齐）
 
 ### 做了什么

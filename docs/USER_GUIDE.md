@@ -1,5 +1,7 @@
 # Cymic 用户操作手册（v1.0.3）
 
+**简体中文** · [English](USER_GUIDE_EN.md)
+
 Cymic 是一款面向 Windows 10 / 11 的黑曜石浮岛声学悬浮播放器，围绕 **Spotify 桌面端** 深度适配，同时兼容任意支持 Windows SMTC 的媒体播放器。
 
 ![Cymic 四态浮岛与声学总览](showcase/01-hero.png)

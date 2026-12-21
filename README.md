@@ -6,6 +6,8 @@
 
 基于 **Tauri v2 · Rust · React 19 · TypeScript · Motion · WebGL2 · Windows SMTC · WASAPI Loopback · Spotify BYOK (PKCE)** 构建
 
+**简体中文** · [English](README_EN.md)
+
 [下载最新版本](../../releases) · [用户操作手册](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [Ko-fi 赞赏](https://ko-fi.com/gin063) · [爱发电赞助](https://afdian.com/a/gin063)
 
 </div>

@@ -26,6 +26,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Globalization::GetUserDefaultUILanguage,
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE},
+            Gdi::{CreateRoundRectRgn, SetWindowRgn},
+        },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -431,9 +435,45 @@ fn spawn_deferred_self_cleanup(uninstaller_exe: &Path, install_dir: &Path) {
         .spawn();
 }
 
+fn apply_rounded_window_clip(window: &tao::window::Window, logical_radius: f64) {
+    let hwnd = HWND(window.hwnd() as *mut _);
+    let size = window.inner_size();
+    let scale = window.scale_factor().max(1.0);
+    let w = size.width as i32;
+    let h = size.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // Exact 24px-scaled rounded clip region removes Win32/WebView2 white corner artifacts cleanly
+    let diam = ((logical_radius * 2.0 * scale).round() as i32).max(2);
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+        if !rgn.is_invalid() {
+            // SetWindowRgn takes ownership of `rgn` when it succeeds
+            let _ = SetWindowRgn(hwnd, rgn, true);
+        }
+        // Suppress Windows 11 default rectangular DWM border halo around the custom rounded silhouette
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let is_uninstall = args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall"));
+    // Enter uninstall mode both when invoked via Control Panel (`--uninstall`) AND when the user
+    // directly double-clicks `uninstall.exe` inside the installation folder!
+    let exe_is_uninstaller = env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .map(|name| name.contains("uninstall"))
+        .unwrap_or(false);
+    let is_uninstall = exe_is_uninstaller
+        || args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall"));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -442,14 +482,16 @@ fn main() {
     let win_h = 444.0_f64;
 
     let window = WindowBuilder::new()
-        .with_title("Cymic Setup")
+        .with_title(if is_uninstall { "Uninstall Cymic" } else { "Cymic Setup" })
         .with_inner_size(LogicalSize::new(win_w, win_h))
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(false)
         .with_resizable(false)
         .with_visible(false)
         .build(&event_loop)
         .expect("Failed to create installer window");
+
+    apply_rounded_window_clip(&window, 24.0);
 
     // Center window on primary monitor cleanly
     if let Some(monitor) = window.primary_monitor().or_else(|| window.current_monitor()) {
@@ -467,8 +509,8 @@ fn main() {
 
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_transparent(true)
-        .with_background_color((0, 0, 0, 0))
+        .with_transparent(false)
+        .with_background_color((8, 8, 12, 255))
         .with_devtools(false)
         .with_html(INDEX_HTML)
         .with_ipc_handler(move |req| {
@@ -487,6 +529,12 @@ fn main() {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Resized(_),
+                ..
+            } => {
+                apply_rounded_window_clip(&window, 24.0);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -524,6 +572,7 @@ fn main() {
                         });
                         let js = format!("window.__CYMIC_SETUP__.init({cfg});");
                         let _ = webview.evaluate_script(&js);
+                        apply_rounded_window_clip(&window, 24.0);
                         window.set_visible(true);
                         window.set_focus();
                     }
