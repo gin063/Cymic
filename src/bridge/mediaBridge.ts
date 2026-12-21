@@ -47,6 +47,45 @@ const DEFAULT_BYOK: ByokStatus = {
 };
 
 const SESSION_CACHE_KEY = "pulse_island_session_cache_v1";
+const HD_COVER_CACHE_KEY = "cymic_hd_cover_cache_v1";
+const MAX_HD_COVER_CACHE = 400;
+
+function loadPersistedHdCovers(): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const raw = window.localStorage.getItem(HD_COVER_CACHE_KEY);
+    if (!raw) return map;
+    const entries = JSON.parse(raw);
+    if (!Array.isArray(entries)) return map;
+    for (const pair of entries) {
+      if (
+        Array.isArray(pair) &&
+        typeof pair[0] === "string" &&
+        typeof pair[1] === "string" &&
+        pair[1].startsWith("https://")
+      ) {
+        map.set(pair[0], pair[1]);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return map;
+}
+
+let hdCoverSaveTimer: number | null = null;
+function schedulePersistHdCovers(cache: Map<string, string>): void {
+  if (hdCoverSaveTimer !== null) return;
+  hdCoverSaveTimer = window.setTimeout(() => {
+    hdCoverSaveTimer = null;
+    try {
+      const entries = Array.from(cache.entries()).slice(-MAX_HD_COVER_CACHE);
+      window.localStorage.setItem(HD_COVER_CACHE_KEY, JSON.stringify(entries));
+    } catch {
+      // ignore quota errors
+    }
+  }, 1200);
+}
 
 function isWaitingPlaceholder(title?: string | null): boolean {
   if (!title) return true;
@@ -1442,7 +1481,36 @@ export function useMediaBridge(): MediaBridgeApi {
   const [searchResults, setSearchResults] = useState<SearchResultPayload | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchSeqRef = useRef(0);
-  const hdCoverCacheRef = useRef<Map<string, string>>(new Map());
+  const hdCoverCacheRef = useRef<Map<string, string>>(loadPersistedHdCovers());
+  const rememberHdCover = useCallback((title?: string, artist?: string, hdUrl?: string) => {
+    if (!title || !hdUrl || !hdUrl.startsWith("https://")) return;
+    const key = `${title}|${artist ?? ""}`;
+    const cache = hdCoverCacheRef.current;
+    const existing = cache.get(key);
+    if (existing === hdUrl) return;
+    if (existing !== undefined) cache.delete(key);
+    cache.set(key, hdUrl);
+    while (cache.size > MAX_HD_COVER_CACHE) {
+      const first = cache.keys().next().value;
+      if (first === undefined) break;
+      cache.delete(first);
+    }
+    schedulePersistHdCovers(cache);
+  }, []);
+  const rememberHdTracks = useCallback(
+    (
+      tracks: Array<{ title?: string; artist?: string; hd_cover_url?: string }>,
+      fallbackHdUrl?: string
+    ) => {
+      for (const tr of tracks) {
+        const hd = tr.hd_cover_url || fallbackHdUrl;
+        if (hd && hd.startsWith("https://")) {
+          rememberHdCover(tr.title, tr.artist, hd);
+        }
+      }
+    },
+    [rememberHdCover]
+  );
   const lastPaletteSrcRef = useRef<string>("");
   const preloadedHdRef = useRef<Set<string>>(new Set());
   const prevTrackMetaRef = useRef<{ title: string; artist: string } | null>(null);
@@ -1727,12 +1795,7 @@ export function useMediaBridge(): MediaBridgeApi {
         const nextHdCover = extra.hd_cover_url ?? prev.hdCoverUrl;
         if (nextHdCover && prev.title && extra.track_title) {
           const cacheKey = `${prev.title}|${prev.artist}`;
-          const cache = hdCoverCacheRef.current;
-          if (cache.size > 160) {
-            const first = cache.keys().next().value;
-            if (first !== undefined) cache.delete(first);
-          }
-          cache.set(cacheKey, nextHdCover);
+          rememberHdCover(prev.title, prev.artist, nextHdCover);
           applyHdPalette(nextHdCover, cacheKey);
         }
         const nextArtistId = extra.artist_id ?? prev.artistId;
@@ -1900,6 +1963,7 @@ export function useMediaBridge(): MediaBridgeApi {
           }
 
           if (cleaned.length > 0) {
+            rememberHdTracks(cleaned);
             liveQueueSyncedThisBoot = true;
             setQueue(cleaned);
           } else if (mediaRef.current.isPlaying && hasLiveSessionRef.current) {
@@ -3137,6 +3201,7 @@ export function useMediaBridge(): MediaBridgeApi {
             artistName: nameHint,
           });
           if (detail) {
+            rememberHdTracks(detail.top_tracks);
             lruSet(artistCacheRef.current, artistId, detail, 20);
             if (artistReqSeqRef.current === reqSeq) {
               setArtistDetail(detail);
@@ -3249,6 +3314,7 @@ export function useMediaBridge(): MediaBridgeApi {
             albumId,
           });
           if (detail) {
+            rememberHdTracks(detail.tracks, detail.cover_url);
             lruSet(albumCacheRef.current, albumId, detail, 20);
             if (albumReqSeqRef.current === reqSeq) {
               setAlbumDetail(detail);
@@ -3492,6 +3558,7 @@ export function useMediaBridge(): MediaBridgeApi {
                 : resolvedName,
             cover_url: rawDetail.cover_url || resolvedCover,
           };
+          rememberHdTracks(detail.tracks);
           lruSet(playlistCacheRef.current, playlistId, detail, 12);
           if (seq === playlistLoadSeqRef.current) {
             setPlaylistDetail(detail);
@@ -4069,6 +4136,7 @@ export function useMediaBridge(): MediaBridgeApi {
         .then((list) => {
           setRecentNeedsReauth(false);
           if (Array.isArray(list)) {
+            rememberHdTracks(list);
             setRecentTracks(list);
           }
         })
