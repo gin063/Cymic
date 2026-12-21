@@ -1268,44 +1268,27 @@ function useViewportFlip(
 ) {
   const prevRectsRef = useRef<Map<string, { left: number; top: number; height: number }>>(new Map());
   const lastListElRef = useRef<HTMLDivElement | null>(null);
-  const boundScrollElRef = useRef<HTMLElement | null>(null);
-  const scrollCleanupRef = useRef<(() => void) | null>(null);
   const liveScrollTopRef = useRef<number>(0);
   const animsRef = useRef<Animation[]>([]);
 
-  // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport whenever mounted
+  // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport (self-cleaning, StrictMode-safe;
+  // NEVER touches `animsRef` so StrictMode's post-layout useEffect cleanup cannot kill WAAPI cascades!)
   useEffect(() => {
     const listEl = listRef.current;
     const scrollEl = (listEl?.closest(".smooth-scroll-viewport") as HTMLElement | null) ?? null;
-    if (scrollEl === boundScrollElRef.current) return;
-
-    scrollCleanupRef.current?.();
-    scrollCleanupRef.current = null;
-    boundScrollElRef.current = scrollEl;
-
-    if (scrollEl) {
-      liveScrollTopRef.current = scrollEl.scrollTop;
-      const onScroll = () => {
-        liveScrollTopRef.current = scrollEl.scrollTop;
-      };
-      scrollEl.addEventListener("scroll", onScroll, { passive: true });
-      scrollCleanupRef.current = () => {
-        scrollEl.removeEventListener("scroll", onScroll);
-      };
-    } else {
+    if (!scrollEl) {
       liveScrollTopRef.current = 0;
+      return;
     }
-  }, [listRef, keySignature]);
-
-  useEffect(() => {
-    return () => {
-      scrollCleanupRef.current?.();
-      scrollCleanupRef.current = null;
-      boundScrollElRef.current = null;
-      for (const a of animsRef.current) a.cancel();
-      animsRef.current = [];
+    liveScrollTopRef.current = scrollEl.scrollTop;
+    const onScroll = () => {
+      liveScrollTopRef.current = scrollEl.scrollTop;
     };
-  }, []);
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scrollEl.removeEventListener("scroll", onScroll);
+    };
+  }, [listRef, keySignature]);
 
   useLayoutEffect(() => {
     const listEl = listRef.current;
@@ -1456,11 +1439,12 @@ function useViewportFlip(
     animsRef.current = running;
 
     return () => {
+      const cleanedBeforeFirstPaint = clearCascadeRaf !== null;
       if (clearCascadeRaf !== null) {
         window.cancelAnimationFrame(clearCascadeRaf);
       }
       for (const a of running) a.cancel();
-      if (isFreshMount) {
+      if (isFreshMount && cleanedBeforeFirstPaint) {
         lastListElRef.current = null;
         prevRectsRef.current = new Map();
       }
