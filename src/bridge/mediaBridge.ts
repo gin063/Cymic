@@ -1662,6 +1662,7 @@ export function useMediaBridge(): MediaBridgeApi {
 
   const syncSpotifyExtra = useCallback(async (): Promise<RustSpotifyExtraState | null> => {
     if (!isTauri || !byokRef.current.connected) return null;
+    if ((mediaRef.current.sourceApp || "Spotify") !== "Spotify") return null;
     try {
       const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
       if (!extra) return null;
@@ -2077,7 +2078,8 @@ export function useMediaBridge(): MediaBridgeApi {
             payload.album,
             payload.duration_sec
           );
-          if (byokRef.current.connected) {
+          const isSpotifySource = (payload.source_app || "Spotify") === "Spotify";
+          if (isSpotifySource && byokRef.current.connected) {
             // Reuse queued/cached 640px HD cover immediately at t=0ms (zero SMTC->HD shift!),
             // and re-extract palette from the latest HD cover when available
             const immediateHd = matchedQueueHd || hdCoverCacheRef.current.get(trackKey);
@@ -2112,6 +2114,22 @@ export function useMediaBridge(): MediaBridgeApi {
               window.setTimeout(() => void syncSpotifyExtra(), delay)
             );
             scheduleQueueAutoRefresh([850, 2000]);
+          } else {
+            // Non-Spotify media source (e.g. YouTube / YouTube Music / local player):
+            // clear previous Spotify HD cover & track IDs immediately and skip Spotify API polls.
+            for (const id of extraSyncTimersRef.current) {
+              window.clearTimeout(id);
+            }
+            extraSyncTimersRef.current = [];
+            setMedia((prev) => ({
+              ...prev,
+              trackId: undefined,
+              trackUri: undefined,
+              hdCoverUrl: undefined,
+              artistId: undefined,
+              albumId: undefined,
+              albumUri: undefined,
+            }));
           }
         }
 

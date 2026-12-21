@@ -632,11 +632,69 @@ async fn spotify_search(
     state.spotify.search_catalog(query).await
 }
 
+/// Toggles click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED`) directly on the Win32 HWND while
+/// PERMANENTLY enforcing `WS_EX_TOOLWINDOW` (and stripping `WS_EX_APPWINDOW`).
+/// Why: `tao`'s `set_ignore_cursor_events()` rewrites `GWL_EXSTYLE` from scratch without
+/// `WS_EX_TOOLWINDOW`, causing Chromium's `NativeWindowOcclusionTrackerWin` to treat the full-work-area
+/// topmost overlay as a solid occluding window whenever click-through turns off (blanking YouTube /
+/// browser videos to grey on hover, drag, or tray open). `WS_EX_TOOLWINDOW` permanently exempts the
+/// overlay from native occlusion tracking across Chrome, Edge, Electron, and DWM.
+fn set_overlay_click_through(window: &WebviewWindow, ignore: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let win = window.clone();
+        window
+            .run_on_main_thread(move || {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+                    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+                };
+                let Ok(raw_hwnd) = win.hwnd() else {
+                    return;
+                };
+                let hwnd = HWND(raw_hwnd.0 as *mut _);
+                unsafe {
+                    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    let passthrough_bits = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as i32;
+                    let mut next = (cur | WS_EX_TOOLWINDOW.0 as i32) & !(WS_EX_APPWINDOW.0 as i32);
+                    if ignore {
+                        next |= passthrough_bits;
+                    } else {
+                        next &= !passthrough_bits;
+                    }
+                    if next != cur {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window
+            .set_ignore_cursor_events(ignore)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
 fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
-    window
-        .set_ignore_cursor_events(ignore)
-        .map_err(|e| e.to_string())
+    set_overlay_click_through(&window, ignore)
 }
 
 #[tauri::command]
@@ -665,7 +723,7 @@ fn set_island_dragging(window: WebviewWindow, state: State<'_, AppState>, draggi
         b.drag_updated_ms = if dragging { now_epoch_ms() } else { 0 };
     }
     if dragging {
-        let _ = window.set_ignore_cursor_events(false);
+        let _ = set_overlay_click_through(&window, false);
     }
 }
 
@@ -674,14 +732,14 @@ fn tray_menu_set_open(window: WebviewWindow, state: State<'_, AppState>, open: b
     state.tray_menu_open.store(open, Ordering::Relaxed);
     if open {
         state.tray_menu_acked.store(true, Ordering::Relaxed);
-        let _ = window.set_ignore_cursor_events(false);
+        let _ = set_overlay_click_through(&window, false);
     } else {
         state.tray_menu_acked.store(false, Ordering::Relaxed);
         state
             .tray_last_closed_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
         if !state.island_visible.load(Ordering::Relaxed) {
-            let _ = window.set_ignore_cursor_events(true);
+            let _ = set_overlay_click_through(&window, true);
         }
     }
 }
@@ -815,19 +873,19 @@ fn spawn_hover_wake_poller(
                 if !acked && opened_at > 0 && now_epoch_ms().saturating_sub(opened_at) > 900 {
                     tray_menu_open.store(false, Ordering::Relaxed);
                     last_inside = false;
-                    let _ = window.set_ignore_cursor_events(true);
+                    let _ = set_overlay_click_through(&window, true);
                     continue;
                 }
                 if !last_inside {
                     last_inside = true;
-                    let _ = window.set_ignore_cursor_events(false);
+                    let _ = set_overlay_click_through(&window, false);
                 }
                 continue;
             }
             if !island_visible.load(Ordering::Relaxed) {
                 if last_inside {
                     last_inside = false;
-                    let _ = window.set_ignore_cursor_events(true);
+                    let _ = set_overlay_click_through(&window, true);
                 }
                 continue;
             }
@@ -850,7 +908,7 @@ fn spawn_hover_wake_poller(
                     drag_btn_released_since = None;
                     if !last_inside {
                         last_inside = true;
-                        let _ = window.set_ignore_cursor_events(false);
+                        let _ = set_overlay_click_through(&window, false);
                     }
                     continue;
                 } else {
@@ -865,7 +923,7 @@ fn spawn_hover_wake_poller(
                     } else {
                         if !last_inside {
                             last_inside = true;
-                            let _ = window.set_ignore_cursor_events(false);
+                            let _ = set_overlay_click_through(&window, false);
                         }
                         continue;
                     }
@@ -884,7 +942,7 @@ fn spawn_hover_wake_poller(
             let inside = pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
             if inside != last_inside {
                 last_inside = inside;
-                let _ = window.set_ignore_cursor_events(!inside);
+                let _ = set_overlay_click_through(&window, !inside);
             }
         }
     });
@@ -966,10 +1024,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
                     if let Some(win) = app.get_webview_window("main") {
                         if next_open {
-                            let _ = win.set_ignore_cursor_events(false);
+                            let _ = set_overlay_click_through(&win, false);
                             let _ = win.set_focus();
                         } else {
-                            let _ = win.set_ignore_cursor_events(true);
+                            let _ = set_overlay_click_through(&win, true);
                         }
                     }
                 }
@@ -1091,7 +1149,7 @@ pub fn run() {
                     }
                     _ => {}
                 });
-                let _ = window.set_ignore_cursor_events(true);
+                let _ = set_overlay_click_through(&window, true);
                 #[cfg(target_os = "windows")]
                 spawn_hover_wake_poller(
                     window,

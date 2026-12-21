@@ -175,7 +175,14 @@ mod windows_impl {
             "网易云音乐".to_string()
         } else if lower.contains("qqmusic") {
             "QQ音乐".to_string()
-        } else if lower.contains("chrome") || lower.contains("msedge") || lower.contains("firefox") {
+        } else if lower.contains("chrome")
+            || lower.contains("msedge")
+            || lower.contains("firefox")
+            || lower.contains("brave")
+            || lower.contains("opera")
+            || lower.contains("vivaldi")
+            || lower.contains("arc")
+        {
             "浏览器媒体".to_string()
         } else {
             aumid
@@ -205,26 +212,71 @@ mod windows_impl {
         Some(format!("data:{};base64,{}", mime, BASE64.encode(&bytes)))
     }
 
+    fn session_is_playing(sess: &GlobalSystemMediaTransportControlsSession) -> bool {
+        sess.GetPlaybackInfo()
+            .ok()
+            .and_then(|p| p.PlaybackStatus().ok())
+            .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+            .unwrap_or(false)
+    }
+
+    fn is_spotify_session(sess: &GlobalSystemMediaTransportControlsSession) -> bool {
+        sess.SourceAppUserModelId()
+            .ok()
+            .map(|aumid| aumid.to_string_lossy().to_lowercase().contains("spotify"))
+            .unwrap_or(false)
+    }
+
     fn pick_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
         spotify_only: bool,
     ) -> Option<GlobalSystemMediaTransportControlsSession> {
-        if let Ok(sessions) = manager.GetSessions() {
-            if let Ok(count) = sessions.Size() {
-                for idx in 0..count {
-                    if let Ok(sess) = sessions.GetAt(idx) {
-                        if let Ok(aumid) = sess.SourceAppUserModelId() {
-                            if aumid.to_string_lossy().to_lowercase().contains("spotify") {
+        if spotify_only {
+            if let Ok(sessions) = manager.GetSessions() {
+                if let Ok(count) = sessions.Size() {
+                    for idx in 0..count {
+                        if let Ok(sess) = sessions.GetAt(idx) {
+                            if is_spotify_session(&sess) {
                                 return Some(sess);
                             }
                         }
                     }
                 }
             }
-        }
-        if spotify_only {
             return None;
         }
+
+        // Non-Spotify-only mode:
+        // 1. Prefer Windows' active current session when it is actively playing (e.g. YouTube / YT Music)
+        if let Ok(cur) = manager.GetCurrentSession() {
+            if session_is_playing(&cur) {
+                return Some(cur);
+            }
+        }
+
+        // 2. Otherwise pick any actively playing session (preferring Spotify if multiple play concurrently)
+        if let Ok(sessions) = manager.GetSessions() {
+            if let Ok(count) = sessions.Size() {
+                let mut first_playing: Option<GlobalSystemMediaTransportControlsSession> = None;
+                for idx in 0..count {
+                    if let Ok(sess) = sessions.GetAt(idx) {
+                        if session_is_playing(&sess) {
+                            if is_spotify_session(&sess) {
+                                return Some(sess);
+                            }
+                            if first_playing.is_none() {
+                                first_playing = Some(sess);
+                            }
+                        }
+                    }
+                }
+                if let Some(playing) = first_playing {
+                    return Some(playing);
+                }
+            }
+        }
+
+        // 3. When all sessions are paused, stay on the most recently active system session
         manager.GetCurrentSession().ok()
     }
 
@@ -240,8 +292,14 @@ mod windows_impl {
         let artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
         let album = props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default();
 
+        let aumid = session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let source_app = friendly_app_name(&aumid);
+
         let mut cover_changed = false;
-        let track_key = format!("{}|{}|{}", title, artist, album);
+        let track_key = format!("{}|{}|{}|{}", source_app, title, artist, album);
         if *last_track_key != track_key {
             *last_track_key = track_key;
             *cached_cover = props
@@ -319,12 +377,6 @@ mod windows_impl {
         } else {
             (0.0, 1.0)
         };
-
-        let aumid = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default();
-        let source_app = friendly_app_name(&aumid);
 
         // Poll WASAPI per-app volume at ~2Hz instead of 12.5Hz to avoid constant COM/OpenProcess churn
         if cover_changed || last_vol_poll.elapsed() >= Duration::from_millis(480) {

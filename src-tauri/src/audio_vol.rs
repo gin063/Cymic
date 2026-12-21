@@ -121,8 +121,24 @@ mod windows_impl {
             vec!["cloudmusic".into()]
         } else if lower.contains("qq") {
             vec!["qqmusic".into()]
-        } else if lower.contains("浏览器") || lower.contains("chrome") || lower.contains("edge") {
-            vec!["chrome".into(), "msedge".into(), "firefox".into()]
+        } else if lower.contains("浏览器")
+            || lower.contains("chrome")
+            || lower.contains("edge")
+            || lower.contains("brave")
+            || lower.contains("firefox")
+            || lower.contains("opera")
+            || lower.contains("vivaldi")
+            || lower.contains("arc")
+        {
+            vec![
+                "chrome".into(),
+                "msedge".into(),
+                "firefox".into(),
+                "brave".into(),
+                "opera".into(),
+                "vivaldi".into(),
+                "arc".into(),
+            ]
         } else {
             let clean = lower
                 .split(['\\', '/', '!'])
