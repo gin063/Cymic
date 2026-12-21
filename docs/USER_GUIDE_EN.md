@@ -4,7 +4,7 @@
 
 Cymic is a floating obsidian acoustic music player for Windows 10 / 11, deeply tailored for **Spotify Desktop** while staying compatible with any media player that supports Windows SMTC.
 
-![Cymic Multi-Form Floating Island Overview](showcase/01-hero.png)
+![Cymic Multi-Form Floating Island Overview](showcase/en/01-hero.png)
 
 ---
 
@@ -18,7 +18,7 @@ Cymic is a floating obsidian acoustic music player for Windows 10 / 11, deeply t
 ### 1.2 Connecting Your Spotify Personal API (BYOK PKCE)
 Without an API connection, you still get core playback controls, per-app volume, real-time spectrums, and synced lyrics. Connecting your free personal Client ID unlocks Queue, Recent History, Library, Liked Songs, Catalog Search, External Playlist Links, Artist/Album pages, Spotify Connect device switching, and 640px HD album art.
 
-![Spotify PKCE Setup and 1:1 Poster Mode](showcase/06-byok-setup.png)
+![Spotify PKCE Setup and 1:1 Poster Mode](showcase/en/06-byok-setup.png)
 
 1. Go to the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create a free personal App.
 2. Add `http://127.0.0.1:43821/callback` under **Redirect URIs** and save (you can copy this URI with one click inside Cymic).
@@ -58,7 +58,7 @@ Without an API connection, you still get core playback controls, per-app volume,
 
 ## 3. Playback Controls & Real-Time Spectrums
 
-![Cymic Three Real-Time Audio Spectrum Engines](showcase/02-spectrums.png)
+![Cymic Three Real-Time Audio Spectrum Engines](showcase/en/02-spectrums.png)
 
 ### 3.1 Playback, Persistent Modes & Scrubbing
 - **Play / Pause, Previous, Next, Shuffle, Repeat**: Active Shuffle and Repeat states highlight in pure white with a bottom indicator dot and **persist permanently** across app restarts and track changes.
@@ -78,7 +78,7 @@ Without an API connection, you still get core playback controls, per-app volume,
 
 Click the icons along the bottom-left bar (opens a downward drawer on Small Card or a seamless side panel on Big Card):
 
-![Cymic Synced Lyrics Drawer and Seamless Play Queue](showcase/03-lyrics-queue.png)
+![Cymic Synced Lyrics Drawer and Seamless Play Queue](showcase/en/03-lyrics-queue.png)
 
 ### 4.1 Lyrics
 - Automatically fetches synced LRC via Local Cache → **LRCLIB Concurrent Timeline Consensus** (with Traditional/Simplified normalization & mismatch guard) → Kugou → NetEase, and detects instrumental tracks.
@@ -96,7 +96,7 @@ Click the icons along the bottom-left bar (opens a downward drawer on Small Card
 
 ### 4.3 Library, Playlist Details & Catalog Search
 
-![Cymic Library Grid and Spotify Connect Device Switcher](showcase/05-library-devices.png)
+![Cymic Library Grid and Spotify Connect Device Switcher](showcase/en/05-library-devices.png)
 
 - **Library Home**:
   - Top bar keeps things uncluttered: **Library + Refresh** on the left; **Search / External Playlist Link / Close** on the right.
@@ -122,7 +122,7 @@ Click the icons along the bottom-left bar (opens a downward drawer on Small Card
 
 ## 5. System Tray Menu & Keyboard Shortcuts
 
-![Cymic Custom Obsidian Tray Menu and Borderless Installer](showcase/04-tray-installer.png)
+![Cymic Custom Obsidian Tray Menu and Borderless Installer](showcase/en/04-tray-installer.png)
 
 ### System Tray (Windows Taskbar)
 - **Left-click tray icon**: Toggle Island visibility smoothly (0% GPU usage while hidden).

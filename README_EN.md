@@ -12,7 +12,7 @@ Built with **Tauri v2 · Rust · React 19 · TypeScript · Motion · WebGL2 · W
 
 </div>
 
-![Cymic Multi-Form Floating Island Overview](docs/showcase/01-hero.png)
+![Cymic Multi-Form Floating Island Overview](docs/showcase/en/01-hero.png)
 
 ---
 
@@ -22,25 +22,25 @@ Built with **Tauri v2 · Rust · React 19 · TypeScript · Motion · WebGL2 · W
 
 Captures system loopback audio natively at 60–120Hz and extracts vibrant adaptive accents from the live album artwork to drive three distinct visualizers: **Gravity Caps (Velocity Verlet physics with micro-rebound)**, **Hi-Fi VFD Matrix (12-row Schmitt-hysteresis LEDs)**, and **Mirror Needles**.
 
-![Cymic Three Real-Time Audio Spectrum Engines](docs/showcase/02-spectrums.png)
+![Cymic Three Real-Time Audio Spectrum Engines](docs/showcase/en/02-spectrums.png)
 
 ### Synced Lyrics, Live Play Queue & Seamless Drawers
 
 Unfold a downward drawer from the Small Card or a seamless side panel from the 1:1 full-bleed Big Card. Powered by a multi-source **LRCLIB Timeline Consensus Engine** (auto-matching synced LRC, instrumental detection, ±0.5s live offset nudge, and 3 centered motion styles: Beam / Ripple / Sweep), paired with direct Spotify queue, library, and device control.
 
-![Cymic Synced Lyrics Drawer and Seamless Play Queue](docs/showcase/03-lyrics-queue.png)
+![Cymic Synced Lyrics Drawer and Seamless Play Queue](docs/showcase/en/03-lyrics-queue.png)
 
 ### Library Grid, External Playlists & Spotify Connect Devices
 
 Browse Liked Songs and personal playlists sorted by recently played, paste external Spotify playlist links (including official editorial playlists via public embed parsing), search across your library, and switch playback seamlessly between desktop, phone, and speakers.
 
-![Cymic Library Grid and Spotify Connect Device Switcher](docs/showcase/05-library-devices.png)
+![Cymic Library Grid and Spotify Connect Device Switcher](docs/showcase/en/05-library-devices.png)
 
 ### Custom Obsidian System Tray & Borderless Installer
 
 Zero generic system white menus or legacy install wizards. Both the right-click tray menu (with built-in atomic in-app auto-updater and instant language toggle) and the standalone WebView2 setup wizard share Cymic's borderless obsidian design language.
 
-![Cymic Custom Obsidian Tray Menu and Borderless Installer](docs/showcase/04-tray-installer.png)
+![Cymic Custom Obsidian Tray Menu and Borderless Installer](docs/showcase/en/04-tray-installer.png)
 
 ---
 
