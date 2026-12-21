@@ -4,6 +4,16 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.9 — 2026-12-22
+
+### Added
+- **In-App Update Cancel Button**: Added an inline cancel (`×`) button directly inside the tray update progress bar during downloads, supporting instant cancellation even when a network connection stalls, automatic cleanup of partial `.new` temporary files, and clean one-click retry once the network recovers.
+
+### Improved
+- **Fresh Update Check Headers**: Added `Cache-Control: no-cache` to GitHub Releases update checks so local or proxy caches never serve stale release metadata during manual update checks.
+
+---
+
 ## v1.0.8 — 2026-12-21
 
 ### Fixed

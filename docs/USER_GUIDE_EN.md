@@ -1,4 +1,4 @@
-# Cymic User Guide (v1.0.8)
+# Cymic User Guide (v1.0.9)
 
 [简体中文](USER_GUIDE.md) · **English**
 
@@ -11,8 +11,8 @@ Cymic is a floating obsidian acoustic music player for Windows 10 / 11, deeply t
 ## 1. Quick Start
 
 ### 1.1 Installation & Launch
-- **Installer (`Cymic_1.0.8_x64-setup.exe`)**: Double-click to run the borderless obsidian setup wizard. Supports custom install paths, desktop/Start Menu shortcuts, and standard Windows uninstallation (both via Windows Apps & Features and by double-clicking `uninstall.exe`).
-- **Portable (`Cymic_1.0.8_x64_portable.exe`)**: Double-click to run immediately with zero installation or registry writes.
+- **Installer (`Cymic_1.0.9_x64-setup.exe`)**: Double-click to run the borderless obsidian setup wizard. Supports custom install paths, desktop/Start Menu shortcuts, and standard Windows uninstallation (both via Windows Apps & Features and by double-clicking `uninstall.exe`).
+- **Portable (`Cymic_1.0.9_x64_portable.exe`)**: Double-click to run immediately with zero installation or registry writes.
 - **Silent Spotify Warm-Up & Queue Restore**: On startup, Cymic automatically checks for local Spotify Desktop; if not running, it silently launches Spotify minimized (without popping up the main window) while restoring your last track snapshot and pre-fetching your play queue.
 
 ### 1.2 Connecting Your Spotify Personal API (BYOK PKCE)
