@@ -1267,8 +1267,18 @@ impl SpotifyByokClient {
             serde_json::json!({ "context_uri": context_uri })
         };
 
-        self.put_play_with_auto_wake(Some(&body), "播放上下文失败")
-            .await?;
+        let play_res = self
+            .put_play_with_auto_wake(Some(&body), "播放上下文失败")
+            .await;
+        if play_res.is_err() && random_start_uri.is_some() && clean_uri.is_none() {
+            // If a randomly sampled URI from cached playlist_index was removed on another device,
+            // fall back cleanly to plain `context_uri` without offset so playback still starts.
+            let plain_body = serde_json::json!({ "context_uri": context_uri });
+            self.put_play_with_auto_wake(Some(&plain_body), "播放上下文失败")
+                .await?;
+        } else {
+            play_res?;
+        }
         // Ensure Spotify Desktop restores native shuffle if the user had logical shuffle ON
         // from a prior managed `uris` batch!
         if want_shuffle {
@@ -2211,7 +2221,7 @@ impl SpotifyByokClient {
         token: &str,
         device_id: Option<&str>,
         body: Option<&serde_json::Value>,
-    ) -> Result<reqwest::StatusCode, String> {
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let url = match device_id {
             Some(id) => format!(
                 "https://api.spotify.com/v1/me/player/play?device_id={}",
@@ -2225,13 +2235,49 @@ impl SpotifyByokClient {
             None => req.header("Content-Length", "0"),
         };
         let resp = req.send().await.map_err(|e| e.to_string())?;
-        Ok(resp.status())
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 204 {
+            return Ok((status, String::new()));
+        }
+        let raw = resp.text().await.unwrap_or_default();
+        let brief = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                let msg = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("");
+                let reason = v.pointer("/error/reason").and_then(|r| r.as_str()).unwrap_or("");
+                if !reason.is_empty() && !msg.is_empty() {
+                    Some(format!("{reason}: {msg}"))
+                } else if !msg.is_empty() {
+                    Some(msg.to_string())
+                } else if !reason.is_empty() {
+                    Some(reason.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| raw.chars().take(120).collect());
+        Ok((status, brief))
+    }
+
+    async fn wake_connect_device(&self, token: &str, dev_id: &str) {
+        let body = serde_json::json!({
+            "device_ids": [dev_id],
+            "play": false
+        });
+        let _ = self
+            .client()
+            .put("https://api.spotify.com/v1/me/player")
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await;
     }
 
     /// Execute `/v1/me/player/play`. If Spotify reports 404 (no active device), automatically:
     /// 1. Target an idle online device if one exists;
     /// 2. Otherwise silently launch local `Spotify.exe --minimized` (single-instance safe),
-    ///    wait for Connect registration, and start playback without popping up the Spotify window.
+    ///    wait for Connect registration, wake the cold Connect session via `PUT /v1/me/player`,
+    ///    and start playback without popping up the Spotify window.
     async fn put_play_with_auto_wake(
         &self,
         body: Option<&serde_json::Value>,
@@ -2239,15 +2285,19 @@ impl SpotifyByokClient {
     ) -> Result<(), String> {
         let token = self.valid_access_token().await?;
 
-        let status = self.send_play_request(&token, None, body).await?;
+        let (status, first_brief) = self.send_play_request(&token, None, body).await?;
         if status.is_success() || status.as_u16() == 204 {
             return Ok(());
         }
         if status.as_u16() != 404 {
+            self.log_error(
+                "put_play",
+                &format!("status={} msg={}", status, first_brief),
+            );
             return Err(format!("{} ({})", err_prefix, status));
         }
 
-        // 404: No active device. Check if an idle device is already online first.
+        // 404: No active device (or cold idle device). Check if an idle device is already online.
         let mut target_dev = self.pick_best_device_id().await;
 
         if target_dev.is_none() {
@@ -2267,27 +2317,58 @@ impl SpotifyByokClient {
         }
 
         let Some(dev_id) = target_dev else {
+            self.log_error(
+                "put_play",
+                &format!("404 no online device after wake (first_msg={})", first_brief),
+            );
             return Err("已后台唤醒 Spotify，但暂未检测到在线播放设备，请稍候再试".to_string());
         };
 
-        // Brief settle window on fresh cold launch, with 1 retry if Spotify audio engine is warming up
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(650)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            let retry_status = self
+        // Up to 3 attempts across ~2.2s; on first 404/502, send an explicit Connect session wake
+        // (`PUT /v1/me/player { device_ids, play: false }`) which activates freshly booted clients.
+        let mut last_status = status;
+        let mut last_brief = first_brief;
+        let mut woke_session = false;
+        for attempt in 0..3 {
+            let wait_ms = match attempt {
+                0 => 250,
+                1 => 650,
+                _ => 1100,
+            };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let (retry_status, retry_brief) = self
                 .send_play_request(&token, Some(&dev_id), body)
                 .await?;
             if retry_status.is_success() || retry_status.as_u16() == 204 {
+                let mut guard = self.active_device_id.lock().await;
+                *guard = Some(dev_id);
                 return Ok(());
             }
+            last_status = retry_status;
+            last_brief = retry_brief;
             if retry_status.as_u16() != 404 && retry_status.as_u16() != 502 {
+                self.log_error(
+                    "put_play",
+                    &format!(
+                        "dev={} attempt={} status={} msg={}",
+                        dev_id, attempt, last_status, last_brief
+                    ),
+                );
                 return Err(format!("{} ({})", err_prefix, retry_status));
+            }
+            if !woke_session {
+                woke_session = true;
+                self.wake_connect_device(&token, &dev_id).await;
             }
         }
 
+        self.log_error(
+            "put_play",
+            &format!(
+                "exhausted retries dev={} status={} msg={}",
+                dev_id, last_status, last_brief
+            ),
+        );
         Err(format!("{} (设备已上线但尚未就绪，请重试一次)", err_prefix))
     }
 

@@ -348,8 +348,16 @@ export function localizeRuntimeMessage(
   const authFail = msg.match(/^Spotify 授权被取消或失败[:：]\s*(.+)$/);
   if (authFail) return `Spotify authorization failed: ${authFail[1]}`;
 
-  const statusSuffix = (m: RegExpMatchArray | null, prefix: string) =>
-    m ? `${prefix}${m[1] ? ` (${m[1]})` : ""}` : null;
+  const statusSuffix = (m: RegExpMatchArray | null, prefix: string) => {
+    if (!m) return null;
+    const rawDetail = m[1]?.trim();
+    if (!rawDetail) return prefix;
+    const detail =
+      rawDetail === "设备已上线但尚未就绪，请重试一次"
+        ? "Device online but warming up, please retry"
+        : rawDetail;
+    return `${prefix} (${detail})`;
+  };
 
   const statusMap: Array<[RegExp, string]> = [
     [/^检查更新失败\s*(?:\(([^)]+)\))?/, "Update check failed"],
