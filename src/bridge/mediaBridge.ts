@@ -3006,6 +3006,10 @@ export function useMediaBridge(): MediaBridgeApi {
       // - At queue index > 0: preserve read-only status and notify user clearly
       if (target.is_local || (target.uri && target.uri.startsWith("spotify:local:"))) {
         if (index === 0) {
+          for (const id of queueReloadTimersRef.current) {
+            window.clearTimeout(id);
+          }
+          queueReloadTimersRef.current = [];
           skipGuardRef.current = {
             oldTitle: mediaRef.current.title,
             targetTitle: target.title,
@@ -3054,6 +3058,10 @@ export function useMediaBridge(): MediaBridgeApi {
       if (!targetUri && !target.title) return;
 
       // Optimistically pop played & skipped items from queue + preview target immediately
+      for (const id of queueReloadTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      queueReloadTimersRef.current = [];
       skipGuardRef.current = {
         oldTitle: mediaRef.current.title,
         targetTitle: target.title,

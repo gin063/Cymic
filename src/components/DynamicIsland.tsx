@@ -1264,15 +1264,14 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
 function useViewportFlip(
   listRef: MutableRefObject<HTMLDivElement | null>,
   keySignature: string,
-  cascadeOnMountRef?: MutableRefObject<boolean>
+  skipNewcomers = false
 ) {
   const prevRectsRef = useRef<Map<string, { left: number; top: number; height: number }>>(new Map());
   const lastListElRef = useRef<HTMLDivElement | null>(null);
   const liveScrollTopRef = useRef<number>(0);
   const animsRef = useRef<Animation[]>([]);
 
-  // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport (self-cleaning, StrictMode-safe;
-  // NEVER touches `animsRef` so StrictMode's post-layout useEffect cleanup cannot kill WAAPI cascades!)
+  // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport (self-cleaning, StrictMode-safe)
   useEffect(() => {
     const listEl = listRef.current;
     const scrollEl = (listEl?.closest(".smooth-scroll-viewport") as HTMLElement | null) ?? null;
@@ -1332,17 +1331,6 @@ function useViewportFlip(
     const moved: Array<{ el: HTMLElement; dx: number; dy: number }> = [];
     const newcomers: Array<{ el: HTMLElement; top: number }> = [];
 
-    const shouldCascadeFresh = Boolean(isFreshMount && cascadeOnMountRef?.current);
-    let clearCascadeRaf: number | null = null;
-    if (shouldCascadeFresh && cascadeOnMountRef) {
-      // Defer clearing the armed flag until after paint so React 19 StrictMode's
-      // synthetic mount -> cleanup -> remount cycle does NOT swallow the cascade!
-      clearCascadeRaf = window.requestAnimationFrame(() => {
-        clearCascadeRaf = null;
-        cascadeOnMountRef.current = false;
-      });
-    }
-
     for (const el of rows) {
       const k = el.dataset.flipKey;
       if (!k) continue;
@@ -1350,14 +1338,6 @@ function useViewportFlip(
       const top = el.offsetTop;
       const height = el.offsetHeight || 44;
       nextRects.set(k, { left, top, height });
-
-      if (shouldCascadeFresh) {
-        const nextVisY = top - nextScrollTop;
-        if (nextVisY + height >= -24 && nextVisY <= viewportH + 48) {
-          newcomers.push({ el, top });
-        }
-        continue;
-      }
 
       const prev = prevRects.get(k);
       if (prev !== undefined) {
@@ -1379,7 +1359,7 @@ function useViewportFlip(
             });
           }
         }
-      } else if (prevRects.size > 0) {
+      } else if (!skipNewcomers && prevRects.size > 0) {
         const nextVisY = top - nextScrollTop;
         if (nextVisY + height >= -48 && nextVisY <= viewportH + 48) {
           newcomers.push({ el, top });
@@ -1416,11 +1396,8 @@ function useViewportFlip(
 
     for (let i = 0; i < newcomers.length; i++) {
       const { el } = newcomers[i];
-      const enterDy = shouldCascadeFresh
-        ? 16
-        : Math.max(-48, Math.min(48, dominantDy > 0 ? Math.max(16, dominantDy * 0.35) : 16));
+      const enterDy = Math.max(-48, Math.min(48, dominantDy > 0 ? Math.max(16, dominantDy * 0.35) : 16));
       const delayMs = Math.min(i, 9) * 38;
-      // WAAPI with `fill: "backwards"` guarantees 0-frame initial opacity: 0 even on brand-new mounted DOM nodes
       const anim = el.animate(
         [
           { transform: `translate3d(0, ${enterDy.toFixed(1)}px, 0)`, opacity: 0 },
@@ -1439,17 +1416,9 @@ function useViewportFlip(
     animsRef.current = running;
 
     return () => {
-      const cleanedBeforeFirstPaint = clearCascadeRaf !== null;
-      if (clearCascadeRaf !== null) {
-        window.cancelAnimationFrame(clearCascadeRaf);
-      }
       for (const a of running) a.cancel();
-      if (isFreshMount && cleanedBeforeFirstPaint) {
-        lastListElRef.current = null;
-        prevRectsRef.current = new Map();
-      }
     };
-  }, [listRef, keySignature, cascadeOnMountRef]);
+  }, [listRef, keySignature]);
 }
 
 /**
@@ -1461,28 +1430,38 @@ const QueueTrackList = memo(function QueueTrackList({
   items,
   activeMenuUri,
   localTag,
-  cascadeOnMountRef,
+  cascadeEnter,
   onPlayTrack,
   onOpenMenu,
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   activeMenuUri: string | null;
   localTag: string;
-  cascadeOnMountRef: MutableRefObject<boolean>;
+  cascadeEnter: boolean;
   onPlayTrack: (idx: number) => void;
   onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
-  useViewportFlip(listRef, keySig, cascadeOnMountRef);
+  useViewportFlip(listRef, keySig, cascadeEnter);
 
   return (
     <div ref={listRef} className="queue-list-inner">
       {items.map(({ key, item }, idx) => {
         const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
         const canDirectPlay = !item.is_local || idx === 0;
+        const useCascade = cascadeEnter && idx < 11;
         return (
-          <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
+          <div
+            key={key}
+            data-flip-key={key}
+            className={`queue-item is-cover-play-only ${useCascade ? "is-cascade-enter" : ""}`}
+            style={
+              useCascade
+                ? ({ "--cascade-delay": `${idx * 42}ms` } as React.CSSProperties)
+                : undefined
+            }
+          >
             <div className="queue-cover-wrap">
               {item.cover_url ? (
                 <img src={item.cover_url} alt={item.title} className="queue-cover" loading="lazy" />
@@ -2330,10 +2309,11 @@ export function DynamicIsland({
 
   const libraryListRef = useRef<HTMLDivElement | null>(null);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
-  const queueCascadeRef = useRef<boolean>(false);
+  const [queueCascadeEnter, setQueueCascadeEnter] = useState(false);
 
-  // When queue empties (e.g. user clicked the very last track in Queue while cloud refills),
-  // collapse scroll position back to top immediately & arm top-to-bottom cascade entrance for refill.
+  // Declarative, StrictMode-immune empty-to-filled cascade trigger:
+  // Whenever Queue empties (e.g. user clicked the last song), snap scrollTop=0 & flip `queueCascadeEnter=true`
+  // BEFORE new tracks mount so pure CSS @keyframes cascades rows 0..10 top-to-bottom from Frame 0.
   const isQueuePanelOpen =
     (isPoster && sidePanel === "queue") || (!isPoster && drawer === "queue");
   useLayoutEffect(() => {
@@ -2342,12 +2322,19 @@ export function DynamicIsland({
         queueScrollRef.current.scrollTop = 0;
       }
       if (isQueuePanelOpen) {
-        queueCascadeRef.current = true;
+        setQueueCascadeEnter(true);
       }
     } else if (!isQueuePanelOpen) {
-      queueCascadeRef.current = false;
+      setQueueCascadeEnter(false);
     }
   }, [queue.length, isQueuePanelOpen]);
+
+  useEffect(() => {
+    if (queue.length > 0 && queueCascadeEnter) {
+      const tId = window.setTimeout(() => setQueueCascadeEnter(false), 1050);
+      return () => window.clearTimeout(tId);
+    }
+  }, [queue.length, queueCascadeEnter]);
   const libraryKeySig = useMemo(
     () =>
       `${isPoster ? "grid" : "list"}:${sidePanel === "playlists" || drawer === "playlists" ? "1" : "0"}:${playlistDetail ? "d" : "h"}:${catalogSearchQuery.trim() ? "s" : "n"}:${sortedPlaylists
@@ -4405,7 +4392,7 @@ export function DynamicIsland({
                 items={keyedQueue}
                 activeMenuUri={trackMenu && !trackMenu.playlistId ? trackMenu.trackUri : null}
                 localTag={t("localTag", locale)}
-                cascadeOnMountRef={queueCascadeRef}
+                cascadeEnter={queueCascadeEnter}
                 onPlayTrack={onPlayQueueTrack}
                 onOpenMenu={stableOpenTrackMenu}
               />
