@@ -1271,8 +1271,7 @@ function useViewportFlip(
   const boundScrollElRef = useRef<HTMLElement | null>(null);
   const scrollCleanupRef = useRef<(() => void) | null>(null);
   const liveScrollTopRef = useRef<number>(0);
-  const rafRef = useRef<number | null>(null);
-  const timerRef = useRef<number | null>(null);
+  const animsRef = useRef<Animation[]>([]);
 
   // Bind passive scroll tracker to the enclosing SmoothScrollArea viewport whenever mounted
   useEffect(() => {
@@ -1303,6 +1302,8 @@ function useViewportFlip(
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       boundScrollElRef.current = null;
+      for (const a of animsRef.current) a.cancel();
+      animsRef.current = [];
     };
   }, []);
 
@@ -1314,14 +1315,9 @@ function useViewportFlip(
       return;
     }
 
-    if (rafRef.current !== null) {
-      window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
+    // Cancel any in-flight WAAPI animations before measuring true resting layout positions
+    for (const a of animsRef.current) a.cancel();
+    animsRef.current = [];
 
     const scrollEl = (listEl.closest(".smooth-scroll-viewport") as HTMLElement | null) ?? null;
     const isFreshMount = lastListElRef.current !== listEl;
@@ -1347,14 +1343,6 @@ function useViewportFlip(
 
     const viewportH = scrollEl?.clientHeight || 420;
     const rows = Array.from(listEl.children) as HTMLElement[];
-
-    // Reset any in-flight inline transform before measuring true resting layout positions
-    for (const el of rows) {
-      el.style.transition = "none";
-      el.style.transform = "";
-      el.style.opacity = "";
-      el.style.willChange = "";
-    }
 
     const prevRects = isFreshMount ? new Map() : prevRectsRef.current;
     const nextRects = new Map<string, { left: number; top: number; height: number }>();
@@ -1413,79 +1401,56 @@ function useViewportFlip(
     prevRectsRef.current = nextRects;
 
     if (moved.length === 0 && newcomers.length === 0) {
-      for (const el of rows) {
-        el.style.transition = "";
-      }
       return;
     }
 
     // Sort newcomers top-to-bottom so staggered entrance always cascades naturally downwards
     newcomers.sort((a, b) => a.top - b.top);
 
-    const dominantDy = moved.length > 0 ? moved[0].dy : 14;
-    const animated: Array<{ el: HTMLElement; delayMs: number; isNewcomer: boolean }> = [];
+    const dominantDy = moved.length > 0 ? moved[0].dy : 16;
+    const running: Animation[] = [];
 
     for (const { el, dx, dy } of moved) {
-      el.style.transition = "none";
-      el.style.willChange = "transform";
-      el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
-      animated.push({ el, delayMs: 0, isNewcomer: false });
+      const anim = el.animate(
+        [
+          { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
+          { transform: "translate3d(0, 0, 0)" },
+        ],
+        {
+          duration: 520,
+          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+          fill: "none",
+        }
+      );
+      running.push(anim);
     }
+
     for (let i = 0; i < newcomers.length; i++) {
       const { el } = newcomers[i];
       const enterDy = shouldCascadeFresh
-        ? 14
-        : Math.max(-48, Math.min(48, dominantDy > 0 ? Math.max(14, dominantDy * 0.35) : 14));
-      const delayMs = Math.min(i, 9) * 36;
-      el.style.transition = "none";
-      el.style.willChange = "transform, opacity";
-      el.style.transform = `translate3d(0, ${enterDy.toFixed(1)}px, 0)`;
-      el.style.opacity = "0";
-      animated.push({ el, delayMs, isNewcomer: true });
+        ? 16
+        : Math.max(-48, Math.min(48, dominantDy > 0 ? Math.max(16, dominantDy * 0.35) : 16));
+      const delayMs = Math.min(i, 9) * 38;
+      // WAAPI with `fill: "backwards"` guarantees 0-frame initial opacity: 0 even on brand-new mounted DOM nodes
+      const anim = el.animate(
+        [
+          { transform: `translate3d(0, ${enterDy.toFixed(1)}px, 0)`, opacity: 0 },
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+        ],
+        {
+          duration: 480,
+          delay: delayMs,
+          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+          fill: "backwards",
+        }
+      );
+      running.push(anim);
     }
 
-    const maxDelayMs = animated.reduce((m, item) => Math.max(m, item.delayMs), 0);
-
-    void listEl.offsetHeight;
-
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = null;
-      for (const { el, delayMs, isNewcomer } of animated) {
-        if (isNewcomer) {
-          el.style.transition = `transform 480ms cubic-bezier(0.16, 1, 0.3, 1) ${delayMs}ms, opacity 360ms ease-out ${delayMs}ms`;
-        } else {
-          el.style.transition =
-            "transform 520ms cubic-bezier(0.16, 1, 0.3, 1), opacity 380ms ease-out";
-        }
-        el.style.transform = "translate3d(0, 0, 0)";
-        el.style.opacity = "";
-      }
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        for (const { el } of animated) {
-          el.style.transition = "";
-          el.style.transform = "";
-          el.style.opacity = "";
-          el.style.willChange = "";
-        }
-      }, maxDelayMs + 560);
-    });
+    animsRef.current = running;
 
     return () => {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      for (const { el } of animated) {
-        el.style.transition = "";
-        el.style.transform = "";
-        el.style.opacity = "";
-        el.style.willChange = "";
-      }
+      for (const a of running) a.cancel();
     };
   }, [listRef, keySignature, cascadeOnMountRef]);
 }
@@ -2372,16 +2337,20 @@ export function DynamicIsland({
 
   // When queue empties (e.g. user clicked the very last track in Queue while cloud refills),
   // collapse scroll position back to top immediately & arm top-to-bottom cascade entrance for refill.
+  const isQueuePanelOpen =
+    (isPoster && sidePanel === "queue") || (!isPoster && drawer === "queue");
   useLayoutEffect(() => {
     if (queue.length === 0) {
       if (queueScrollRef.current) {
         queueScrollRef.current.scrollTop = 0;
       }
-      if (queueLoading) {
+      if (isQueuePanelOpen) {
         queueCascadeRef.current = true;
       }
+    } else if (!isQueuePanelOpen) {
+      queueCascadeRef.current = false;
     }
-  }, [queue.length, queueLoading]);
+  }, [queue.length, isQueuePanelOpen]);
   const libraryKeySig = useMemo(
     () =>
       `${isPoster ? "grid" : "list"}:${sidePanel === "playlists" || drawer === "playlists" ? "1" : "0"}:${playlistDetail ? "d" : "h"}:${catalogSearchQuery.trim() ? "s" : "n"}:${sortedPlaylists
