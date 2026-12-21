@@ -79,6 +79,8 @@ export interface MediaState {
   albumUri?: string;
   contextUri?: string;
   isLiked?: boolean;
+  /** Active Spotify Connect device type (e.g. "Computer", "Smartphone") from /v1/me/player */
+  activeDeviceType?: string;
 }
 
 export interface SpectrumFrame {

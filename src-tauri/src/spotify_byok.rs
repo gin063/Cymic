@@ -81,6 +81,7 @@ pub struct SpotifyExtraState {
     pub shuffle: bool,
     pub repeat_mode: String,
     pub is_liked: bool,
+    pub device_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -829,6 +830,7 @@ impl SpotifyByokClient {
                 shuffle: false,
                 repeat_mode: "off".to_string(),
                 is_liked: false,
+                device_type: None,
             });
         }
         if !resp.status().is_success() {
@@ -845,6 +847,12 @@ impl SpotifyByokClient {
             let mut guard = self.active_device_id.lock().await;
             *guard = Some(dev_id.to_string());
         }
+        let device_type = val
+            .get("device")
+            .and_then(|d| d.get("type"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let shuffle = val
             .get("shuffle_state")
             .and_then(|v| v.as_bool())
@@ -946,6 +954,7 @@ impl SpotifyByokClient {
             shuffle,
             repeat_mode,
             is_liked,
+            device_type,
         })
     }
 

@@ -1866,18 +1866,18 @@ img {
   box-shadow: 0 0 6px rgba(255, 255, 255, 0.55);
 }
 
-.device-trigger-btn {
+.panel-trigger-btn {
   position: relative;
 }
 
-.device-trigger-btn.is-device-active {
-  color: rgba(255, 255, 255, 0.88);
+.panel-trigger-btn.is-active {
+  color: #ffffff;
 }
 
-.device-trigger-btn.is-device-active::after {
+.panel-trigger-btn.is-active::after {
   content: "";
   position: absolute;
-  bottom: 0px;
+  bottom: 1px;
   left: 50%;
   transform: translateX(-50%);
   width: 3px;
@@ -1885,6 +1885,10 @@ img {
   border-radius: 999px;
   background: #ffffff;
   box-shadow: 0 0 6px rgba(255, 255, 255, 0.55);
+}
+
+.panel-trigger-btn.compact-cell.is-active::after {
+  bottom: 0px;
 }
 
 .transport-play {

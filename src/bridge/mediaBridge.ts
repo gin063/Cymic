@@ -1123,6 +1123,7 @@ interface RustSpotifyExtraState {
   shuffle: boolean;
   repeat_mode: string;
   is_liked: boolean;
+  device_type: string | null;
 }
 
 export interface MediaBridgeApi {
@@ -1739,6 +1740,7 @@ export function useMediaBridge(): MediaBridgeApi {
         const nextAlbumUri = extra.album_uri ?? prev.albumUri;
         const nextContextUri = extra.context_uri ?? prev.contextUri;
         const nextLiked = extra.is_liked;
+        const nextDeviceType = extra.device_type ?? prev.activeDeviceType;
 
         if (
           prev.trackId === nextTrackId &&
@@ -1748,7 +1750,8 @@ export function useMediaBridge(): MediaBridgeApi {
           prev.albumId === nextAlbumId &&
           prev.albumUri === nextAlbumUri &&
           prev.contextUri === nextContextUri &&
-          prev.isLiked === nextLiked
+          prev.isLiked === nextLiked &&
+          prev.activeDeviceType === nextDeviceType
         ) {
           return prev;
         }
@@ -1762,6 +1765,7 @@ export function useMediaBridge(): MediaBridgeApi {
           albumUri: nextAlbumUri,
           contextUri: nextContextUri,
           isLiked: nextLiked,
+          activeDeviceType: nextDeviceType,
         };
       });
       return extra;

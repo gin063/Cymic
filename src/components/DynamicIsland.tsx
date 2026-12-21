@@ -3355,8 +3355,8 @@ export function DynamicIsland({
   };
 
   const activeDevice = useMemo(() => devices.find((d) => d.is_active) ?? null, [devices]);
-  const isPhoneDeviceActive =
-    activeDevice?.device_type.toLowerCase() === "smartphone";
+  const liveDeviceType = (activeDevice?.device_type || media.activeDeviceType || "").toLowerCase();
+  const isPhoneDeviceActive = liveDeviceType === "smartphone";
 
   const normLabel = (s?: string | null) => (s ?? "").trim().toLowerCase();
   const primaryMediaArtist = normLabel(media.artist.split(/[,&/]|feat\.|ft\./i)[0]);
@@ -6174,7 +6174,7 @@ export function DynamicIsland({
                     <div className="poster-bottom-icons">
                       <button
                         type="button"
-                        className={`flat-icon-btn ${sidePanel === "lyrics" ? "is-active" : ""}`}
+                        className={`flat-icon-btn panel-trigger-btn ${sidePanel === "lyrics" ? "is-active" : ""}`}
                         onClick={() => openPosterSide("lyrics")}
                         aria-label="歌词"
                       >
@@ -6182,7 +6182,7 @@ export function DynamicIsland({
                       </button>
                       <button
                         type="button"
-                        className={`flat-icon-btn ${sidePanel === "queue" ? "is-active" : ""}`}
+                        className={`flat-icon-btn panel-trigger-btn ${sidePanel === "queue" ? "is-active" : ""}`}
                         onClick={() => openPosterSide("queue")}
                         aria-label="队列"
                       >
@@ -6190,7 +6190,7 @@ export function DynamicIsland({
                       </button>
                       <button
                         type="button"
-                        className={`flat-icon-btn ${sidePanel === "playlists" ? "is-active" : ""}`}
+                        className={`flat-icon-btn panel-trigger-btn ${sidePanel === "playlists" ? "is-active" : ""}`}
                         onClick={() => openPosterSide("playlists")}
                         aria-label="曲库"
                       >
@@ -6201,9 +6201,9 @@ export function DynamicIsland({
                     <div className="poster-mini-vol">
                       <button
                         type="button"
-                        className={`flat-icon-btn compact-cell device-trigger-btn ${
+                        className={`flat-icon-btn panel-trigger-btn ${
                           sidePanel === "devices" ? "is-active" : ""
-                        } ${activeDevice ? "is-device-active" : ""}`}
+                        }`}
                         onClick={() => openPosterSide("devices")}
                         aria-label="切换播放设备"
                       >
@@ -6483,7 +6483,7 @@ export function DynamicIsland({
                   <div className="left-utility-group">
                     <button
                       type="button"
-                      className={`flat-icon-btn compact-cell ${drawer === "lyrics" ? "is-active" : ""}`}
+                      className={`flat-icon-btn compact-cell panel-trigger-btn ${drawer === "lyrics" ? "is-active" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleCompactDrawer("lyrics");
@@ -6494,7 +6494,7 @@ export function DynamicIsland({
                     </button>
                     <button
                       type="button"
-                      className={`flat-icon-btn compact-cell ${drawer === "queue" ? "is-active" : ""}`}
+                      className={`flat-icon-btn compact-cell panel-trigger-btn ${drawer === "queue" ? "is-active" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleCompactDrawer("queue");
@@ -6505,7 +6505,7 @@ export function DynamicIsland({
                     </button>
                     <button
                       type="button"
-                      className={`flat-icon-btn compact-cell ${
+                      className={`flat-icon-btn compact-cell panel-trigger-btn ${
                         drawer === "playlists" ? "is-active" : ""
                       }`}
                       onClick={(e) => {
@@ -6523,9 +6523,9 @@ export function DynamicIsland({
                   <div className="volume-group">
                     <button
                       type="button"
-                      className={`flat-icon-btn compact-cell device-trigger-btn ${
+                      className={`flat-icon-btn compact-cell panel-trigger-btn ${
                         drawer === "devices" ? "is-active" : ""
-                      } ${activeDevice ? "is-device-active" : ""}`}
+                      }`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleCompactDrawer("devices");
