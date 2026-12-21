@@ -1263,7 +1263,8 @@ function withStableQueueKeys(items: QueueTrackItem[]): Array<{ key: string; item
  */
 function useViewportFlip(
   listRef: MutableRefObject<HTMLDivElement | null>,
-  keySignature: string
+  keySignature: string,
+  cascadeOnMountRef?: MutableRefObject<boolean>
 ) {
   const prevRectsRef = useRef<Map<string, { left: number; top: number; height: number }>>(new Map());
   const lastListElRef = useRef<HTMLDivElement | null>(null);
@@ -1358,7 +1359,12 @@ function useViewportFlip(
     const prevRects = isFreshMount ? new Map() : prevRectsRef.current;
     const nextRects = new Map<string, { left: number; top: number; height: number }>();
     const moved: Array<{ el: HTMLElement; dx: number; dy: number }> = [];
-    const newcomers: HTMLElement[] = [];
+    const newcomers: Array<{ el: HTMLElement; top: number }> = [];
+
+    const shouldCascadeFresh = Boolean(isFreshMount && cascadeOnMountRef?.current);
+    if (shouldCascadeFresh && cascadeOnMountRef) {
+      cascadeOnMountRef.current = false;
+    }
 
     for (const el of rows) {
       const k = el.dataset.flipKey;
@@ -1367,6 +1373,14 @@ function useViewportFlip(
       const top = el.offsetTop;
       const height = el.offsetHeight || 44;
       nextRects.set(k, { left, top, height });
+
+      if (shouldCascadeFresh) {
+        const nextVisY = top - nextScrollTop;
+        if (nextVisY + height >= -24 && nextVisY <= viewportH + 48) {
+          newcomers.push({ el, top });
+        }
+        continue;
+      }
 
       const prev = prevRects.get(k);
       if (prev !== undefined) {
@@ -1391,58 +1405,70 @@ function useViewportFlip(
       } else if (prevRects.size > 0) {
         const nextVisY = top - nextScrollTop;
         if (nextVisY + height >= -48 && nextVisY <= viewportH + 48) {
-          newcomers.push(el);
+          newcomers.push({ el, top });
         }
       }
     }
 
     prevRectsRef.current = nextRects;
 
-    if (moved.length === 0) {
+    if (moved.length === 0 && newcomers.length === 0) {
       for (const el of rows) {
         el.style.transition = "";
       }
       return;
     }
 
-    // Infer dominant vertical motion vector so newly revealed rows enter smoothly along the same flow
-    const dominantDy = moved[0].dy;
-    const animated: HTMLElement[] = [];
+    // Sort newcomers top-to-bottom so staggered entrance always cascades naturally downwards
+    newcomers.sort((a, b) => a.top - b.top);
+
+    const dominantDy = moved.length > 0 ? moved[0].dy : 14;
+    const animated: Array<{ el: HTMLElement; delayMs: number; isNewcomer: boolean }> = [];
 
     for (const { el, dx, dy } of moved) {
       el.style.transition = "none";
       el.style.willChange = "transform";
       el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
-      animated.push(el);
+      animated.push({ el, delayMs: 0, isNewcomer: false });
     }
-    for (const el of newcomers) {
-      const enterDy = Math.max(-84, Math.min(84, dominantDy || 36));
+    for (let i = 0; i < newcomers.length; i++) {
+      const { el } = newcomers[i];
+      const enterDy = shouldCascadeFresh
+        ? 14
+        : Math.max(-48, Math.min(48, dominantDy > 0 ? Math.max(14, dominantDy * 0.35) : 14));
+      const delayMs = Math.min(i, 9) * 36;
       el.style.transition = "none";
       el.style.willChange = "transform, opacity";
       el.style.transform = `translate3d(0, ${enterDy.toFixed(1)}px, 0)`;
       el.style.opacity = "0";
-      animated.push(el);
+      animated.push({ el, delayMs, isNewcomer: true });
     }
+
+    const maxDelayMs = animated.reduce((m, item) => Math.max(m, item.delayMs), 0);
 
     void listEl.offsetHeight;
 
     rafRef.current = window.requestAnimationFrame(() => {
       rafRef.current = null;
-      for (const el of animated) {
-        el.style.transition =
-          "transform 360ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out";
+      for (const { el, delayMs, isNewcomer } of animated) {
+        if (isNewcomer) {
+          el.style.transition = `transform 480ms cubic-bezier(0.16, 1, 0.3, 1) ${delayMs}ms, opacity 360ms ease-out ${delayMs}ms`;
+        } else {
+          el.style.transition =
+            "transform 520ms cubic-bezier(0.16, 1, 0.3, 1), opacity 380ms ease-out";
+        }
         el.style.transform = "translate3d(0, 0, 0)";
         el.style.opacity = "";
       }
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
-        for (const el of animated) {
+        for (const { el } of animated) {
           el.style.transition = "";
           el.style.transform = "";
           el.style.opacity = "";
           el.style.willChange = "";
         }
-      }, 390);
+      }, maxDelayMs + 560);
     });
 
     return () => {
@@ -1454,14 +1480,14 @@ function useViewportFlip(
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      for (const el of animated) {
+      for (const { el } of animated) {
         el.style.transition = "";
         el.style.transform = "";
         el.style.opacity = "";
         el.style.willChange = "";
       }
     };
-  }, [listRef, keySignature]);
+  }, [listRef, keySignature, cascadeOnMountRef]);
 }
 
 /**
@@ -1473,18 +1499,20 @@ const QueueTrackList = memo(function QueueTrackList({
   items,
   activeMenuUri,
   localTag,
+  cascadeOnMountRef,
   onPlayTrack,
   onOpenMenu,
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   activeMenuUri: string | null;
   localTag: string;
+  cascadeOnMountRef: MutableRefObject<boolean>;
   onPlayTrack: (idx: number) => void;
   onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const keySig = useMemo(() => items.map((x) => x.key).join("|"), [items]);
-  useViewportFlip(listRef, keySig);
+  useViewportFlip(listRef, keySig, cascadeOnMountRef);
 
   return (
     <div ref={listRef} className="queue-list-inner">
@@ -2339,6 +2367,21 @@ export function DynamicIsland({
   }, [playlists, recentPlaylistTs]);
 
   const libraryListRef = useRef<HTMLDivElement | null>(null);
+  const queueScrollRef = useRef<HTMLDivElement | null>(null);
+  const queueCascadeRef = useRef<boolean>(false);
+
+  // When queue empties (e.g. user clicked the very last track in Queue while cloud refills),
+  // collapse scroll position back to top immediately & arm top-to-bottom cascade entrance for refill.
+  useLayoutEffect(() => {
+    if (queue.length === 0) {
+      if (queueScrollRef.current) {
+        queueScrollRef.current.scrollTop = 0;
+      }
+      if (queueLoading) {
+        queueCascadeRef.current = true;
+      }
+    }
+  }, [queue.length, queueLoading]);
   const libraryKeySig = useMemo(
     () =>
       `${isPoster ? "grid" : "list"}:${sidePanel === "playlists" || drawer === "playlists" ? "1" : "0"}:${playlistDetail ? "d" : "h"}:${catalogSearchQuery.trim() ? "s" : "n"}:${sortedPlaylists
@@ -4386,7 +4429,7 @@ export function DynamicIsland({
             )}
           </SmoothScrollArea>
         ) : (
-          <SmoothScrollArea className="queue-scroll">
+          <SmoothScrollArea className="queue-scroll" scrollRef={queueScrollRef}>
             {queueLoading && keyedQueue.length === 0 ? (
               <div className="drawer-empty">{t("loading", locale)}</div>
             ) : keyedQueue.length === 0 ? (
@@ -4396,6 +4439,7 @@ export function DynamicIsland({
                 items={keyedQueue}
                 activeMenuUri={trackMenu && !trackMenu.playlistId ? trackMenu.trackUri : null}
                 localTag={t("localTag", locale)}
+                cascadeOnMountRef={queueCascadeRef}
                 onPlayTrack={onPlayQueueTrack}
                 onOpenMenu={stableOpenTrackMenu}
               />

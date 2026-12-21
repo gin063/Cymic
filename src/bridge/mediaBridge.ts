@@ -1974,7 +1974,7 @@ export function useMediaBridge(): MediaBridgeApi {
       } catch (e) {
         if (!silent) showToast(String(e));
       } finally {
-        if (showSpinner) setQueueLoading(false);
+        setQueueLoading(false);
       }
     },
     [isTauri, invokeTauri, showToast]
@@ -3011,7 +3011,9 @@ export function useMediaBridge(): MediaBridgeApi {
             targetTitle: target.title,
             untilMs: performance.now() + 1600,
           };
-          setQueue(list.slice(1));
+          const remaining = list.slice(1);
+          setQueue(remaining);
+          if (remaining.length === 0) setQueueLoading(true);
           clockAnchorRef.current = {
             posSec: 0,
             capturedAtMs: performance.now(),
@@ -3057,7 +3059,9 @@ export function useMediaBridge(): MediaBridgeApi {
         targetTitle: target.title,
         untilMs: performance.now() + 1600,
       };
-      setQueue(list.slice(index + 1));
+      const remaining = list.slice(index + 1);
+      setQueue(remaining);
+      if (remaining.length === 0) setQueueLoading(true);
       clockAnchorRef.current = {
         posSec: 0,
         capturedAtMs: performance.now(),
