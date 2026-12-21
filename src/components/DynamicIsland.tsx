@@ -1350,8 +1350,14 @@ function useViewportFlip(
     const newcomers: Array<{ el: HTMLElement; top: number }> = [];
 
     const shouldCascadeFresh = Boolean(isFreshMount && cascadeOnMountRef?.current);
+    let clearCascadeRaf: number | null = null;
     if (shouldCascadeFresh && cascadeOnMountRef) {
-      cascadeOnMountRef.current = false;
+      // Defer clearing the armed flag until after paint so React 19 StrictMode's
+      // synthetic mount -> cleanup -> remount cycle does NOT swallow the cascade!
+      clearCascadeRaf = window.requestAnimationFrame(() => {
+        clearCascadeRaf = null;
+        cascadeOnMountRef.current = false;
+      });
     }
 
     for (const el of rows) {
@@ -1450,7 +1456,14 @@ function useViewportFlip(
     animsRef.current = running;
 
     return () => {
+      if (clearCascadeRaf !== null) {
+        window.cancelAnimationFrame(clearCascadeRaf);
+      }
       for (const a of running) a.cancel();
+      if (isFreshMount) {
+        lastListElRef.current = null;
+        prevRectsRef.current = new Map();
+      }
     };
   }, [listRef, keySignature, cascadeOnMountRef]);
 }
