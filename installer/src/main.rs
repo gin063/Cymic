@@ -18,7 +18,7 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    platform::windows::WindowExtWindows,
+    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::WindowBuilder,
 };
 use windows::{
@@ -27,7 +27,10 @@ use windows::{
         Foundation::HWND,
         Globalization::GetUserDefaultUILanguage,
         Graphics::{
-            Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE},
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+            },
             Gdi::{CreateRoundRectRgn, SetWindowRgn},
         },
         System::Com::{
@@ -460,6 +463,14 @@ fn apply_rounded_window_clip(window: &tao::window::Window, logical_radius: f64) 
             &no_border as *const _ as *const _,
             std::mem::size_of::<u32>() as u32,
         );
+        // Hint dark frame mode so DWM never paints a light surface under the HWND
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -485,6 +496,7 @@ fn main() {
         .with_title(if is_uninstall { "Uninstall Cymic" } else { "Cymic Setup" })
         .with_inner_size(LogicalSize::new(win_w, win_h))
         .with_decorations(false)
+        .with_undecorated_shadow(false)
         .with_transparent(false)
         .with_resizable(false)
         .with_visible(false)
@@ -539,6 +551,9 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Hide HWND synchronously BEFORE WebView2 COM surface teardown so Windows never
+                // exposes the bare Win32 white/grey backing brush while exiting!
+                window.set_visible(false);
                 if let Ok(mut guard) = deferred_cleanup.lock() {
                     if let Some((u_exe, u_dir)) = guard.take() {
                         spawn_deferred_self_cleanup(&u_exe, &u_dir);
@@ -550,6 +565,7 @@ fn main() {
                 let _ = webview.evaluate_script(&js);
             }
             Event::UserEvent(UserEvent::Exit) => {
+                window.set_visible(false);
                 if let Ok(mut guard) = deferred_cleanup.lock() {
                     if let Some((u_exe, u_dir)) = guard.take() {
                         spawn_deferred_self_cleanup(&u_exe, &u_dir);
@@ -583,6 +599,7 @@ fn main() {
                         window.set_minimized(true);
                     }
                     IpcMsg::Close => {
+                        window.set_visible(false);
                         let _ = proxy.send_event(UserEvent::Exit);
                     }
                     IpcMsg::Browse { path } => {
@@ -618,6 +635,7 @@ fn main() {
                         });
                     }
                     IpcMsg::Launch { path } => {
+                        window.set_visible(false);
                         let dir = if path.trim().is_empty() {
                             default_install_dir()
                         } else {
