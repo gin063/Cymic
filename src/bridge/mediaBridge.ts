@@ -2035,7 +2035,10 @@ export function useMediaBridge(): MediaBridgeApi {
         }
 
         const trackKey = `${payload.title}|${payload.artist}`;
-        const trackChanged = Boolean(payload.title) && trackKey !== lastTrackKeyRef.current;
+        const sourceChanged =
+          (payload.source_app || "Spotify") !== (mediaRef.current.sourceApp || "Spotify");
+        const trackChanged =
+          Boolean(payload.title) && (trackKey !== lastTrackKeyRef.current || sourceChanged);
 
         if (trackChanged) {
           const prevMedia = mediaRef.current;
@@ -2177,7 +2180,7 @@ export function useMediaBridge(): MediaBridgeApi {
           const nextTitle = payload.title || t("waitingTitle");
           const nextArtist = payload.artist || "";
           const nextAlbum = payload.album || "";
-          const nextCover = cover || prev.coverUrl;
+          const nextCover = cover ? cover : trackChanged ? "" : prev.coverUrl;
           const nextDur = Math.max(1, payload.duration_sec || 1);
           const nextVol = volumeGuarded ? prev.volume : payload.volume;
           const nextMuted = volumeGuarded ? prev.muted : payload.muted;

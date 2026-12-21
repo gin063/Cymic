@@ -194,7 +194,7 @@ mod windows_impl {
         }
     }
 
-    fn read_thumbnail_data_uri(thumb: &IRandomAccessStreamReference) -> Option<String> {
+    fn read_thumbnail_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
         let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
         let size = stream.Size().ok()? as u32;
         if size == 0 || size > 4 * 1024 * 1024 {
@@ -204,12 +204,34 @@ mod windows_impl {
         reader.LoadAsync(size).ok()?.get().ok()?;
         let mut bytes = vec![0u8; size as usize];
         reader.ReadBytes(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn encode_thumbnail_data_uri(bytes: &[u8]) -> String {
         let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
             "image/png"
         } else {
             "image/jpeg"
         };
-        Some(format!("data:{};base64,{}", mime, BASE64.encode(&bytes)))
+        format!("data:{};base64,{}", mime, BASE64.encode(bytes))
+    }
+
+    struct CoverCache {
+        data_uri: Option<String>,
+        raw_bytes: Option<Vec<u8>>,
+        settle_until: Option<std::time::Instant>,
+        last_recheck: std::time::Instant,
+    }
+
+    impl CoverCache {
+        fn new() -> Self {
+            Self {
+                data_uri: None,
+                raw_bytes: None,
+                settle_until: None,
+                last_recheck: std::time::Instant::now() - Duration::from_secs(5),
+            }
+        }
     }
 
     fn session_is_playing(sess: &GlobalSystemMediaTransportControlsSession) -> bool {
@@ -283,7 +305,7 @@ mod windows_impl {
     fn snapshot_session(
         session: &GlobalSystemMediaTransportControlsSession,
         last_track_key: &mut String,
-        cached_cover: &mut Option<String>,
+        cover_cache: &mut CoverCache,
         cached_audio: &mut audio_vol::AppAudioState,
         last_vol_poll: &mut std::time::Instant,
     ) -> Option<(MediaStatePayload, bool)> {
@@ -298,24 +320,47 @@ mod windows_impl {
             .unwrap_or_default();
         let source_app = friendly_app_name(&aumid);
 
+        let now = std::time::Instant::now();
         let mut cover_changed = false;
         let track_key = format!("{}|{}|{}|{}", source_app, title, artist, album);
         if *last_track_key != track_key {
             *last_track_key = track_key;
-            *cached_cover = props
+            let fresh_bytes = props
                 .Thumbnail()
                 .ok()
-                .and_then(|thumb| read_thumbnail_data_uri(&thumb));
+                .and_then(|thumb| read_thumbnail_bytes(&thumb));
+            cover_cache.data_uri = fresh_bytes.as_deref().map(encode_thumbnail_data_uri);
+            cover_cache.raw_bytes = fresh_bytes;
+            // Browsers (Chrome/YT Music) & Spotify update SMTC title/artist BEFORE async
+            // artwork image fetch finishes, briefly serving the previous track's cached bitmap.
+            // Re-poll Thumbnail() for 6s so late-arriving real cover art replaces stale frames!
+            cover_cache.settle_until = Some(now + Duration::from_secs(6));
+            cover_cache.last_recheck = now;
             cover_changed = true;
-        } else if cached_cover.is_none() && !title.is_empty() {
-            // Spotify occasionally writes title to SMTC before its thumbnail stream is ready
-            let fresh = props
-                .Thumbnail()
-                .ok()
-                .and_then(|thumb| read_thumbnail_data_uri(&thumb));
-            if fresh.is_some() {
-                *cached_cover = fresh;
-                cover_changed = true;
+        } else {
+            let in_settle_window = cover_cache
+                .settle_until
+                .map(|until| now <= until)
+                .unwrap_or(false);
+            let need_recheck = (in_settle_window
+                && cover_cache.last_recheck.elapsed() >= Duration::from_millis(350))
+                || (cover_cache.data_uri.is_none()
+                    && !title.is_empty()
+                    && cover_cache.last_recheck.elapsed() >= Duration::from_millis(450));
+
+            if need_recheck {
+                cover_cache.last_recheck = now;
+                let fresh_bytes = props
+                    .Thumbnail()
+                    .ok()
+                    .and_then(|thumb| read_thumbnail_bytes(&thumb));
+                if fresh_bytes.is_some() && fresh_bytes != cover_cache.raw_bytes {
+                    cover_cache.data_uri = fresh_bytes.as_deref().map(encode_thumbnail_data_uri);
+                    cover_cache.raw_bytes = fresh_bytes;
+                    cover_changed = true;
+                }
+            } else if !in_settle_window {
+                cover_cache.settle_until = None;
             }
         }
 
@@ -390,7 +435,7 @@ mod windows_impl {
                 title,
                 artist,
                 album,
-                cover_data_uri: cached_cover.clone(),
+                cover_data_uri: cover_cache.data_uri.clone(),
                 is_playing,
                 position_sec,
                 duration_sec,
@@ -416,7 +461,7 @@ mod windows_impl {
         };
 
         let mut last_track_key = String::new();
-        let mut cached_cover: Option<String> = None;
+        let mut cover_cache = CoverCache::new();
         let mut cached_audio = audio_vol::AppAudioState::default();
         let mut last_vol_poll = std::time::Instant::now() - Duration::from_secs(5);
         let mut last_emitted: Option<(MediaStatePayload, std::time::Instant)> = None;
@@ -428,7 +473,7 @@ mod windows_impl {
                 if let Some((payload, cover_changed)) = snapshot_session(
                     &session,
                     &mut last_track_key,
-                    &mut cached_cover,
+                    &mut cover_cache,
                     &mut cached_audio,
                     &mut last_vol_poll,
                 ) {
