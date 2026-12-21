@@ -4,6 +4,14 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.8 — 2026-12-21
+
+### Fixed
+- **WASAPI Spectrum Engine Auto-Recovery**: Added an automatic recovery loop and 3-signal health watchdog (error-callback detection, default audio output device change tracking, and silent-stall detection while media is actively playing) so the real-time FFT spectrum automatically self-heals after long idle, Windows sleep/wake, monitor audio resets, or switching between speakers and headphones.
+- **Auto-Enqueue from Search Results & Artist Top Tracks**: Playing a track from Spotify catalog search results or an Artist's Top Tracks page now automatically enqueues the remaining tracks in order (or shuffled when Shuffle mode is enabled) instead of stopping after a single track.
+
+---
+
 ## v1.0.7 — 2026-12-21
 
 ### Improved
