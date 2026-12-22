@@ -4,6 +4,20 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.10 — 2026-12-22
+
+### Added
+- **WebGL2 Liquid-Ripple In-App Update Progress Bar**: Replaced the static tray download bar with an organic liquid progress bar powered by the same GPU 2D shallow-water heightfield engine as the main Cymic island:
+  - Streams live throughput (`speed_bps`) and 0.1% permille progress from the Rust updater so progress glides smoothly at every speed.
+  - Features a soft organic leading liquid edge with a consistently vivid highlight and subtle forward glow across slow, steady, and fast downloads.
+  - **Synced with Tray "Liquid Ripple" Toggle**: When enabled, live download throughput triggers clean single-ring open-boundary water ripples (or a calm 2.6s left-to-right alive heartbeat at `0 MB/s`) with synchronized SVG `<feDisplacementMap>` foreground refraction across the download icon, status text, and percentage — while keeping the cancel (`×`) button on a topmost undistorted layer. When disabled, renders the clean base organic water bar with zero ripples or text distortion and zero idle overhead.
+
+### Improved
+- **Obsidian + Glacier Frost Installer & Uninstaller**: Redesigned the custom borderless setup/uninstall wizard to match Cymic's pure neutral obsidian logo theme (`#09090b`), pairing it with a cool glacier-frost slate showcase preview and a subtle layered backlight halo behind the floating cards.
+- **Official Design System Specification**: Polished [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) into a structured, evergreen contributor and AI-assistant reference covering all Cymic v1.x visual, acoustic, and UX standards.
+
+---
+
 ## v1.0.9 — 2026-12-22
 
 ### Added
