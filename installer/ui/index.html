@@ -1103,7 +1103,7 @@
         </div>
       </div>
 
-      <span class="corner-ver" id="brandVer">v1.0.10</span>
+      <span class="corner-ver" id="brandVer">v1.0.11</span>
     </div>
 
     <!-- RIGHT: Seamless Installer Flow -->
@@ -1317,7 +1317,7 @@
 
   let curStep = "welcome";
   let curLang = "zh";
-  let appVersion = "1.0.10";
+  let appVersion = "1.0.11";
   let payloadMb = "23.0 MB";
   let installPath = "";
   let busy = false;
@@ -1445,7 +1445,7 @@
   // Native Rust -> WebView bridge
   window.__CYMIC_SETUP__ = {
     init(cfg) {
-      appVersion = cfg.version || "1.0.10";
+      appVersion = cfg.version || "1.0.11";
       payloadMb = cfg.payloadMb || "23.0 MB";
       installPath = cfg.defaultDir || "";
       document.getElementById("brandVer").textContent = `v${appVersion}`;

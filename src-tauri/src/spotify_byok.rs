@@ -1,3 +1,4 @@
+use crate::net_proxy::{self, ProxySnapshot};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -217,11 +218,17 @@ struct PlaylistSnapshotMeta {
     track_count: u32,
 }
 
+struct CachedHttpClient {
+    client: reqwest::Client,
+    proxy: ProxySnapshot,
+    checked_at: Instant,
+}
+
 pub struct SpotifyByokClient {
     config_path: PathBuf,
     index_path: PathBuf,
     error_log_path: PathBuf,
-    http_inner: Arc<std::sync::RwLock<Option<reqwest::Client>>>,
+    http_inner: Arc<std::sync::RwLock<Option<CachedHttpClient>>>,
     accept_lang: Arc<std::sync::RwLock<String>>,
     auth: Arc<Mutex<StoredAuth>>,
     last_context_uri: Arc<Mutex<Option<String>>>,
@@ -240,14 +247,15 @@ pub struct SpotifyByokClient {
     active_device_id: Arc<Mutex<Option<String>>>,
 }
 
-fn build_spotify_http(accept_lang: &str) -> reqwest::Client {
+fn build_spotify_http(accept_lang: &str, proxy: &ProxySnapshot) -> reqwest::Client {
     let mut default_headers = reqwest::header::HeaderMap::new();
     if let Ok(val) = reqwest::header::HeaderValue::from_str(accept_lang) {
         default_headers.insert(reqwest::header::ACCEPT_LANGUAGE, val);
     }
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .default_headers(default_headers)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    net_proxy::apply_proxy_snapshot(builder, proxy)
         .build()
         .unwrap_or_default()
 }
@@ -347,20 +355,51 @@ impl SpotifyByokClient {
 
     fn client(&self) -> reqwest::Client {
         if let Ok(guard) = self.http_inner.read() {
-            if let Some(ref c) = *guard {
-                return c.clone();
+            if let Some(ref entry) = *guard {
+                if entry.checked_at.elapsed() < net_proxy::PROXY_POLL_INTERVAL {
+                    return entry.client.clone();
+                }
             }
+        }
+        let fresh_proxy = ProxySnapshot::capture();
+        if let Ok(mut guard) = self.http_inner.write() {
+            if let Some(ref mut entry) = *guard {
+                if entry.proxy == fresh_proxy {
+                    entry.checked_at = Instant::now();
+                    return entry.client.clone();
+                }
+            }
+            let lang = self
+                .accept_lang
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "zh-CN,zh-HK;q=0.9,zh;q=0.8".to_string());
+            let built = build_spotify_http(&lang, &fresh_proxy);
+            *guard = Some(CachedHttpClient {
+                client: built.clone(),
+                proxy: fresh_proxy,
+                checked_at: Instant::now(),
+            });
+            return built;
         }
         let lang = self
             .accept_lang
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "zh-CN,zh-HK;q=0.9,zh;q=0.8".to_string());
-        let built = build_spotify_http(&lang);
+        build_spotify_http(&lang, &fresh_proxy)
+    }
+
+    fn invalidate_http_client(&self) {
         if let Ok(mut guard) = self.http_inner.write() {
-            *guard = Some(built.clone());
+            *guard = None;
         }
-        built
+    }
+
+    fn handle_network_err(&self, scope: &str, url: &str, err: reqwest::Error) -> String {
+        self.invalidate_http_client();
+        self.log_error(scope, &format!("url={} network_err={}", url, err));
+        net_proxy::format_spotify_network_err(&err)
     }
 
     async fn save(&self, auth: &StoredAuth) {
@@ -457,7 +496,13 @@ impl SpotifyByokClient {
             ])
             .send()
             .await
-            .map_err(|e| format!("换取 Token 网络错误: {}", e))?;
+            .map_err(|e| {
+                self.handle_network_err(
+                    "token_exchange",
+                    "https://accounts.spotify.com/api/token",
+                    e,
+                )
+            })?;
 
         if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -532,7 +577,7 @@ impl SpotifyByokClient {
             return Err("登录已过期，请重新授权 Spotify".to_string());
         }
 
-        let resp = self
+        let resp = match self
             .client()
             .post("https://accounts.spotify.com/api/token")
             .form(&[
@@ -542,10 +587,30 @@ impl SpotifyByokClient {
             ])
             .send()
             .await
-            .map_err(|e| {
-                self.log_error("token_refresh", &format!("network error: {}", e));
-                format!("刷新 Token 失败: {}", e)
-            })?;
+        {
+            Ok(r) => r,
+            Err(first_err) => {
+                // Immediately re-probe system proxy in case user toggled proxy right before refresh
+                self.invalidate_http_client();
+                self.client()
+                    .post("https://accounts.spotify.com/api/token")
+                    .form(&[
+                        ("client_id", guard.client_id.as_str()),
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", guard.refresh_token.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        let _ = first_err;
+                        self.handle_network_err(
+                            "token_refresh",
+                            "https://accounts.spotify.com/api/token",
+                            e,
+                        )
+                    })?
+            }
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -631,11 +696,11 @@ impl SpotifyByokClient {
                 Ok(r) => r,
                 Err(e) => {
                     if attempt == 0 {
+                        self.invalidate_http_client();
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         continue;
                     }
-                    self.log_error(scope, &format!("url={} network_err={}", url, e));
-                    return Err(e.to_string());
+                    return Err(self.handle_network_err(scope, url, e));
                 }
             };
 
@@ -724,17 +789,23 @@ impl SpotifyByokClient {
                 Some(dev_id) => format!("{}&device_id={}", base_url, urlencoding::encode(dev_id)),
                 None => base_url.to_string(),
             };
-            let resp = self
+            let resp = match self
                 .client()
                 .put(&url)
                 .bearer_auth(&token)
                 .header("Content-Length", "0")
                 .send()
                 .await
-                .map_err(|e| {
-                    self.log_error(scope, &format!("url={} network_err={}", base_url, e));
-                    e.to_string()
-                })?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt == 0 {
+                        self.invalidate_http_client();
+                        continue;
+                    }
+                    return Err(self.handle_network_err(scope, base_url, e));
+                }
+            };
 
             let status = resp.status();
             let code = status.as_u16();
@@ -814,7 +885,9 @@ impl SpotifyByokClient {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.handle_network_err("get_extra_state", "https://api.spotify.com/v1/me/player", e)
+            })?;
 
         if resp.status().as_u16() == 204 {
             return Ok(SpotifyExtraState {
@@ -971,7 +1044,7 @@ impl SpotifyByokClient {
             .header("Content-Length", "0")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.handle_network_err("toggle_like", &url, e))?;
         if resp.status().is_success() {
             Ok(like)
         } else {
@@ -987,7 +1060,9 @@ impl SpotifyByokClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.handle_network_err("get_queue", "https://api.spotify.com/v1/me/player/queue", e)
+            })?;
 
         if !resp.status().is_success() {
             return Err(format!("获取播放队列失败 ({})", resp.status()));
@@ -1574,7 +1649,7 @@ impl SpotifyByokClient {
             .json(&serde_json::json!({ "public": false }))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.handle_network_err("follow_playlist", &url, e))?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -1598,7 +1673,7 @@ impl SpotifyByokClient {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.handle_network_err("unfollow_playlist", &url, e))?;
         if resp.status().is_success() {
             {
                 let mut snaps = self.playlist_snapshots.lock().await;
@@ -1648,7 +1723,7 @@ impl SpotifyByokClient {
             }))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.handle_network_err("update_playlist", &url, e))?;
         if resp.status().as_u16() == 403 {
             return Err("缺少歌单写入权限或无权编辑此歌单".to_string());
         }
@@ -1833,7 +1908,9 @@ impl SpotifyByokClient {
             .header("Content-Length", "0")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.handle_network_err("skip_next", "https://api.spotify.com/v1/me/player/next", e)
+            })?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -2234,7 +2311,10 @@ impl SpotifyByokClient {
             Some(b) => req.json(b),
             None => req.header("Content-Length", "0"),
         };
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| self.handle_network_err("send_play", &url, e))?;
         let status = resp.status();
         if status.is_success() || status.as_u16() == 204 {
             return Ok((status, String::new()));
@@ -2877,7 +2957,13 @@ impl SpotifyByokClient {
                 .bearer_auth(&token)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    self.handle_network_err(
+                        "get_playlist_tail",
+                        "https://api.spotify.com/v1/me/tracks",
+                        e,
+                    )
+                })?;
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     let tracks = extract_playlist_entries(
@@ -3158,7 +3244,13 @@ impl SpotifyByokClient {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.handle_network_err(
+                    "get_devices",
+                    "https://api.spotify.com/v1/me/player/devices",
+                    e,
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(format!("获取播放设备失败 ({})", resp.status()));
         }
@@ -3251,7 +3343,13 @@ impl SpotifyByokClient {
                 }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    self.handle_network_err(
+                        "transfer_playback",
+                        "https://api.spotify.com/v1/me/player",
+                        e,
+                    )
+                })?;
             let status = resp.status();
             if status.is_success() || status.as_u16() == 204 {
                 let mut guard = self.active_device_id.lock().await;
@@ -3297,7 +3395,13 @@ impl SpotifyByokClient {
             }))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.handle_network_err(
+                    "create_playlist",
+                    "https://api.spotify.com/v1/me/playlists",
+                    e,
+                )
+            })?;
 
         if resp.status().as_u16() == 403 {
             return Err("缺少歌单写入权限，请断开后重新授权一次 Spotify API".to_string());
@@ -3396,7 +3500,7 @@ impl SpotifyByokClient {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| self.handle_network_err("add_to_playlist", &url, e))?;
             last_status = resp.status();
             if last_status.is_success() {
                 let new_snap = resp
@@ -3490,7 +3594,7 @@ impl SpotifyByokClient {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| self.handle_network_err("remove_from_playlist", &url, e))?;
             last_status = resp.status();
             if last_status.is_success() {
                 let new_snap = resp
@@ -3554,7 +3658,7 @@ impl SpotifyByokClient {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.handle_network_err("check_tracks_liked", &url, e))?;
         if !resp.status().is_success() {
             return Ok(vec![false; clean.len()]);
         }

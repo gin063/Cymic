@@ -118,9 +118,12 @@ impl AppUpdater {
     }
 
     pub async fn check_latest_release(&self) -> Result<UpdateCheckResult, String> {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("Cymic/{} (Windows desktop updater)", Self::current_version()))
-            .timeout(Duration::from_secs(12))
+        let (builder, _) = crate::net_proxy::apply_system_proxy(
+            reqwest::Client::builder()
+                .user_agent(format!("Cymic/{} (Windows desktop updater)", Self::current_version()))
+                .timeout(Duration::from_secs(12)),
+        );
+        let client = builder
             .build()
             .map_err(|e| format!("初始化网络客户端失败: {e}"))?;
 
@@ -295,10 +298,13 @@ impl AppUpdater {
 
         emit("downloading", 1, 15, 0, None);
 
-        let client = reqwest::Client::builder()
-            .user_agent(format!("Cymic/{} (Windows desktop updater)", Self::current_version()))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(300))
+        let (builder, _) = crate::net_proxy::apply_system_proxy(
+            reqwest::Client::builder()
+                .user_agent(format!("Cymic/{} (Windows desktop updater)", Self::current_version()))
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(300)),
+        );
+        let client = builder
             .build()
             .map_err(|e| {
                 let _ = fs::remove_file(&staged_path);

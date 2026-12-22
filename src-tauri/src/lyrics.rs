@@ -1,10 +1,11 @@
+use crate::net_proxy::{self, ProxySnapshot};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LyricLineItem {
@@ -104,30 +105,66 @@ struct NeteaseLyricBody {
     lyric: String,
 }
 
-pub struct LyricsCache {
+struct CachedLyricsClient {
     client: reqwest::Client,
+    proxy: ProxySnapshot,
+    checked_at: Instant,
+}
+
+pub struct LyricsCache {
+    http_inner: RwLock<Option<CachedLyricsClient>>,
     cache: Mutex<HashMap<String, LyricsResult>>,
     disk_dir: Option<PathBuf>,
 }
 
+fn build_lyrics_http(proxy: &ProxySnapshot) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .user_agent("Cymic/1.0.11 (desktop acoustic companion)")
+        .timeout(Duration::from_secs(5));
+    net_proxy::apply_proxy_snapshot(builder, proxy)
+        .build()
+        .unwrap_or_default()
+}
+
 impl LyricsCache {
     pub fn new(config_dir: Option<PathBuf>) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent("Cymic/1.0.10 (desktop acoustic companion)")
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
-
         let disk_dir = config_dir.map(|d| d.join("lyrics_cache"));
         if let Some(ref dir) = disk_dir {
             let _ = std::fs::create_dir_all(dir);
         }
 
         Self {
-            client,
+            http_inner: RwLock::new(None),
             cache: Mutex::new(HashMap::new()),
             disk_dir,
         }
+    }
+
+    fn client(&self) -> reqwest::Client {
+        if let Ok(guard) = self.http_inner.read() {
+            if let Some(ref entry) = *guard {
+                if entry.checked_at.elapsed() < net_proxy::PROXY_POLL_INTERVAL {
+                    return entry.client.clone();
+                }
+            }
+        }
+        let fresh_proxy = ProxySnapshot::capture();
+        if let Ok(mut guard) = self.http_inner.write() {
+            if let Some(ref mut entry) = *guard {
+                if entry.proxy == fresh_proxy {
+                    entry.checked_at = Instant::now();
+                    return entry.client.clone();
+                }
+            }
+            let built = build_lyrics_http(&fresh_proxy);
+            *guard = Some(CachedLyricsClient {
+                client: built.clone(),
+                proxy: fresh_proxy,
+                checked_at: Instant::now(),
+            });
+            return built;
+        }
+        build_lyrics_http(&fresh_proxy)
     }
 
     pub async fn fetch(
@@ -464,8 +501,9 @@ impl LyricsCache {
         album: &str,
         dur_int: i64,
     ) -> (Option<LrclibRecord>, Vec<LrclibRecord>) {
-        let c1 = self.client.clone();
-        let c2 = self.client.clone();
+        let http = self.client();
+        let c1 = http.clone();
+        let c2 = http;
         let t1 = title.to_string();
         let a1 = artist.to_string();
         let al1 = album.to_string();
@@ -553,7 +591,7 @@ impl LyricsCache {
             search_url.push_str(&format!("&duration={}", dur_ms));
         }
 
-        let resp = self.client.get(&search_url).send().await.ok()?;
+        let resp = self.client().get(&search_url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -600,7 +638,7 @@ impl LyricsCache {
                 urlencoding::encode(&cand.id),
                 urlencoding::encode(&cand.accesskey),
             );
-            let Ok(dl_resp) = self.client.get(&dl_url).send().await else {
+            let Ok(dl_resp) = self.client().get(&dl_url).send().await else {
                 continue;
             };
             if !dl_resp.status().is_success() {
@@ -645,7 +683,7 @@ impl LyricsCache {
         };
 
         let Ok(resp) = self
-            .client
+            .client()
             .post("https://music.163.com/api/search/get/web")
             .header("Referer", "https://music.163.com/")
             .form(&[
@@ -712,7 +750,7 @@ impl LyricsCache {
                 song.id
             );
             let Ok(l_resp) = self
-                .client
+                .client()
                 .get(&lyric_url)
                 .header("Referer", "https://music.163.com/")
                 .send()

@@ -335,7 +335,19 @@ export function localizeRuntimeMessage(
   locale: ResolvedLocale = currentLocale
 ): string {
   const msg = (raw || "").trim();
-  if (!msg || locale === "zh-CN") return msg;
+  if (!msg) return msg;
+
+  // Normalize any raw low-level reqwest network error into a clear bilingual hint
+  if (
+    msg.includes("error sending request for url") &&
+    (msg.includes("spotify.com") || msg.includes("accounts.spotify.com"))
+  ) {
+    return locale === "zh-CN"
+      ? "无法连接 Spotify 服务器，请检查网络或代理"
+      : "Cannot reach Spotify — check network or proxy";
+  }
+
+  if (locale === "zh-CN") return msg;
 
   // Dynamic patterns with captured parameters
   const audioSess = msg.match(/^未找到\s*(.+?)\s*的活跃音频会话$/);
@@ -403,6 +415,7 @@ export function localizeRuntimeMessage(
     ["缺少歌单读取权限", "Missing playlist read scope — reconnect Spotify"],
     ["缺少歌单编辑权限", "Missing playlist edit scope — reconnect Spotify"],
     ["缺少喜欢曲库读取权限", "Missing Liked Songs scope — reconnect Spotify"],
+    ["无法连接 Spotify 服务器，请检查网络或代理", "Cannot reach Spotify — check network or proxy"],
     ["Spotify Token 刷新失败", "Spotify token refresh failed — reconnect Spotify"],
     ["缺少曲目 ID", "Track ID unavailable"],
     ["缺少歌单 ID", "Playlist ID unavailable"],

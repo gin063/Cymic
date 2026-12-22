@@ -1,6 +1,7 @@
 mod audio_fft;
 mod audio_vol;
 mod lyrics;
+mod net_proxy;
 mod smtc;
 mod spotify_byok;
 mod updater;

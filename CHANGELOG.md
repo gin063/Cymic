@@ -4,6 +4,19 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.11 — 2026-12-22
+
+### Added
+- **Live Windows System Proxy & Loopback Auto-Fallback**: Added a dedicated system proxy resolver (`net_proxy.rs`) with built-in SOCKS5 (`socks5h://` remote DNS) support across Spotify API, lyrics providers, and the in-app updater:
+  - Automatically reads Windows `Internet Settings` (`ProxyEnable`, `ProxyServer`, `ProxyOverride`) and standard proxy environment variables (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`), correctly handling bare `host:port`, per-protocol `http=...;https=...` (plain HTTP `CONNECT` tunneling), and `socks=...` configurations while always bypassing loopback (`localhost` / `127.0.0.1` / `::1`) for OAuth callbacks.
+  - **Hot-Reload Without Restart**: Long-lived HTTP clients detect proxy toggles within 2 seconds (or immediately upon any network error) and rebuild cleanly without restarting Cymic.
+  - **Dead Local Proxy Resilience**: Probes configured loopback proxy ports (`<80ms`, typically `<1ms`) and seamlessly falls back to direct connections when a local proxy app is closed—preventing stale `HTTP_PROXY` environment variables from blocking direct Spotify API or lyrics access, and automatically resuming proxy routing once the port opens again.
+
+### Improved
+- **Clear Bilingual Spotify Network Feedback**: Unified low-level Spotify connection/timeout errors into a concise bilingual toast (`无法连接 Spotify 服务器，请检查网络或代理` / `Cannot reach Spotify — check network or proxy`), including previously silent Shuffle and Repeat toggle failures, while preserving full diagnostics in `cymic_error.log`.
+
+---
+
 ## v1.0.10 — 2026-12-22
 
 ### Added

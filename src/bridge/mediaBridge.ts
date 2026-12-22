@@ -2862,6 +2862,7 @@ export function useMediaBridge(): MediaBridgeApi {
     if (shuffleInFlightRef.current) return;
     shuffleInFlightRef.current = true;
     let lastApplied = false;
+    let lastErrorMsg = "";
     try {
       while (pendingShuffleRef.current !== null) {
         const target = pendingShuffleRef.current;
@@ -2869,12 +2870,17 @@ export function useMediaBridge(): MediaBridgeApi {
         try {
           const res = await invokeTauri<RustControlReply>("media_set_shuffle", { active: target });
           lastApplied = Boolean(res?.applied);
-        } catch {
+          lastErrorMsg = !lastApplied && res?.message ? res.message : "";
+        } catch (e) {
           lastApplied = false;
+          lastErrorMsg = String(e || "");
         }
       }
     } finally {
       shuffleInFlightRef.current = false;
+    }
+    if (!lastApplied && lastErrorMsg.includes("无法连接 Spotify 服务器")) {
+      showToast(lastErrorMsg);
     }
     if (byokRef.current.connected) {
       if (lastApplied) {
@@ -2883,13 +2889,14 @@ export function useMediaBridge(): MediaBridgeApi {
       }
       scheduleModeVerify("shuffle");
     }
-  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify]);
+  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify, showToast]);
 
   // Single-flight serialized Repeat writer (coalesces rapid clicks, prevents out-of-order PUT overwrites)
   const flushRepeatSync = useCallback(async () => {
     if (repeatInFlightRef.current) return;
     repeatInFlightRef.current = true;
     let lastApplied = false;
+    let lastErrorMsg = "";
     try {
       while (pendingRepeatRef.current !== null) {
         const target = pendingRepeatRef.current;
@@ -2897,12 +2904,17 @@ export function useMediaBridge(): MediaBridgeApi {
         try {
           const res = await invokeTauri<RustControlReply>("media_set_repeat", { mode: target });
           lastApplied = Boolean(res?.applied);
-        } catch {
+          lastErrorMsg = !lastApplied && res?.message ? res.message : "";
+        } catch (e) {
           lastApplied = false;
+          lastErrorMsg = String(e || "");
         }
       }
     } finally {
       repeatInFlightRef.current = false;
+    }
+    if (!lastApplied && lastErrorMsg.includes("无法连接 Spotify 服务器")) {
+      showToast(lastErrorMsg);
     }
     if (byokRef.current.connected) {
       if (lastApplied) {
@@ -2911,7 +2923,7 @@ export function useMediaBridge(): MediaBridgeApi {
       }
       scheduleModeVerify("repeat");
     }
-  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify]);
+  }, [invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify, showToast]);
 
   // Persistent Shuffle toggle: remembers user's preference permanently across restarts & playback states
   const toggleShuffle = useCallback(() => {
