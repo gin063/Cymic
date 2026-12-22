@@ -1,186 +1,170 @@
-# Cymic 视觉体系、UX 标准与安装向导规范
+# Cymic Official Design System & Architecture Guidelines
 
-> **状态**：权威现行标准（2026-12-22 · `v1.0.9` 归档定稿）。后续所有新增功能、组件改版、动效调整和打包封装均须严格遵守本规范。如需偏离，必须先经用户明确确认并同步更新本文档。
+> **Status**: Authoritative specification for **Cymic v1.x** (Windows floating obsidian acoustic companion).
+> **Audience**: Contributors, fork maintainers, and AI coding assistants (Cursor, Claude Code, Codex, Antigravity, etc.).
+> All UI additions, motion tweaks, component refactors, and installer changes should adhere to these rules so Cymic retains a cohesive visual and acoustic identity. Any intentional deviation should be documented alongside the change and synced back here.
 
 ---
 
-## 1. 核心视觉铁律（默认全局生效）
+## 1. Visual Surface & Material Rules
 
-### 1.1 表面材质与边缘设计
-- **无描边纯色平面卡片（Flat Borderless Solid Obsidian）**为全局默认样式：
-  - 主容器底色：`#08080b`（`.island-shell`），底层使用固定高分辨率 **`1280 × 1024`** 离屏 WebGL2 流光画布（展开/收起零 resize 黑闪），叠加**单色物理像素对齐 TPDF 防色带抖动（`0.90/255`，`u_physSize`）**，消除暗部抽屉梯田波纹与流动色块；小卡片与大卡片统一环境光强度（`0.72`），大卡侧栏面板透明直出与左侧浑然一体。
-  - 悬浮轻提示（Toast）与二次确认卡片：与 `...` 悬浮菜单（`.track-menu-card`）完全统一视觉语言——无描边深邃黑曜石实底 `#0c0c10` + 专辑主色/报错玫瑰柔光 `.track-menu-glow` + 微颗粒 `.track-menu-grain` + 深沉外投影（`0 12px 28px -4px rgba(0,0,0,0.78), 0 2px 8px rgba(0,0,0,0.48)`），常规白字 `rgba(255,255,255,0.9)`、报错 `#fca5a5`，无前置图标，保留 `260ms / 420ms` 非对称淡入淡出。
-  - 边缘处理：参考大卡片 `.island-shell` —— **零 `border`、零 `inset 1px` 细描边**，仅使用干净柔和的外投影：
+### 1.1 Borderless Solid Obsidian Surfaces
+- **Flat Borderless Solid Obsidian** is the global default container style:
+  - **Main island surface (`.island-shell`)**: `#08080b` base layered over a fixed high-resolution **`1280 × 1024`** offscreen WebGL2 ambient canvas (prevents black-flash resize artifacts during expand/collapse), finished with **monochrome physical-pixel-aligned TPDF dithering (`0.90/255`, `u_physSize`)** to eliminate dark-tone gradient banding. Small Card and Poster Card share uniform ambient intensity (`0.72`); Poster side panels render transparent directly over the unified canvas.
+  - **Floating menus, Toasts & confirmation bars (`.track-menu-card`, `.island-toast`, `.island-confirm-card`)**: Unified matte obsidian surface — `#0c0c10` solid base + subtle single-source ambient wash (`.track-menu-glow`, fixed-pixel `180px × 120px` top-left wash at `11%` accent / `14%` rose-red error for `31px` bars to avoid squashed dual-edge specular gloss) + fine micro-grain (`.track-menu-grain`, `opacity: 0.032`) + soft grounded drop shadow. Body text uses `rgba(255, 255, 255, 0.9)` (`#fca5a5` on errors), with **no leading status icon**, and asymmetric fade (`260ms` in / `420ms` out).
+  - **Edges & elevation**: **Zero `border` and zero `1px inset` strokes** on cards; rely solely on clean exterior drop shadows:
     ```css
     box-shadow:
       0 5px 14px -3px rgba(0, 0, 0, 0.48),
       0 2px 5px rgba(0, 0, 0, 0.28);
     ```
-- **全局默认禁止项（除非用户单独明确要求）**：
-  1. **禁止反光 / 高光渐层**（specular highlight / glossy radial sheen）。
-  2. **禁止 3D 立体 / 倒角 / 浮雕效果**（bevel / emboss / inset top highlight）。
-  3. **禁止半透明毛玻璃**（`backdrop-filter: blur(...)`）。
-  4. **禁止硬分割线**（卡片左右区域、面板顶部均不加横向/纵向分割线，靠间距与对比层次自然区隔）。
-  5. **禁止彩色 Emoji**（全站 UI、托盘、通知、安装向导一律使用单色矢量 SVG）。
 
-> **仅有的 2 处已批准例外**：
-> - **封面角落图标对比盾**：当专辑封面边缘噪点高或底色与图标反差不足时，单色平台图标可启用局部对比微盾（`.cover-mono-corner.is-shielded`）。
-> - **安装向导次级按钮（完成 / 取消）**：采用透明底 + `1px solid rgba(255, 255, 255, 0.28)` 半透明描边 + 白色粗体文字（无毛玻璃、无反光、无上移）。
+### 1.2 Global Visual Prohibitions
+Do **not** introduce the following patterns into Cymic UI unless explicitly approved as a new exception:
+1. **No glossy / specular radial sheen** that makes flat bars look like 3D gel pills.
+2. **No 3D bevels, embosses, or bright top inset highlights**.
+3. **No frosted glass blur** (`backdrop-filter: blur(...)`).
+4. **No hard divider lines** between card zones or panel headers — separate hierarchy through spacing, alignment, and contrast.
+5. **No colored emojis** anywhere in the app UI, system tray, toasts, or installer — use crisp monochrome vector SVGs exclusively.
 
----
-
-## 2. 品牌识别与字体体系
-
-### 2.1 官方声核 Logo（Double-Ring Acoustic Core）
-- 矢量路径固定使用双环声核 `C` 图形（`viewBox="8.1 7.6 42.3 48.8"`）：外开口 C 环 + 内半透明弧 + 中心声核圆点（播放态可点亮专辑主色）。
-- 品牌完整抬头采用 **`[Logo]YMIC` 组合字标**（以 Logo 取代首字母 `C`，视觉高度与 `YMIC` 顶部、底部齐平）：
-  - **安装向导抬头**：原生 `Michroma` `25px`（`font-weight: 400`，禁止额外加粗，`letter-spacing: 0.14em`），Logo `17.8px × 20.5px` + `transform: translateY(1.5px)`，`gap: 4px`。
-  - **系统托盘抬头**：原生 `Michroma` `12px`（`font-weight: 400`，`letter-spacing: 0.14em`），Logo `8.2px × 9.4px` + `transform: translateY(1.35px)`，`gap: 2px`。
-
-### 2.2 字体分工
-- **中文与常规 UI 文本**：本地内嵌 **`Resource Han Rounded CN`**（Cyano Hao 简体 GB 完整字库 `v0.990`，覆盖全部常用简体字，绝不换用日标缺字版 `GenJyuuGothic`）回退系统无衬线字体。
-- **拉丁字母 / 歌名 / 歌手**：`Inter` 优先。
-- **品牌名 / 版本号 / 时间戳 / 曲目时长**：`Michroma`（与科技声学气质统一）。
-
-### 2.3 文案与多语言规则
-- 全站中英双语（`src/i18n/index.ts`，支持中文 / English / 自动），界面文本保持极简短词：
-  - 固定称谓：**浮岛**（严禁使用“灵动岛”）；**队列**（不用“播放队列”）；**曲库**（原歌单总页统一称“曲库”）；**已点赞**（不用“我喜欢 / 喜欢”）；全站彻底移除「喜欢 / 取消喜欢」文案，全部归入歌单交互。
-  - 系统托盘开关固定文案：**显示浮岛**（不随开关态在“显示/隐藏”间切换，由右侧开关表达状态）；**仅 Spotify**（默认开启）。
+> **Approved Exceptions (2 total)**:
+> - **Cover corner source badge shield (`.cover-mono-corner.is-shielded`)**: May apply a subtle local contrast backing when the album art's bottom-left corner has high noise or low contrast against the monochrome platform mark.
+> - **Installer secondary buttons (Finish / Cancel)**: Transparent background + `1px solid rgba(255, 255, 255, 0.28)` hairline border + crisp white bold label (no blur, no gloss, no hover lift).
 
 ---
 
-## 3. 浮岛形态、吸附与动效体系
+## 2. Brand Identity, Typography & Copy
 
-### 3.1 四种卡片形态与大卡封面融合
-| 形态 | 基准尺寸 | 说明 |
+### 2.1 Official Acoustic Core Logo (`[Logo]YMIC`)
+- Vector mark: Double-Ring Acoustic Core `C` (`viewBox="8.1 7.6 42.3 48.8"`) — open outer C-ring, translucent inner arc, and central acoustic core dot (optionally tinted with the active track accent during playback).
+- Wordmark lockup replaces the initial `C` with the acoustic mark (`[Logo]YMIC`), optically flush top and bottom:
+  - **Installer header**: Native `Michroma` `25px` (`font-weight: 400`, never faux-bolded, `letter-spacing: 0.14em`), mark `17.8px × 20.5px`, `translateY(1.5px)`, `gap: 4px`.
+  - **System tray header**: Native `Michroma` `12px` (`font-weight: 400`, `letter-spacing: 0.14em`), mark `8.2px × 9.4px`, `translateY(1.35px)`, `gap: 2px`.
+
+### 2.2 Font Stack
+- **Chinese & general UI copy**: Bundled **`Resource Han Rounded CN`** (Cyano Hao full Simplified GB glyph set `v0.990`; do **not** replace with Japanese-cmap `GenJyuuGothic`, which misses common Simplified Chinese glyphs) with system sans fallback.
+- **Latin titles / artists / albums**: `Inter` first.
+- **Brand wordmark / version badges / timestamps / track durations**: `Michroma` (tabular numeric cadence).
+
+### 2.3 Bilingual Terminology (`src/i18n/index.ts`)
+- Full Chinese / English / Auto-OS localization with concise labels:
+  - Fixed Chinese terminology: **浮岛** (never "灵动岛"); **队列** (not "播放队列"); **曲库** (unified library tab); **已点赞** (not "我喜欢 / 喜欢"). Heart/like copy is unified under playlist management rather than separate "Like / Unlike" labels.
+  - System tray toggle labels remain static nouns (**显示浮岛 / Show Island**, **仅 Spotify / Spotify Only** — default on); state is communicated solely by the right-side switch.
+
+---
+
+## 3. Card Forms, Docking & Motion Language
+
+### 3.1 Four Card Morph States & Poster Cover Blending
+| Form | Base Size | Notes |
 | :--- | :--- | :--- |
-| 横向胶囊（Top/Bottom Pill） | `300 × 48` | 封面 + 7 柱色谱迷你频谱 / 标题，悬浮封面展开 |
-| 侧边竖向迷你胶囊（Left/Right Pill） | `54 × 78` | 靠左右屏幕边缘自动切换；深黑封面保留 `rgba(255,255,255,0.14)` 1px 内缘防融黑 |
-| 声学小卡片（Expanded Compact） | `412 × 214`（展开抽屉时固定 `468px`） | 封面 + 3 行信息 + 全宽频谱 + 进度条 + 对称底栏 |
-| 1:1 唱片大卡片（Poster Mode） | 主卡 `300` + 可选侧栏 `328` | 全出血封面 + 无缝融合底部控件；展开侧栏时与左侧一体化无缝展开 |
+| Horizontal Pill (Top / Bottom) | `300 × 48` | Cover + 7-bar mini spectrum or title; expands on cover hover |
+| Vertical Edge Pill (Left / Right) | `54 × 78` | Auto-switches when docked to left/right screen edges; dark covers keep a subtle `rgba(255,255,255,0.14)` 1px inner edge |
+| Acoustic Small Card | `412 × 214` (`468px` with drawer) | Cover + 3-line metadata + full-width spectrum + progress bar + symmetric control bar |
+| 1:1 Poster Card | `300` main + optional `328` side panel | Full-bleed square artwork seamlessly blended into lower controls; unfolds side panel flush over the shared canvas |
 
-- **大卡片 1:1 封面融合定稿（「绿框对称 + 底边柔和镜像延展 + Gamma 感知蒙版」）**：
-  - 统一由单层外容器 `366px` `.poster-hero-mask` 承载，上方 74%（`0..222px`）100% 原图保真；渐变中线精准落在歌名正上方（`y = 292px, alpha = 0.26`）并对称延伸至 `y = 356px (alpha = 0)`；
-  - 底层 `.poster-hero-bleed` 对封面底边做竖向镜像延展柔化（`blur(14px) brightness(0.72) contrast(1.12) saturate(1.22)` + `clip-path: inset(0 0 6px 0)`），彻底根除 1px 底边线、二次闪烁与白字封面冲灰。
-- **切歌与封面加载防闪体系**：
-  - 大卡片、小卡片、胶囊态的封面与歌名/歌手/专辑均采用**双缓冲交叉溶解**；
-  - 队列预载下 2 首 640px 高清封面实现 0ms 切换（未命中缓存时先离屏 `img.decode()` 再 180ms 单蒙版平滑对焦）；
-  - `SpotifyExtraState` 返回 `track_title` / `track_artist` 校验，阻断切歌瞬间云端旧图回跳（杜绝 `新→旧→新` 闪烁）；高清新封面到达后自动重提取背景与频谱配色；加入内框亮度守卫，防止纯白/纯黑封面误触发去黑边裁切放大。
+- **Poster Card Symmetric Cover-to-Controls Mask**:
+  - Hosted inside a single `366px` `.poster-hero-mask` container: top 74% (`0..222px`) preserves 100% original cover clarity; perceptual gamma fade midpoint sits cleanly above the track title (`y = 292px, alpha = 0.26`) and tapers symmetrically to `alpha = 0` at `y = 356px`.
+  - Underlying `.poster-hero-bleed` softly mirrors and blurs the bottom cover edge (`blur(14px) brightness(0.72) contrast(1.12) saturate(1.22)` + `clip-path: inset(0 0 6px 0)`), preventing 1px seam lines, double-flashes, or washed-out grey bands on high-contrast white-text covers.
+- **Flicker-Free Track Switching & Cover Loading**:
+  - Dual-buffer cross-dissolve on artwork and metadata across all card forms.
+  - Persistent 400-track 640px HD cover LRU cache (`cymic_hd_cover_cache_v1`) pre-seeded from Queue, Recently Played, Playlists, Artist Top Tracks, and Albums for instant `0ms` sharp switches (cache misses decode off-screen via `img.decode()` before a `180ms` single-mask crossfade).
+  - `SpotifyExtraState` verifies `track_title` / `track_artist` to block stale cloud artwork bounces (`new → old → new`), re-extracts palette/spectrum colors on HD arrival, and guards against false border-crop scaling on pure white/black artwork.
 
-### 3.2 锚点、缩放与缓动规范
-- **9 宫格贴边吸附**（四角 + 四边中点 + 自由浮停），吸附态的展开/收起统一锚定对应贴边方向，禁止瞬跳与残影。
-- **抽屉原地锚定规范**：
-  - **小卡片**：展开底部抽屉时，上方播放控件保持原地不动、抽屉优先向下延展；仅当屏幕下方可用空间不足时按差额等距上移。`.island-expanded.has-drawer` 锁死 `height: 468px; top: 0; bottom: auto;`，根治底部吸附展开时的每帧重排掉帧。
-  - **大卡片**：未吸附态（`free / top / bottom`）展开侧栏时，主卡原地不动，按当前位置自适应向右或向左展开（左展锁右边缘）。
-- **单角等比拖拽缩放（`0.75x ~ 1.25x`）**：
-  - 小卡片与大卡片右下角内置精简不遮挡音量条的隐形拖拽热区，采用**两段式入出场呼吸动效**（鼠标移入画布缓慢淡显低亮弧形三微点 → 移到角标上平滑变亮 → 移离回淡 / 离卡缓慢淡出）；双击重置 `100%`，托盘不放缩放选项。
-  - 采用 WebView2 原生 CSS `zoom` 矢量重栅格 + 显式基准像素宽高同步，全缩放比下零遮挡重合。
-- **图标比例原则**：单一形态卡片内同组图标严格水平/垂直像素级对齐与等大；大卡片图标在小卡片基础上按画布比例等比放大，不强行令大小卡同像素。
-- **二次确认卡片（危险/移除操作统一规范）**：断开 Spotify 连接、移除外部快捷歌单、从歌单移出歌曲均须弹出二次确认；**复用 Toast 与 `...` 菜单同款的黑曜石无描边卡片样式与底部居中锚点**（大卡片展开侧栏时锁在侧栏底部居中），左侧白字短句 + 右侧「取消」/ 柔和玫瑰红「确认」，`260ms / 420ms` 淡入淡出，点击外部或按 `Esc` 立即取消。
-- **全局标准缓动**：`cubic-bezier(0.22, 1, 0.36, 1)`。搜索框展开/收起采用纯 GPU 合成（禁止每帧修改 `height` 触发百行曲目 Layout 重排）；搜索清空返回全单时走交叉溶解。
-- **Toast 轻提示动效与锚点**：常驻节点纯 CSS GPU 合成淡入淡出（**入场 `260ms cubic-bezier(0.22, 1, 0.36, 1)`**、**出场 `420ms cubic-bezier(0.4, 0, 0.2, 1)`**，伴随 `4px` 轻微上浮/落回）；**无前置图标**；大卡片展开侧栏时锁在侧栏底部居中。
-- **WebGL 液态涟漪**：默认**关闭**，可在系统托盘随时开关；开启时，点击卡片内除封面外的任意区域或按钮（含大卡片侧栏）以当前展开整体为液体容器触发涟漪。
-
----
-
-## 4. 已定稿核心模块（未经明确指令严禁修改）
-
-以下模块经过多轮逐帧打磨已定稿，后续迭代**不得无故改动参数、物理曲线或布局**：
-
-1. **实时频谱引擎（`src-tauri/src/audio_fft.rs` + `src/components/SpectrumVisualizer.tsx`）**：
-   - 采集与推送节拍固定 `16ms`（可见态约 60Hz，浮岛隐藏时静默跳过 IPC）。
-   - **样式 1（柱状重力键帽）**：紧贴推送 + 惯性抛起 + 落回柱顶/底面单次高阻尼微回弹（恢复系数 `0.34 / 0.31`，单次弹起 `~3–4px` 后稳停，绝不连环碎颤）。
-   - **样式 2（纯净电子 VFD 矩阵）**：无顶部白点（与样式 1 明确区分），12 行高密度点阵（`rowGap = 1.3px`，单格约 `2.56px`），直取原色相走 **HSL 最短弧色相插值 + 连续饱和度曲线**，底部 `L = 0.34` → 顶格 `L = 0.78`（第 12 格最亮），采用硬件级**施密特触发滞回（点亮 `+0.62` / 熄灭 `+0.18`）+ `55ms` 单格反向防抖**，每格 100% 满亮实色，速升速降响应（`barAttack=95 / barDecay=38`）。
-   - **样式 3（中心对称回流针）**：全柱等速线性回流（长柱归位慢、短柱归位快，不齐步归位）。
-   - **频谱切换按钮**：位于小卡片顶部图钉按钮左侧，采用三种频谱对应的简化矢量图标，仅由悬浮频谱区唤醒、离开后延迟淡出。
-2. **歌词引擎与渲染（`src-tauri/src/lyrics.rs` + `DynamicIsland.tsx`）**：
-   - 4 层复合同步歌词抓取（本地缓存 → **LRCLIB 并发多源时间轴共识校验** → 酷狗公开 LRC → 网易云公开 LRC + 严格翻唱/时长防误匹配）。
-   - **3 套全居中歌词动效**：`beam`（流光）/ `wave`（涟漪）/ `sweep`（竖向扫光，`.lyric-scheme-sweep`），切换按钮固定为**同心三环声核**。
-   - **时间轴微调按钮**：`-0.5 / +0.5` 双键支持重复点击就地累加偏移并配显著时长交叉溶解反馈，点击归零。
-   - 零渐变遮罩，采用 `.is-edge-clipped` 整行裁切守卫 + 小卡/大卡分容器字号，消除底部残字。
-3. **封面取色与对比度（`src/bridge/mediaBridge.ts`）**：
-   - `60×60` 采样 + 深色/黑绿/黑金封面鲜活强调色优先提取算法，保证暗底与金属色封面不发灰。
+### 3.2 Docking, Scaling & Easing
+- **9-Zone Magnetic Edge Docking** (4 corners + 4 edge midpoints + free float): expand/collapse always anchors to the docked edge without position jumps or ghost frames.
+- **In-Place Drawer Anchoring**:
+  - **Small Card**: Opening the bottom drawer keeps playback controls stationary and extends downward; shifts upward by the exact shortfall only when bottom screen clearance is insufficient. `.island-expanded.has-drawer` locks `height: 468px; top: 0; bottom: auto;` to eliminate per-frame reflow stutter when docked to the bottom edge.
+  - **Poster Card**: In undocked states (`free / top / bottom`), unfolding the side panel keeps the main Poster Card anchored in place and expands rightward or leftward based on available screen clearance.
+- **Aspect-Locked Corner Resize (`0.75x ~ 1.25x`)**:
+  - Subtle bottom-right invisible handle (clear of the volume bar) with 2-stage breathing indicator (soft dim arc on card hover → crisp bright on handle hover); double-click resets `100%`. Uses native WebView2 CSS `zoom` with synchronized base dimensions.
+- **Scroll-Preserving 2D GPU FLIP & Refill Cascade**:
+  - Playing deep inside a scrolled Library, Queue, or Recently Played view preserves `scrollTop` in place and glides reordered cards/rows via GPU FLIP (`520ms cubic-bezier(0.16, 1, 0.3, 1)`).
+  - Playing the final track in Queue resets scroll cleanly to top and cascades refilled cloud tracks top-to-bottom via declarative CSS `@keyframes cymic-row-cascade-in` (`480ms`, `42ms` stagger, `fill-mode: both`).
+- **Standard Easing & GPU Transitions**:
+  - Primary curve: `cubic-bezier(0.22, 1, 0.36, 1)`.
+  - Inline search bars / forms translate via GPU `transform` (`.gpu-search-list-wrap`) rather than animating layout `height`.
+  - **WebGL Liquid Ripple**: Off by default (toggleable in system tray); when enabled, ripples across the entire active expanded surface on non-cover clicks.
 
 ---
 
-## 5. 全局 UX 交互标准
+## 4. Calibrated Core Engines (Preserve Tuned Parameters)
 
-### 5.1 曲库、列表与播控交互（全局统一）
-覆盖：队列、最近播放、搜索结果、歌手热门、专辑曲目、歌单详情。
-- **点击播放约束**：**仅点击歌名前的播放图标 / 封面播放热区**才触发播放；点击整行悬浮底板、空白区或歌单卡片本身（含外部快捷歌单）均**不**触发自动播放；单击任何歌单卡片统一进入歌单详情页，添加外部链接后仅入库不擅自切歌。
-- **输入框与表单确认规范**：
-  - **禁用自动聚焦（无 `autoFocus`）**：全站所有输入框（搜索栏、外链输入框、新建歌单、Client ID）展开时均不默认亮起输入光标，必须由用户手动点击后获得焦点。
-  - **表单确认按钮统一复用**：所有行内表单提交/确认按钮统一复用新建歌单的 `.create-pl-row` + `.byok-input` + `.byok-connect-btn`（`32×28px`、圆角 `8px`、无描边纯白实心底 `rgba(255,255,255,0.92)`、悬浮 `#ffffff`、禁用 `opacity: 0.45`、黑色 `<Check />` 图标）。
-- **收藏状态与 `...` 菜单规范**：
-  - **曲目列表行外隐藏 `+ / ✓`，统一只留 `...` 菜单**（仅主播放器卡片右上角保留当前播放歌曲的快捷圆环 `+` 按钮）。
-  - 后台静默判定曲目收录状态：未收录曲目的 `...` 菜单含 **查看歌手 / 查看专辑 / 加入歌单**；已收录曲目额外显示 **移出歌单**（点开状态勾选页并将已收录歌单置顶，方便点 `✓` 移出）。全站移除「喜欢 / 取消喜欢」文案。
-  - **曲库歌单卡片 `...` 菜单**：悬浮半透明精调可见度（不与右下角播放键雷同）；自有歌单支持 **编辑歌单 / 移出曲库**，外部官方歌单（`37i9d...`）仅含 **移出曲库**，外部路人公开歌单含 **添加到曲库 / 移出曲库**。
-- **顶栏极简与防误触排序**：
-  - **曲库总页顶栏**：左侧 `曲库 + 刷新 (RefreshCw)`，右侧 `搜索 (Search) → 外链 (Link2) → 关闭 (X)`；**连接 / 断开 Spotify 统一移入系统托盘右键菜单**。
-  - **歌单详情顶栏**：移除顶栏播放键，固定为 `搜索 (Search) → 刷新 (RefreshCw) → 关闭 (X)`；歌单内搜索支持**歌名 / 歌手名 / 专辑名**全字段多词重音折叠检索。
-- **曲库与歌单排序**：
-  - 曲库总页与「加入歌单」面板中，「已点赞」与所有个人歌单统一按**最近播放时间**自动排序。
-  - 自有歌单与「已点赞」详情页严格按**添加时间倒序（`added_at DESC`）**排列并保留各自独立专辑封面；外部官方歌单接入官方公开嵌入页解析曲目与封面。
-- **随机 / 重复永久记忆与可靠同步**：
-  - 随机播放与重复播放状态持久化存盘，重启、空闲或 SMTC 轮询均不自动重置；
-  - 前端 `65ms` 合并防抖 + 单飞串行队列 + `900ms` 写后静默核验，Rust 侧优先直连活跃会话裸端点（遇 `404/5xx` 自动带 `device_id` 重试），消除并发乱序覆盖与 `track → off` 队列抢刷。
-- **本地曲目队列一致**：播放本地文件时自动还原被云端顶至 `currently_playing` 的真实下一首；顺序播放模式自动把歌单中的本地曲目以「本地」标签插回队列（非队首只读，队首走原生 `media_next`）。
-- **切歌与设备体验**：队列/最近切歌列表平滑线性上移；底栏面板入口（歌词 / 队列 / 曲库 / 设备切换）与随机/重复开关统一遵循 Spotify Desktop 视觉逻辑——面板展开或模式开启时亮纯白并在底部显示 `3px` 柔光白点，关闭面板即回默认灰；Connect 设备按钮随活跃设备类型（透传自 `GET /v1/me/player` 的 `device.type`）自动在桌面/手机简标间切换，支持无缝续播与防回弹守卫；主卡点击歌手/专辑名时，若侧栏正展示另一首歌的详情则直接无缝切换，不先收起再展开；详情加载中统一显示加载提示文案而非「暂无信息」。
+These subsystems have undergone frame-by-frame tuning. Contributors should preserve their physics curves, thresholds, and visual framing unless intentionally redesigning them:
 
-### 5.2 超长文本处理（全局统一）
-- 所有歌名、歌手名、专辑名与歌单标题均**不使用 `...` 省略号**，改为右侧 `18px` 软渐隐截断（`text-overflow: clip` + `mask-image`），绝不侵入右侧操作按钮区域。
-- 鼠标悬浮到超长文本时触发 `HoverGlideText` / `ListGlideText` 自动向左平滑滑移展示剩余内容（`42px/s`，`0.18s` 悬浮延迟；静止态零 `ResizeObserver`）。
-
-### 5.3 导航栈与顶部返回 / 关闭按钮
-- 同面板内钻取新内容由有界 `navStack` 管理（上限 24 层，`AnimatePresence mode="wait"` 保证 DOM 恒为 $O(1)$）。
-- **第一层入口不显示返回按钮**；**钻取进入的子页面必须显示左上角 `←` 返回按钮**。
-- 歌手主页、专辑详情页与所有侧栏面板共用 `renderSideDetailChrome` 顶栏坐标，确保 `←` 与右上角 `×` 像素级对齐。
-
-### 5.4 系统托盘与全局交互细节
-- **托盘菜单**：
-  - 顶部：`[Logo]YMIC` + 自动同步的真实版本号 `vX.Y.Z`。
-  - **原生右键直达**：托盘菜单内所有选项均支持左键或右键直接点击触发。
-  - 开关项：「显示浮岛」「仅 Spotify」「液态涟漪」（默认关闭）—— 点击开关后**菜单不自动关闭**；「液态涟漪」采用正圆中心点 + 两圈等距虚线同心圆，「仅 Spotify」采用单色轮廓 SVG。
-  - **连接 / 断开 Spotify**：未连接时显示「连接 Spotify」快捷拉起浮岛绑定面板；已连接时点击「断开 Spotify」以 **`380ms` 交叉溶解**切换为警示红底「再次点击确认断开」。
-  - **应用内更新（托盘单行 5 态闭环）**：位于「请作者喝杯咖啡」上方，启动 3.5s 后静默查 `GitHub Releases/latest`（发现新版本不弹桌面 Toast，仅在托盘内高亮提示）；点击确认后整行化作封面主色填充进度条（`0% → 100%`，封装下载 + PE/SHA-256 校验，后台不因关闭托盘中断），100% 原位切换为明确无歧义的 **`重启 Cymic？ / Restart Cymic?`**（`重启 / 稍后`），执行 ~2ms Windows 原子重命名热替换并保留原安装路径。
-  - **请作者喝杯咖啡 / Buy Me a Coffee**：位于 `退出` 分隔线上方，底色基于当前封面主色提亮提饱和（纯黑白封面给高对比银白微光 `#d8dde8`），**不放图片贴图**；点击后以底部锚定方式原地平滑向上展开 **`Ko-fi（PayPal）`** 与 **`爱发电（微信 / 支付宝）`** 双渠道子项。
-- **右键菜单屏蔽 & 原生无焦点环规范**：非输入区域屏蔽原生浏览器右键菜单、粘滞键盘焦点、`:focus-visible` 焦点环与 `Tab` 焦点漫游；`<input>` / `<textarea>` 完整保留打字、右键复制粘贴、`Enter` 提交与 `Esc` 收起。
-- **窗口级 Spotify 同款快捷键（零系统全局劫持）**：不注册系统全局 `RegisterHotKey`；仅在 Cymic 窗口获得焦点且非输入框打字态时响应 `Space`、`Ctrl + ← / →`、`Ctrl + ↑ / ↓`（±5% 连调）、`Ctrl + Shift + ↓`（静音）、`Ctrl + S`（随机）、`Ctrl + R`（重复）、`F5`（刷新）。
-- **图钉按钮**：大小卡片共享同一锁定态，开启时同时钉死屏幕位置与当前展开形态。
-- **列表裁切精调**：小卡片曲库、大小卡片队列与最近播放行高精准贴合视口，杜绝底部封面半截露边。
+1. **Real-Time Audio Spectrum (`src-tauri/src/audio_fft.rs` + `src/components/SpectrumVisualizer.tsx`)**:
+   - WASAPI loopback capture at `16ms` cadence (~60Hz when visible; skips IPC when hidden or silent), protected by an automatic recovery loop + 3-signal health watchdog (error-callback instant rebuild, default playback device hot-migration, and silent-stall self-healing after long idle / Windows sleep).
+   - **Style 1 (Gravity Keycaps)**: Tight bar tracking + inertial cap toss + single damped micro-bounce (`restitution 0.34 / 0.31`, ~`3–4px` rebound with zero chatter).
+   - **Style 2 (VFD Matrix)**: Pure 12-row LED matrix (`rowGap = 1.3px`, no floating white cap) using shortest-arc HSL hue interpolation (`L = 0.34 → 0.78`), Schmitt-trigger hysteresis (`+0.62` on / `+0.18` off) + `55ms` per-cell anti-flicker debounce (`barAttack = 95 / barDecay = 38`).
+   - **Style 3 (Center-Symmetric Needles)**: Uniform linear return speed across all bars (tall peaks settle organically slower than short bars).
+   - **Style switcher button**: Positioned left of the Small Card pin icon; revealed on spectrum hover with delayed fade-out.
+2. **Synced Lyrics Engine (`src-tauri/src/lyrics.rs` + `src/components/DynamicIsland.tsx`)**:
+   - 4-tier cascade: local cache → concurrent LRCLIB multi-candidate timestamp consensus → Kugou public LRC → NetEase public LRC (with strict cover/duration anti-mismatch filtering).
+   - **3 centered lyric motion modes**: `beam` / `wave` / `sweep` (vertical top-to-bottom progress fill `.lyric-scheme-sweep`), switched via the concentric 3-ring acoustic icon.
+   - **Timeline offset controls**: `-0.5 / +0.5` accumulate in-place with cross-dissolve feedback; click resets to `0`.
+   - Zero vertical gradient mask — uses `.is-edge-clipped` whole-line clipping to guarantee no half-sliced bottom text.
+3. **Adaptive Cover Palette (`src/bridge/mediaBridge.ts`)**:
+   - `60 × 60` sampling prioritizing vivid accents on dark, black-green, and black-gold artwork so moody covers never wash out to flat grey.
 
 ---
 
-## 6. 自定义安装向导规范（`installer/`）
+## 5. UX Interaction Standards
 
-面向用户的单文件 WebView2 安装器（`Cymic_X.Y.Z_x64-setup.exe`），已定稿标准如下：
+### 5.1 Library, Lists & Playback Controls
+Applies uniformly across Queue, Recently Played, Search Results, Artist Top Tracks, Album Tracks, and Playlist Details:
+- **Explicit Play Targets**: Playback starts **only** when clicking the dedicated play icon / cover play hotspot. Clicking a track row background or a playlist card opens details (never accidental autoplay); adding an external playlist link only adds it to Library.
+- **No Auto-Focus on Inputs**: Search bars, link inputs, playlist forms, and Client ID fields never use `autoFocus` — users click explicitly to type. All inline confirm buttons share `.create-pl-row` + `.byok-input` + `.byok-connect-btn` (`32 × 28px`, `8px` radius, solid `#ffffff` fill, dark `<Check />`).
+- **Track & Playlist Context Menus (`...`)**:
+  - Track rows expose a single `...` button (main player card retains the top-right `+` ring for the current track). Membership is probed silently in the background to offer **View Artist / View Album / Add to Playlist / Remove from Playlist**.
+  - Destructive actions (Disconnect Spotify, Remove Shortcut, Remove Track) require a unified bottom-anchored confirmation bar (`.island-confirm-card`, dismissed on outside click or `Esc`).
+- **Header Alignment & Drawer Auto-Reset**:
+  - Small Card drawer headers lock to a unified **`22px`** height (`22 × 22px` icon buttons) across Lyrics, Queue, Library, and Devices so titles and actions align with `0px` vertical shift while preserving exact bottom-edge row framing (`210px` viewport: 5 Queue rows with `2.5px` gap, 4 Library rows, zero clipped covers or partial lyrics).
+  - Poster Card Library left-column covers align flush (`left: 6px, top: 5px`, `padding: 5px 6px 7px`) over Queue covers so cross-dissolve transitions leave zero top-left ghosting.
+  - Closing or collapsing any drawer / side panel automatically resets open search bars, playlist detail sub-views, inline forms, and popovers while preserving persistent user preferences and caches.
+- **Deterministic Virtualized Scrolling**:
+  - Long playlists (up to 2,000 tracks; Liked Songs up to 300) render inside a single `.queue-list-inner` wrapper with exact fixed heights (`44px` Poster / `40px` Small Card matching `contain-intrinsic-size` 1:1) so `scrollHeight` never drifts during drag.
+  - `SmoothScrollArea` isolates active pointer dragging from `ResizeObserver` / `onScroll` feedback, compensates for CSS `zoom`, and scales thumbs proportionally down to `12px` (`10px` compact) with a `±8px` invisible vertical grab cushion.
+- **Queue Continuation & Local Files**:
+  - Playing from Search Results or Artist Top Tracks automatically enqueues the remaining tracks in order (or shuffled when Shuffle is active).
+  - Shuffle and Repeat states persist permanently across restarts, using `65ms` coalesced debounce + single-flight serialization + `900ms` post-write verification.
+  - Local files (`spotify:local:`) are preserved cleanly in sequential playlist queues (read-only badge, 1-hop `media_next` when at index `0`).
+- **Bottom-Bar Active Indicators**:
+  - Lyrics, Queue, Library, Devices, Shuffle, and Repeat follow Spotify Desktop semantics: pure white + `3px` glowing dot below when active/open, muted grey when closed. The Devices icon switches automatically between Desktop and Smartphone based on live `/v1/me/player` `device.type`.
 
-- **窗口几何**：`756 × 444` 无边框圆角（`border-radius: 24px`），午夜靛紫黑曜石通透渐变氛围，**左右浑然一体零分割线**。
-- **左侧虚拟展示台（`396px`）**：
-  - 等比例呈现真实 Cymic 大卡片与胶囊浮岛，置于无损 SVG 空间同心环中。
-  - **版权零风险原则**：展示界面严禁使用真实知名歌手、专辑或曲名；固定使用原创虚拟曲目 **`Still Water — Sora Veil`** 与原创矢量渐变封面。
-  - **演示频谱**：固定采用 **样式 3（中心对称回流针）**，所有柱体等速线性回流。
-  - **左下角**：静默展示真实版本号 `v1.0.9`（`Michroma` `9.5px`，无多余底部提示文案）。
-- **右侧安装流程（无分割线）**：
-  - 顶部品牌：`[Logo]YMIC`（见 §2.1）。
-  - 安装路径下方展示体积小字（如 `23.0 MB`），与下方复选框文本左对齐（`padding-left: 24px`）。
-  - 按钮规范：
-    - **主按钮（安装 / 启动 / 浏览 / 下一步）**：纯白实心底 `#ffffff` + 黑色粗体文字 `#08080c`，**零描边、零毛玻璃、零反光、零悬浮上移动画**。
-    - **次级按钮（完成 / 取消）**：透明底 + 半透明细描边 `rgba(255,255,255,0.28)` + 白色粗体文字（零毛玻璃、零悬浮上移）。
-    - **卸载按钮**：中性克制样式，**不加红色警告视觉**。
-  - 文案禁用“灵动岛”，统一使用“浮岛”；支持中英实时切换。
+### 5.2 Long-Text Handling & Navigation Stack
+- Never use `...` truncation on titles, artists, albums, or playlist names — apply `18px` right-edge soft fade (`text-overflow: clip` + `mask-image`) paired with `HoverGlideText` / `ListGlideText` horizontal hover glide (`42px/s`, `0.18s` delay, zero idle `ResizeObserver`).
+- Drill-down navigation uses a bounded `navStack` (max 24 entries, $O(1)$ DOM via `AnimatePresence mode="wait"`). Root views hide `←`; drill-down views show `←` aligned with `×` via `renderSideDetailChrome`.
+
+### 5.3 System Tray, Shortcuts & Window Interaction
+- **System Tray Menu (`TrayMenuCard.tsx`)**:
+  - Top bar: `[Logo]YMIC` + synchronized version badge `vX.Y.Z`.
+  - Every tray menu item responds cleanly to both left-click and right-click.
+  - Toggles (**Show Island**, **Spotify Only**, **Liquid Ripple**) keep the menu open on click.
+  - **In-App Updater**: Silently checks `GitHub Releases/latest` (`Cache-Control: no-cache`) 3.5s after boot (highlights quietly inside the tray with zero desktop toast). Downloading renders an inline progress bar (`0% → 100%`) with a `×` instant-cancel button (aborts stalled sockets immediately and cleans up `.new` partials), transitions to **Restart Cymic?**, and performs a ~2ms Windows atomic `.exe` hot-swap preserving install path and registry `DisplayVersion`.
+  - **Support Drawer**: Accented by the current cover palette (fallback `#d8dde8` on monochrome covers), expanding upward in-place with Ko-fi and Afdian options.
+- **Native Desktop Widget Hygiene**:
+  - Non-input surfaces block browser context menus, native drag-out, sticky focus rings, and `Tab` focus roaming; `<input>` and `<textarea>` retain full native editing.
+  - **Window-Scoped Spotify Shortcuts** (zero global OS hotkey hijacking): active only when Cymic is focused and not typing — `Space`, `Ctrl + ← / →`, `Ctrl + ↑ / ↓` (±5%), `Ctrl + Shift + ↓` (mute), `Ctrl + S` (shuffle), `Ctrl + R` (repeat), `F5` (refresh).
 
 ---
 
-## 7. 性能与稳定性硬护栏
+## 6. Custom Obsidian Installer (`installer/`)
 
-任何新功能或样式改动上线前必须核对以下红线，严禁引入间歇性卡顿或内存泄漏：
+Single-file borderless WebView2 installer (`Cymic_X.Y.Z_x64-setup.exe`):
+- **Window geometry**: `756 × 444`, `border-radius: 24px`, `.with_undecorated_shadow(false)` + DPI-aware Win32 `CreateRoundRectRgn` + `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`, hidden synchronously before WebView2 teardown (zero white/grey border or close flash).
+- **Left showcase stage (`396px`)**: Proportional Poster Card + Pill preview in concentric SVG rings using copyright-safe original mock track **`Still Water — Sora Veil`**, Style 3 needles spectrum, and quiet `Michroma 9.5px` version badge `vX.Y.Z` in the bottom-left corner (uninstaller prefers live registry `DisplayVersion`).
+- **Right flow (no divider)**: `[Logo]YMIC` header, install path + payload size aligned with checkboxes (`padding-left: 24px`), bilingual switcher (auto-detects OS locale), pure white primary buttons (`#ffffff` / `#08080c`), hairline secondary buttons, and restrained neutral Uninstall button (no alarming red styling). Double-clicking `uninstall.exe` auto-enters Uninstall mode.
 
-1. **SMTC 差量推送**：`smtc.rs` 严禁每帧推送未变更的 base64 封面；仅在切歌或封面字节变化时发送封面，暂停态零冗余 IPC。
-2. **GPU 与电源调度**：
-   - `tauri.conf.json` **禁止加回 `--force-high-performance-gpu`**（防止笔记本双显卡 Optimus 跨总线拷贝卡顿）。
-   - 必须保留 Chromium 反后台降频参数与 `lib.rs` 启动时的 `disable_windows_ecoqos()`。
-3. **内存有界**：前端 `mediaBridge.ts` 详情缓存必须保持 LRU 上限（歌手 ≤ 20、专辑 ≤ 20、歌单 ≤ 12、已收藏 URI 集合 ≤ 320），导航栈 ≤ 24。
-4. **Spotify API 弹性与日志**：
-   - 所有 GET 请求走 `get_with_retry` + **分桶 429 冷却（`playlists` / `liked` / `catalog` / `player` 互不连累）**，禁止使用触发长冷却的批量 `GET /v1/tracks?ids=...`，大歌单分页并发上限 ≤ `4`，常规切页优先命中缓存（5 分钟 TTL + 手动刷新按钮强刷）。
-   - 运行异常自动写入 `%APPDATA%\dev.levi.cymic\cymic_error.log`（超过 `256 KB` 自动轮转 `.log.old`，严禁记录 token/凭据）。
+---
+
+## 7. Performance & Stability Guardrails
+
+Verify these invariants before shipping any change:
+1. **Diff-Gated SMTC IPC**: Never re-emit unchanged base64 cover strings in `smtc.rs`; transmit artwork only on track change or raw-byte thumbnail updates, keeping paused IPC near zero.
+2. **GPU & Power Scheduling**:
+   - **Never** add `--force-high-performance-gpu` back to `tauri.conf.json` (triggers Optimus cross-GPU copy stutter on dual-GPU laptops).
+   - Preserve Chromium anti-background-throttling flags, `disable_windows_ecoqos()` at startup, and permanent Win32 `WS_EX_TOOLWINDOW` across click-through toggles (prevents Chromium video occlusion grey-screens).
+3. **Bounded Memory**: Keep LRU caps in `mediaBridge.ts` (artists ≤ 20, albums ≤ 20, playlists ≤ 12, saved URI set ≤ 320, persisted HD cover cache ≤ 400) and `navStack` ≤ 24.
+4. **Spotify API Resilience & Logging**:
+   - Route all GETs through `get_with_retry` with **per-bucket 429 cooldowns** (`playlists` / `liked` / `catalog` / `player` isolated), avoid heavy batch `GET /v1/tracks?ids=...`, cap playlist pagination concurrency at `4`, and prefer cached reads (5-min TTL + manual refresh).
+   - Write runtime errors (never tokens or credentials) to `%APPDATA%\dev.levi.cymic\cymic_error.log` with `256 KB` rotation to `.log.old`.
