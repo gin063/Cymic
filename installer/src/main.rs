@@ -572,7 +572,7 @@ fn main() {
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_transparent(false)
-        .with_background_color((8, 8, 12, 255))
+        .with_background_color((9, 9, 11, 255))
         .with_devtools(false)
         .with_html(INDEX_HTML)
         .with_ipc_handler(move |req| {
