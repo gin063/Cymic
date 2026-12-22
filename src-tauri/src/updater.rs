@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, Notify};
 
@@ -50,8 +50,10 @@ pub struct UpdateCheckResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateProgressEvent {
-    pub phase: String, // "downloading" | "verifying" | "ready" | "error"
+    pub phase: String, // "downloading" | "verifying" | "ready" | "error" | "cancelled"
     pub percent: u32,
+    pub progress_permille: u32,
+    pub speed_bps: u64,
     pub version: String,
     pub message: Option<String>,
 }
@@ -277,19 +279,21 @@ impl AppUpdater {
             "当前安装目录无写入权限，请前往 GitHub Releases 手动下载安装".to_string()
         })?;
 
-        let emit = |phase: &str, percent: u32, message: Option<String>| {
+        let emit = |phase: &str, percent: u32, progress_permille: u32, speed_bps: u64, message: Option<String>| {
             let _ = app.emit(
                 "app://update-progress",
                 UpdateProgressEvent {
                     phase: phase.to_string(),
                     percent,
+                    progress_permille,
+                    speed_bps,
                     version: info.latest_version.clone(),
                     message,
                 },
             );
         };
 
-        emit("downloading", 1, None);
+        emit("downloading", 1, 15, 0, None);
 
         let client = reqwest::Client::builder()
             .user_agent(format!("Cymic/{} (Windows desktop updater)", Self::current_version()))
@@ -306,27 +310,31 @@ impl AppUpdater {
         else {
             drop(out_file);
             let _ = fs::remove_file(&staged_path);
-            emit("cancelled", 0, None);
+            emit("cancelled", 0, 0, 0, None);
             return Err("__UPDATE_CANCELLED__".to_string());
         };
 
         let mut resp = send_res.map_err(|_| {
             let _ = fs::remove_file(&staged_path);
             let msg = "下载更新失败，请检查网络连接".to_string();
-            emit("error", 0, Some(msg.clone()));
+            emit("error", 0, 0, 0, Some(msg.clone()));
             msg
         })?;
 
         if !resp.status().is_success() {
             let _ = fs::remove_file(&staged_path);
             let msg = format!("下载更新失败 ({})", resp.status().as_u16());
-            emit("error", 0, Some(msg.clone()));
+            emit("error", 0, 0, 0, Some(msg.clone()));
             return Err(msg);
         }
 
         let total = resp.content_length().unwrap_or(info.asset_size).max(1);
         let mut downloaded: u64 = 0;
         let mut last_pct: u32 = 1;
+        let mut last_emit_at = Instant::now();
+        let mut speed_window_start = Instant::now();
+        let mut speed_window_bytes: u64 = 0;
+        let mut ema_speed_bps: f64 = 0.0;
         let mut hasher = Sha256::new();
         let mut header_bytes = [0u8; 2];
         let mut header_len: usize = 0;
@@ -337,7 +345,7 @@ impl AppUpdater {
             else {
                 drop(out_file);
                 let _ = fs::remove_file(&staged_path);
-                emit("cancelled", 0, None);
+                emit("cancelled", 0, 0, 0, None);
                 return Err("__UPDATE_CANCELLED__".to_string());
             };
             let chunk = match chunk_res {
@@ -347,11 +355,11 @@ impl AppUpdater {
                     drop(out_file);
                     let _ = fs::remove_file(&staged_path);
                     if self.cancelled.load(Ordering::SeqCst) {
-                        emit("cancelled", 0, None);
+                        emit("cancelled", 0, 0, 0, None);
                         return Err("__UPDATE_CANCELLED__".to_string());
                     }
                     let msg = "下载中断，请重试".to_string();
-                    emit("error", 0, Some(msg.clone()));
+                    emit("error", 0, 0, 0, Some(msg.clone()));
                     return Err(msg);
                 }
             };
@@ -367,15 +375,44 @@ impl AppUpdater {
                 drop(out_file);
                 let _ = fs::remove_file(&staged_path);
                 let msg = "写入更新文件失败".to_string();
-                emit("error", 0, Some(msg.clone()));
+                emit("error", 0, 0, 0, Some(msg.clone()));
                 return Err(msg);
             }
 
-            downloaded += chunk.len() as u64;
-            let pct = 1 + ((downloaded.min(total) * 91) / total) as u32;
-            if pct > last_pct {
-                last_pct = pct;
-                emit("downloading", pct, None);
+            let chunk_len = chunk.len() as u64;
+            downloaded += chunk_len;
+            speed_window_bytes += chunk_len;
+
+            let now = Instant::now();
+            let win_secs = now.duration_since(speed_window_start).as_secs_f64();
+            if win_secs >= 0.16 {
+                let inst = (speed_window_bytes as f64) / win_secs.max(0.001);
+                ema_speed_bps = if ema_speed_bps <= 1.0 {
+                    inst
+                } else {
+                    ema_speed_bps * 0.65 + inst * 0.35
+                };
+                speed_window_start = now;
+                speed_window_bytes = 0;
+            }
+
+            let permille = 15 + ((downloaded.min(total) * 905) / total) as u32;
+            let pct = (permille / 10).clamp(1, 92);
+            if pct > last_pct || now.duration_since(last_emit_at) >= Duration::from_millis(120) {
+                last_pct = last_pct.max(pct);
+                last_emit_at = now;
+                let instant_fallback = if ema_speed_bps > 1.0 {
+                    ema_speed_bps
+                } else {
+                    (speed_window_bytes as f64) / win_secs.max(0.05)
+                };
+                emit(
+                    "downloading",
+                    last_pct,
+                    permille.min(920),
+                    instant_fallback.max(0.0) as u64,
+                    None,
+                );
             }
         }
 
@@ -383,24 +420,24 @@ impl AppUpdater {
             drop(out_file);
             let _ = fs::remove_file(&staged_path);
             let msg = "刷新更新文件失败".to_string();
-            emit("error", 0, Some(msg.clone()));
+            emit("error", 0, 0, 0, Some(msg.clone()));
             return Err(msg);
         }
         drop(out_file);
 
-        emit("verifying", 94, None);
+        emit("verifying", 94, 940, ema_speed_bps.max(0.0) as u64, None);
 
         // Sanity checks: >1 MB, valid Windows PE "MZ" header, exact byte size & SHA-256 (if available)
         if downloaded < 1_000_000 || header_len < 2 || &header_bytes != b"MZ" {
             let _ = fs::remove_file(&staged_path);
             let msg = "更新包完整性校验失败".to_string();
-            emit("error", 0, Some(msg.clone()));
+            emit("error", 0, 0, 0, Some(msg.clone()));
             return Err(msg);
         }
         if info.asset_size > 0 && downloaded != info.asset_size {
             let _ = fs::remove_file(&staged_path);
             let msg = "更新包大小不匹配，请重试".to_string();
-            emit("error", 0, Some(msg.clone()));
+            emit("error", 0, 0, 0, Some(msg.clone()));
             return Err(msg);
         }
         if let Some(ref expected) = info.expected_sha256 {
@@ -408,12 +445,12 @@ impl AppUpdater {
             if actual != *expected {
                 let _ = fs::remove_file(&staged_path);
                 let msg = "更新包 SHA-256 校验未通过".to_string();
-                emit("error", 0, Some(msg.clone()));
+                emit("error", 0, 0, 0, Some(msg.clone()));
                 return Err(msg);
             }
         }
 
-        emit("verifying", 98, None);
+        emit("verifying", 98, 980, ema_speed_bps.max(0.0) as u64, None);
 
         {
             let mut guard = self.staged.lock().await;
@@ -424,7 +461,7 @@ impl AppUpdater {
             });
         }
 
-        emit("ready", 100, None);
+        emit("ready", 100, 1000, 0, None);
         Ok(info.latest_version)
     }
 

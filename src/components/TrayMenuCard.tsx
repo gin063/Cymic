@@ -15,9 +15,9 @@ import {
   RefreshCw,
   RotateCcw,
   Unlink,
-  X,
 } from "lucide-react";
 import { t, useLocale, useLocalePref, type LocalePref } from "../i18n";
+import { TrayUpdateRippleBar } from "./TrayUpdateRippleBar";
 
 export interface AppUpdateState {
   phase:
@@ -31,6 +31,9 @@ export interface AppUpdateState {
     | "error";
   latestVersion?: string;
   percent: number;
+  progressPermille?: number;
+  speedBps?: number;
+  lastProgressAt?: number;
   errorMsg?: string;
 }
 
@@ -500,42 +503,18 @@ export function TrayMenuCard({
               )}
 
               {updateState.phase === "downloading" || updateState.phase === "verifying" ? (
-                <div
-                  className="tray-update-progress-row"
-                  role="progressbar"
-                  aria-valuenow={updateState.percent}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className="tray-update-fill"
-                    style={{ width: `${Math.max(2, Math.min(100, updateState.percent))}%` }}
-                    aria-hidden="true"
-                  />
-                  <span className="tray-update-progress-content">
-                    <span className="tray-item-left">
-                      <Download size={13.5} strokeWidth={2.05} />
-                      <span>{t("trayUpdating", locale)}</span>
-                    </span>
-                    <span className="tray-update-progress-right">
-                      <span className="tray-update-pct">{updateState.percent}%</span>
-                      {updateState.phase === "downloading" && (
-                        <button
-                          type="button"
-                          className="tray-update-cancel-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onCancelUpdate();
-                          }}
-                          title={t("trayCancelUpdate", locale)}
-                          aria-label={t("trayCancelUpdate", locale)}
-                        >
-                          <X size={11.5} strokeWidth={2.2} />
-                        </button>
-                      )}
-                    </span>
-                  </span>
-                </div>
+                <TrayUpdateRippleBar
+                  percent={updateState.percent}
+                  progressPermille={updateState.progressPermille}
+                  speedBps={updateState.speedBps}
+                  lastProgressAt={updateState.lastProgressAt}
+                  accentHex={supportAccent}
+                  liquidEnabled={liquidEnabled}
+                  label={t("trayUpdating", locale)}
+                  showCancel={updateState.phase === "downloading"}
+                  cancelTitle={t("trayCancelUpdate", locale)}
+                  onCancel={onCancelUpdate}
+                />
               ) : updateState.phase === "ready" && !restartDeferred ? (
                 <div className="tray-update-inline-row is-ready" role="menuitem">
                   <span className="tray-update-inline-label">

@@ -91,6 +91,8 @@ export function App() {
       unlistenUpdate = await listen<{
         phase: string;
         percent: number;
+        progress_permille?: number;
+        speed_bps?: number;
         version: string;
         message?: string | null;
       }>("app://update-progress", (ev) => {
@@ -101,6 +103,9 @@ export function App() {
             phase: "ready",
             latestVersion: p.version,
             percent: 100,
+            progressPermille: 1000,
+            speedBps: 0,
+            lastProgressAt: performance.now(),
           });
         } else if (p.phase === "cancelled") {
           updateCancelGuardRef.current = false;
@@ -122,16 +127,24 @@ export function App() {
           // Ignore stale in-flight downloading/verifying events emitted right before cancel landed
           return;
         } else if (p.phase === "verifying") {
+          const pct = Math.min(99, Math.max(92, p.percent));
           setUpdateState({
             phase: "verifying",
             latestVersion: p.version,
-            percent: Math.min(99, Math.max(92, p.percent)),
+            percent: pct,
+            progressPermille: p.progress_permille ?? pct * 10,
+            speedBps: p.speed_bps ?? 0,
+            lastProgressAt: performance.now(),
           });
         } else {
+          const pct = Math.min(92, Math.max(1, p.percent));
           setUpdateState({
             phase: "downloading",
             latestVersion: p.version,
-            percent: Math.min(92, Math.max(1, p.percent)),
+            percent: pct,
+            progressPermille: p.progress_permille ?? pct * 10,
+            speedBps: p.speed_bps ?? 0,
+            lastProgressAt: performance.now(),
           });
         }
       });
@@ -329,6 +342,9 @@ export function App() {
       phase: "downloading",
       latestVersion: cur.latestVersion,
       percent: 1,
+      progressPermille: 15,
+      speedBps: 0,
+      lastProgressAt: performance.now(),
     }));
     void import("@tauri-apps/api/core").then(({ invoke }) =>
       invoke<string>("updater_start_update")
