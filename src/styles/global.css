@@ -159,7 +159,6 @@ img {
   padding: 14px;
   z-index: 3;
   box-sizing: border-box;
-  will-change: filter;
 }
 
 .island-content {
@@ -343,7 +342,6 @@ img {
 .glide-inner {
   display: inline-block;
   white-space: nowrap;
-  will-change: transform;
 }
 
 /* Zero-overhead hover-glide for list rows & gallery titles (no ResizeObserver at rest) */
@@ -359,7 +357,6 @@ img {
 .list-glide-inner {
   display: inline-block;
   white-space: nowrap;
-  will-change: transform;
 }
 
 /* --- Idle State --- */
@@ -402,7 +399,6 @@ img {
   gap: 12px;
   padding: 8px 16px 8px 10px;
   cursor: grab;
-  will-change: transform, opacity;
 }
 
 .island-compact:active,
@@ -420,7 +416,6 @@ img {
   justify-content: space-between;
   padding: 9px 9px 10px;
   cursor: grab;
-  will-change: transform, opacity;
 }
 
 .compact-side-cover-wrap {
@@ -546,7 +541,6 @@ img {
   flex-direction: row;
   position: relative;
   background: transparent;
-  will-change: transform, opacity;
 }
 
 .poster-shell-row.is-dock-right {
@@ -732,9 +726,9 @@ img {
 
 .poster-top-controls {
   position: absolute;
-  top: 10px;
-  left: 11px;
-  right: 10px;
+  top: 14px;
+  left: 14px;
+  right: 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -759,10 +753,10 @@ img {
 }
 
 .poster-mono-logo.is-shielded {
-  background: rgba(10, 10, 15, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.45);
+  background: rgba(10, 11, 16, 0.62);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .cover-mono-corner {
@@ -799,6 +793,9 @@ img {
 }
 
 .poster-top-right .overlay-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
   color: var(--corner-ink, rgba(255, 255, 255, 0.88));
   opacity: 0.72;
   filter: var(--corner-shadow, drop-shadow(0 1px 3px rgba(0, 0, 0, 0.78)));
@@ -811,19 +808,16 @@ img {
 }
 
 .poster-top-right.is-shielded .overlay-icon-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  opacity: 0.86;
-  background: rgba(10, 10, 15, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
+  opacity: 0.88;
+  background: rgba(10, 11, 16, 0.62);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .poster-top-right.is-shielded .overlay-icon-btn:hover,
 .poster-top-right.is-shielded .overlay-icon-btn.is-active {
-  background: rgba(10, 10, 15, 0.92);
+  background: rgba(16, 18, 25, 0.84);
   opacity: 1;
 }
 
@@ -1098,6 +1092,26 @@ img {
   pointer-events: auto;
 }
 
+/* Unified borderless 24px smoked-glass micro-tray matching Big Card's shielded icons */
+.side-detail-chrome.is-over-photo .overlay-icon-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(10, 11, 16, 0.62);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  color: rgba(255, 255, 255, 0.88);
+  filter: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.side-detail-chrome.is-over-photo .overlay-icon-btn:hover {
+  background: rgba(16, 18, 25, 0.84);
+  color: #ffffff;
+}
+
 .side-detail-chrome .is-chrome-close {
   margin-left: auto;
 }
@@ -1132,8 +1146,8 @@ img {
   object-fit: cover;
   object-position: center 22%;
   display: block;
-  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
-  mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
+  /* Subtle 2% bleed guarantees zero subpixel whitespace line on wide/odd-ratio artist photos */
+  transform: scale(1.02);
 }
 
 .artist-portrait-empty {
@@ -1143,11 +1157,12 @@ img {
 .artist-portrait-fade {
   position: absolute;
   inset: 0;
+  pointer-events: none;
   background: linear-gradient(
     180deg,
-    rgba(10, 10, 14, 0.16) 0%,
-    rgba(10, 10, 14, 0.08) 50%,
-    rgba(10, 10, 14, 0.42) 100%
+    rgba(8, 8, 12, 0.1) 0%,
+    rgba(8, 8, 12, 0) 42%,
+    rgba(8, 8, 12, 0.72) 100%
   );
 }
 
@@ -1164,6 +1179,24 @@ img {
   letter-spacing: -0.025em;
   color: #ffffff;
   line-height: 1.2;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.56);
+}
+
+.artist-listeners {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+  margin-top: 3px;
+  letter-spacing: 0.01em;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}
+
+.artist-listeners-num {
+  font-family: "Michroma", "Inter", monospace;
+  font-size: 9.5px;
+  font-weight: 400;
+  letter-spacing: 0.03em;
+  color: rgba(255, 255, 255, 0.86);
 }
 
 .artist-genres {
@@ -1182,12 +1215,105 @@ img {
   gap: 3px;
 }
 
+.side-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  padding: 0 2px 0 4px;
+}
+
+.side-section-header .side-section-title {
+  margin-bottom: 0;
+  padding-left: 0;
+}
+
 .side-section-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
   font-size: 11px;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.54);
   margin-bottom: 4px;
   padding-left: 4px;
+}
+
+.side-section-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.side-section-more-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 2px 2px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.46);
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+
+.side-section-more-btn:hover {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.side-section-more-btn:active {
+  opacity: 0.68;
+}
+
+.top-tracks-extra-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: -3px;
+  transition:
+    grid-template-rows 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-top 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.top-tracks-extra-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: 0;
+}
+
+.top-tracks-extra-inner {
+  overflow: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.side-section-expand-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  padding: 5px 8px 2px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.46);
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+
+.side-section-expand-btn:hover {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.side-section-expand-btn:active {
+  opacity: 0.68;
 }
 
 /* Strictly bounded 2-column grid for Albums & Playlists — zero horizontal overflow */
@@ -1459,7 +1585,6 @@ img {
   flex-direction: column;
   gap: 8px;
   position: relative;
-  will-change: transform, opacity;
 }
 
 .expanded-main {
@@ -2522,9 +2647,8 @@ img {
   z-index: 6;
   height: 28px;
   opacity: 0;
-  transform: translate3d(0, -10px, 0);
+  transform: translateY(-10px);
   pointer-events: none;
-  will-change: opacity, transform;
   transition:
     opacity 220ms cubic-bezier(0.4, 0, 0.2, 1),
     transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -2536,7 +2660,7 @@ img {
 
 .gpu-search-bar-slot.is-open {
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: none;
   pointer-events: auto;
   transition:
     opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -3217,6 +3341,9 @@ img {
 }
 
 .catalog-tab-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
   border: none;
   background: transparent;
   padding: 0;
@@ -3226,6 +3353,130 @@ img {
   color: rgba(255, 255, 255, 0.36);
   cursor: pointer;
   transition: color 160ms ease;
+}
+
+.catalog-tab-count {
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.62;
+}
+
+.catalog-tab-btn.is-active .catalog-tab-count {
+  opacity: 0.72;
+}
+
+/* Queue 6-sided Reshuffle Die tactile tumble */
+@keyframes queueDieTumble {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  32% {
+    transform: rotate(-18deg) translateY(-1.5px) scale(1.1);
+  }
+  74% {
+    transform: rotate(192deg) scale(0.92);
+  }
+  100% {
+    transform: rotate(180deg) scale(1);
+  }
+}
+
+@keyframes queueDieWaitPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.queue-die-btn .queue-die-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.queue-die-btn .queue-die-glyph.is-tumble {
+  animation: queueDieTumble 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.queue-die-btn.is-rolling {
+  color: rgba(255, 255, 255, 0.92);
+  animation: queueDieWaitPulse 900ms ease-in-out infinite;
+}
+
+/* Artist All Releases Secondary Page */
+.releases-filter-tabs {
+  padding: 2px 4px 4px;
+}
+
+.releases-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  padding-right: 4px;
+}
+
+.releases-page-grid {
+  row-gap: 12px;
+  column-gap: 10px;
+  padding-bottom: 8px;
+}
+
+.releases-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-bottom: 8px;
+}
+
+.release-list-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.release-row-chevron {
+  flex-shrink: 0;
+  color: rgba(255, 255, 255, 0.28);
+  transition: color 150ms ease, transform 150ms ease;
+}
+
+.release-list-row:hover .release-row-chevron {
+  color: rgba(255, 255, 255, 0.72);
+  transform: translateX(1.5px);
+}
+
+.releases-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 10px;
+}
+
+.releases-load-more-btn {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.74);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 5px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.releases-load-more-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.releases-load-more-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .catalog-tab-btn:hover {
@@ -3354,14 +3605,13 @@ img {
 
 .track-menu-card {
   position: absolute;
-  width: 140px;
+  width: 148px;
   border-radius: 13px;
   background: #0c0c10;
   overflow: hidden;
   box-shadow:
     0 12px 28px -4px rgba(0, 0, 0, 0.78),
     0 2px 8px rgba(0, 0, 0, 0.48);
-  will-change: transform, opacity;
 }
 
 .track-menu-glow {
@@ -3406,15 +3656,86 @@ img {
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.82);
-  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
   font-weight: 500;
+  font-synthesis: none;
   display: flex;
   align-items: center;
   gap: 8px;
   cursor: pointer;
   text-align: left;
   transition: background 130ms ease, color 130ms ease;
+}
+
+.track-menu-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-menu-chevron {
+  margin-left: auto;
+  opacity: 0.56;
+  transition: opacity 150ms ease, transform 160ms ease;
+}
+
+.track-menu-expand-trigger.is-expanded {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.track-menu-expand-trigger.is-expanded .track-menu-chevron {
+  opacity: 0.92;
+  transform: translateX(1.5px);
+}
+
+.track-menu-subcard {
+  width: 146px;
+  max-height: 224px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Individual clickable multi-artist chips inside main player controls */
+.poster-artist-link.is-multi-artist,
+.expanded-artist-link.is-multi-artist {
+  cursor: default;
+}
+
+.poster-artist-link.is-multi-artist:hover,
+.expanded-artist-link.is-multi-artist:hover {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.artist-chip-pair {
+  display: inline;
+}
+
+.artist-name-sep {
+  color: rgba(255, 255, 255, 0.42);
+  pointer-events: none;
+}
+
+.artist-name-chip {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+
+.artist-name-chip:hover,
+.artist-name-chip.is-active {
+  color: #ffffff;
 }
 
 .track-menu-item svg {
@@ -3725,7 +4046,6 @@ img {
   box-shadow:
     0 12px 32px -6px rgba(0, 0, 0, 0.72),
     0 2px 8px rgba(0, 0, 0, 0.44);
-  will-change: transform, opacity;
 }
 
 .tray-menu-glow {

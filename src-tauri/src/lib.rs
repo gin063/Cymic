@@ -10,9 +10,9 @@ use lyrics::{LyricsCache, LyricsResult};
 use serde::Serialize;
 use smtc::{MediaStatePayload, SmtcController};
 use spotify_byok::{
-    AlbumDetail, ArtistDetail, ByokStatus, DeviceItem, PlaylistDetail, PlaylistItem,
-    QueueResponse, QueueTrackItem, SearchResultPayload, SpotifyByokClient, SpotifyExtraState,
-    TrackSavedProbe,
+    AlbumDetail, ArtistDetail, ArtistReleasesPage, ByokStatus, DeviceItem, PlaylistDetail,
+    PlaylistItem, QueueResponse, QueueTrackItem, SearchResultPayload, SpotifyByokClient,
+    SpotifyExtraState, TrackSavedProbe,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -501,6 +501,27 @@ async fn spotify_get_artist_detail(
     artist_name: String,
 ) -> Result<ArtistDetail, String> {
     state.spotify.get_artist_detail(artist_id, artist_name).await
+}
+
+#[tauri::command]
+async fn spotify_get_artist_releases(
+    state: State<'_, AppState>,
+    artist_id: String,
+    group: String,
+    offset: u32,
+) -> Result<ArtistReleasesPage, String> {
+    state
+        .spotify
+        .get_artist_releases(artist_id, group, offset)
+        .await
+}
+
+#[tauri::command]
+async fn spotify_reshuffle_queue(
+    state: State<'_, AppState>,
+    currently_shuffled: bool,
+) -> Result<(), String> {
+    state.spotify.reshuffle_queue(currently_shuffled).await
 }
 
 #[tauri::command]
@@ -1217,6 +1238,8 @@ pub fn run() {
             spotify_enrich_embed_tracks,
             spotify_get_track_album_id,
             spotify_get_artist_detail,
+            spotify_get_artist_releases,
+            spotify_reshuffle_queue,
             spotify_get_album_detail,
             spotify_get_playlists,
             spotify_get_playlist_detail,

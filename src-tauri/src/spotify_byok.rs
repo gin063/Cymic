@@ -33,12 +33,20 @@ pub struct ByokStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TrackArtistRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct QueueTrackItem {
     pub id: String,
     pub uri: String,
     pub title: String,
     pub artist: String,
     pub artist_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<TrackArtistRef>,
     pub album: String,
     pub album_id: String,
     pub cover_url: String,
@@ -76,6 +84,8 @@ pub struct SpotifyExtraState {
     pub track_artist: Option<String>,
     pub hd_cover_url: Option<String>,
     pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<TrackArtistRef>,
     pub album_id: Option<String>,
     pub album_uri: Option<String>,
     pub context_uri: Option<String>,
@@ -102,6 +112,17 @@ pub struct ArtistReleaseItem {
     pub release_date: String,
     pub album_type: String,
     pub cover_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tracks: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtistReleasesPage {
+    pub items: Vec<ArtistReleaseItem>,
+    pub total: u32,
+    pub offset: u32,
+    pub next_offset: u32,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +132,8 @@ pub struct ArtistDetail {
     pub name: String,
     pub image_url: String,
     pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_listeners: Option<String>,
     pub top_tracks: Vec<QueueTrackItem>,
     pub releases: Vec<ArtistReleaseItem>,
 }
@@ -122,6 +145,8 @@ pub struct AlbumTrackItem {
     pub track_number: u32,
     pub title: String,
     pub artist: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<TrackArtistRef>,
     pub duration_sec: f64,
 }
 
@@ -863,6 +888,16 @@ impl SpotifyByokClient {
             .await
     }
 
+    /// Forces Spotify to generate a fresh shuffled queue without restarting the current track:
+    /// if shuffle is already active, briefly toggle `false -> true` so Spotify reseeds the queue.
+    pub async fn reshuffle_queue(&self, currently_shuffled: bool) -> Result<(), String> {
+        if currently_shuffled {
+            self.set_shuffle(false).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+        }
+        self.set_shuffle(true).await
+    }
+
     pub async fn set_repeat(&self, mode: &str) -> Result<(), String> {
         let valid_mode = match mode {
             "track" => "track",
@@ -897,6 +932,7 @@ impl SpotifyByokClient {
                 track_artist: None,
                 hd_cover_url: None,
                 artist_id: None,
+                artists: Vec::new(),
                 album_id: None,
                 album_uri: None,
                 context_uri: None,
@@ -967,13 +1003,11 @@ impl SpotifyByokClient {
             .and_then(|img| img.get("url"))
             .and_then(|u| u.as_str())
             .map(|s| s.to_string());
-        let artist_id = item
-            .and_then(|i| i.get("artists"))
-            .and_then(|a| a.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|art| art.get("id"))
-            .and_then(|id| id.as_str())
-            .map(|s| s.to_string());
+        let artists = item.map(parse_track_artists).unwrap_or_default();
+        let artist_id = artists
+            .first()
+            .map(|a| a.id.clone())
+            .filter(|s| !s.is_empty());
         let album_id = item
             .and_then(|i| i.get("album"))
             .and_then(|a| a.get("id"))
@@ -1021,6 +1055,7 @@ impl SpotifyByokClient {
             track_artist,
             hd_cover_url,
             artist_id,
+            artists,
             album_id,
             album_uri,
             context_uri,
@@ -1100,14 +1135,8 @@ impl SpotifyByokClient {
                         .join(", ")
                 })
                 .unwrap_or_default();
-            let artist_id = item
-                .get("artists")
-                .and_then(|a| a.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|x| x.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+            let artists = parse_track_artists(item);
+            let artist_id = artists.first().map(|a| a.id.clone()).unwrap_or_default();
             let album = item
                 .get("album")
                 .and_then(|a| a.get("name"))
@@ -1153,6 +1182,7 @@ impl SpotifyByokClient {
                 title: title.to_string(),
                 artist,
                 artist_id,
+                artists,
                 album,
                 album_id,
                 cover_url,
@@ -1470,6 +1500,7 @@ impl SpotifyByokClient {
                     title,
                     artist,
                     artist_id: track_artist_id,
+                    artists: Vec::new(),
                     album: String::new(),
                     album_id: String::new(),
                     cover_url: track_cover,
@@ -1611,6 +1642,223 @@ impl SpotifyByokClient {
             out.extend(fresh);
         }
         out
+    }
+
+    /// Fetch an artist's official Spotify real-time Top 10 tracks (ranked by live streams) via
+    /// Spotify's public Embed CDN (`embed/artist/{id}` + concurrent `embed/track/{id}` for covers
+    /// and full `artists[]` credits) — consumes ZERO Spotify Web API quota!
+    async fn fetch_embed_artist_top_tracks(&self, artist_id: &str) -> Vec<QueueTrackItem> {
+        let http = self.client();
+        let url = format!("https://open.spotify.com/embed/artist/{artist_id}");
+        let Ok(resp) = http
+            .get(&url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            )
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(html) = resp.text().await else {
+            return Vec::new();
+        };
+        let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
+        let Some(pos) = html.find(marker) else {
+            return Vec::new();
+        };
+        let rest = &html[pos + marker.len()..];
+        let Some(end) = rest.find("</script>") else {
+            return Vec::new();
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&rest[..end]) else {
+            return Vec::new();
+        };
+        let Some(track_list) = parsed
+            .pointer("/props/pageProps/state/data/entity/trackList")
+            .and_then(|v| v.as_array())
+        else {
+            return Vec::new();
+        };
+
+        let mut base_tracks: Vec<QueueTrackItem> = Vec::new();
+        for item in track_list.iter().take(10) {
+            let uri = item
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let id = uri
+                .strip_prefix("spotify:track:")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if id.is_empty() || title.is_empty() {
+                continue;
+            }
+            let artist = item
+                .get("subtitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .replace('\u{00a0}', " ")
+                .trim()
+                .to_string();
+            let duration_sec = item
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                / 1000.0;
+            base_tracks.push(QueueTrackItem {
+                id,
+                uri,
+                title,
+                artist,
+                artist_id: artist_id.to_string(),
+                artists: Vec::new(),
+                album: String::new(),
+                album_id: String::new(),
+                cover_url: String::new(),
+                hd_cover_url: String::new(),
+                duration_sec,
+                is_local: false,
+                added_at: String::new(),
+                context_uri: String::new(),
+                playlist_position: None,
+            });
+        }
+
+        if base_tracks.is_empty() {
+            return base_tracks;
+        }
+
+        // Concurrently enrich cover + hd_cover + full artists[] via public embed/track/{id}
+        let sem = Arc::new(Semaphore::new(6));
+        let mut set = tokio::task::JoinSet::new();
+        for tr in &base_tracks {
+            let tid = tr.id.clone();
+            let http_cl = self.client();
+            let sem_cl = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = sem_cl.acquire().await.ok()?;
+                let turl = format!("https://open.spotify.com/embed/track/{tid}");
+                let resp = http_cl
+                    .get(&turl)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                    )
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let html = resp.text().await.ok()?;
+                let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
+                let start = html.find(marker)? + marker.len();
+                let rest = &html[start..];
+                let end = rest.find("</script>")?;
+                let parsed: serde_json::Value = serde_json::from_str(&rest[..end]).ok()?;
+                let entity = parsed.pointer("/props/pageProps/state/data/entity")?;
+                let imgs = entity
+                    .pointer("/visualIdentity/image")
+                    .and_then(|v| v.as_array());
+                let cover_url = imgs
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|im| {
+                                im.get("maxWidth")
+                                    .and_then(|w| w.as_u64())
+                                    .is_some_and(|w| w >= 64 && w <= 320)
+                            })
+                            .or_else(|| arr.last())
+                    })
+                    .and_then(|im| im.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let hd_cover_url = imgs
+                    .and_then(|arr| {
+                        arr.iter()
+                            .max_by_key(|im| {
+                                im.get("maxWidth").and_then(|w| w.as_u64()).unwrap_or(0)
+                            })
+                    })
+                    .and_then(|im| im.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let artists: Vec<TrackArtistRef> = entity
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|ar| {
+                                let name = ar
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let aid = ar
+                                    .get("uri")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|u| u.strip_prefix("spotify:artist:"))
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if aid.is_empty() || name.is_empty() {
+                                    None
+                                } else {
+                                    Some(TrackArtistRef { id: aid, name })
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((tid, cover_url, hd_cover_url, artists))
+            });
+        }
+
+        let mut enriched_map: HashMap<String, (String, String, Vec<TrackArtistRef>)> = HashMap::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some((tid, cov, hd, ars))) = res {
+                enriched_map.insert(tid, (cov, hd, ars));
+            }
+        }
+
+        for tr in &mut base_tracks {
+            if let Some((cov, hd, ars)) = enriched_map.remove(&tr.id) {
+                if !cov.is_empty() {
+                    tr.cover_url = cov;
+                }
+                if !hd.is_empty() {
+                    tr.hd_cover_url = hd;
+                }
+                if !ars.is_empty() {
+                    tr.artist_id = ars[0].id.clone();
+                    tr.artist = ars.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                    tr.artists = ars;
+                }
+            }
+        }
+
+        base_tracks
     }
 
     /// Single-track on-demand lookup for `album_id` (ONLY called when user clicks "View Album" on an embed track).
@@ -2478,22 +2726,38 @@ impl SpotifyByokClient {
         let a_val: serde_json::Value = artist_resp.json().await.map_err(|e| e.to_string())?;
         let token = self.valid_access_token().await?;
 
+        // Always extract canonical artist name FIRST so multi-artist hints like "Eminem, Nate Dogg"
+        // NEVER pollute the artist search query!
+        let primary_hint = artist_name_hint
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name = a_val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_hint.as_str())
+            .to_string();
+        let clean_hint = name.clone();
+
         let albums_url = format!(
             "https://api.spotify.com/v1/artists/{}/albums?include_groups=album,single&limit=8",
             artist_id
         );
-        let clean_hint = artist_name_hint.trim().to_string();
         let search_url = if !clean_hint.is_empty() {
             let query = format!("artist:\"{}\"", clean_hint);
             Some(format!(
-                "https://api.spotify.com/v1/search?q={}&type=track&limit=8",
+                "https://api.spotify.com/v1/search?q={}&type=track&limit=10",
                 urlencoding::encode(&query)
             ))
         } else {
             None
         };
 
-        // Fire albums + top-tracks search concurrently ONLY after artist endpoint succeeded (avoids 3x waste on 429)
+        // Fire albums + canonical-name search + monthly listeners + official embed Top 10 concurrently
         let http_albums = self.client();
         let tok_albums = token.clone();
         let albums_handle = tokio::spawn(async move {
@@ -2510,15 +2774,41 @@ impl SpotifyByokClient {
             }
         });
 
-        let albums_res = albums_handle
-            .await
-            .map_err(|e| e.to_string())?;
+        let http_listeners = self.client();
+        let aid_listeners = artist_id.clone();
+        let listeners_handle = tokio::spawn(async move {
+            let url = format!("https://open.spotify.com/artist/{aid_listeners}");
+            let resp = http_listeners
+                .get(&url)
+                .header("User-Agent", "curl/8.5.0")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let html = resp.text().await.ok()?;
+            let lower = html.to_ascii_lowercase();
+            let end_idx = lower.find(" monthly listeners")?;
+            let token_str = html[..end_idx]
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != ',')
+                .next()?
+                .trim();
+            if token_str.is_empty()
+                || token_str == "0"
+                || !token_str.chars().any(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            Some(token_str.to_string())
+        });
+
+        // `albums_handle`, `search_handle`, and `listeners_handle` all run in parallel on Tokio workers
+        let mut embed_top_tracks = self.fetch_embed_artist_top_tracks(&artist_id).await;
+        let albums_res = albums_handle.await.map_err(|e| e.to_string())?;
         let search_opt = search_handle.await.ok().flatten();
-        let name = a_val
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&artist_name_hint)
-            .to_string();
+        let monthly_listeners = listeners_handle.await.ok().flatten();
         let uri = a_val
             .get("uri")
             .and_then(|v| v.as_str())
@@ -2543,47 +2833,186 @@ impl SpotifyByokClient {
             })
             .unwrap_or_default();
 
-        // Parse parallel search top tracks (using compact 64px thumbnails for instant list paint)
+        // Parse parallel search top tracks (using compact 64px thumbnails for instant list paint).
+        // Do NOT blindly follow `tracks.next` (Spotify Dev Mode may return `next: null` on `artist:"..."`
+        // after 5 items or emit unsupported query/limit params). Instead, explicitly paginate with
+        // `limit=10&offset=N` and fall back to plain unquoted `q={name}` strictly filtered by `artist_id`.
         let mut top_tracks: Vec<QueueTrackItem> = Vec::new();
+        let mut seen_track_ids: HashSet<String> = HashSet::new();
+        let mut seen_track_titles: HashSet<String> = HashSet::new();
+
+        let ingest_search_val = |s_val: &serde_json::Value,
+                                 out: &mut Vec<QueueTrackItem>,
+                                 seen_ids: &mut HashSet<String>,
+                                 seen_titles: &mut HashSet<String>|
+         -> (usize, u64) {
+            let tracks_obj = s_val.get("tracks");
+            let total = tracks_obj
+                .and_then(|t| t.get("total"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mut raw_len = 0usize;
+            if let Some(arr) = tracks_obj
+                .and_then(|t| t.get("items"))
+                .and_then(|i| i.as_array())
+            {
+                raw_len = arr.len();
+                for item in arr {
+                    if out.len() >= 10 {
+                        break;
+                    }
+                    // Strictly match tracks credited to this artist_id when artist metadata is present
+                    if let Some(ar_arr) = item.get("artists").and_then(|a| a.as_array()) {
+                        let matches_artist = ar_arr.iter().any(|a| {
+                            a.get("id")
+                                .and_then(|v| v.as_str())
+                                .map(|id| id == artist_id)
+                                .unwrap_or(false)
+                        });
+                        if !ar_arr.is_empty() && !matches_artist {
+                            continue;
+                        }
+                    }
+                    let parsed = parse_track_item_compact(item);
+                    if parsed.id.is_empty() || !seen_ids.insert(parsed.id.clone()) {
+                        continue;
+                    }
+                    let title_key = parsed.title.trim().to_lowercase();
+                    if !title_key.is_empty() && !seen_titles.insert(title_key) {
+                        continue;
+                    }
+                    out.push(parsed);
+                }
+            }
+            (raw_len, total)
+        };
+
+        let mut p1_raw = 0usize;
+        let mut p1_total = 0u64;
         if let Some(s_resp) = search_opt {
             if s_resp.status().is_success() {
                 if let Ok(s_val) = s_resp.json::<serde_json::Value>().await {
-                    if let Some(arr) = s_val
-                        .get("tracks")
-                        .and_then(|t| t.get("items"))
-                        .and_then(|i| i.as_array())
-                    {
-                        for item in arr.iter().take(8) {
-                            top_tracks.push(parse_track_item_compact(item));
-                        }
-                    }
+                    let (r, tot) = ingest_search_val(
+                        &s_val,
+                        &mut top_tracks,
+                        &mut seen_track_ids,
+                        &mut seen_track_titles,
+                    );
+                    p1_raw = r;
+                    p1_total = tot;
                 }
             }
         }
 
-        // Fallback search only if artist_name_hint was empty or differed from canonical name
-        if top_tracks.is_empty() && !name.is_empty() && name != clean_hint {
-            let query = format!("artist:\"{}\"", name);
-            let url = format!(
-                "https://api.spotify.com/v1/search?q={}&type=track&limit=8",
-                urlencoding::encode(&query)
-            );
-            if let Ok(s_resp) = self.client().get(&url).bearer_auth(&token).send().await {
-                if s_resp.status().is_success() {
+        // Prefer Spotify's official real-time stream-ranked Top 10 from Embed CDN whenever available,
+        // backfilling album name/id from the parallel search results when matched!
+        let final_top_tracks: Vec<QueueTrackItem> = if !embed_top_tracks.is_empty() {
+            let by_id: HashMap<String, &QueueTrackItem> =
+                top_tracks.iter().map(|t| (t.id.clone(), t)).collect();
+            let by_title: HashMap<String, &QueueTrackItem> = top_tracks
+                .iter()
+                .map(|t| (t.title.trim().to_lowercase(), t))
+                .collect();
+            for tr in &mut embed_top_tracks {
+                let matched = by_id
+                    .get(&tr.id)
+                    .copied()
+                    .or_else(|| by_title.get(&tr.title.trim().to_lowercase()).copied());
+                if let Some(m) = matched {
+                    if tr.album.is_empty() && !m.album.is_empty() {
+                        tr.album = m.album.clone();
+                    }
+                    if tr.album_id.is_empty() && !m.album_id.is_empty() {
+                        tr.album_id = m.album_id.clone();
+                    }
+                    if tr.cover_url.is_empty() && !m.cover_url.is_empty() {
+                        tr.cover_url = m.cover_url.clone();
+                    }
+                    if tr.hd_cover_url.is_empty() && !m.hd_cover_url.is_empty() {
+                        tr.hd_cover_url = m.hd_cover_url.clone();
+                    }
+                    if tr.artists.is_empty() && !m.artists.is_empty() {
+                        tr.artists = m.artists.clone();
+                    }
+                }
+            }
+            embed_top_tracks
+        } else {
+            let canonical_name = if !name.is_empty() {
+                name.clone()
+            } else {
+                clean_hint.clone()
+            };
+
+            // Fallback Stage 2: explicit page 2 when embed is unreachable and search < 10
+            let mut diag_notes: Vec<String> = vec![format!("p1(raw={},tot={},got={})", p1_raw, p1_total, top_tracks.len())];
+            if top_tracks.len() < 10 && !canonical_name.is_empty() {
+                let quoted_q = format!("artist:\"{}\"", canonical_name);
+                let next_off = if p1_raw > 0 { p1_raw } else { 0 };
+                let url = format!(
+                    "https://api.spotify.com/v1/search?q={}&type=track&limit=10&offset={}",
+                    urlencoding::encode(&quoted_q),
+                    next_off
+                );
+                if let Ok(s_resp) = self.client().get(&url).bearer_auth(&token).send().await {
+                    let st = s_resp.status().as_u16();
+                    if s_resp.status().is_success() {
+                        if let Ok(s_val) = s_resp.json::<serde_json::Value>().await {
+                            let (r, tot) = ingest_search_val(
+                                &s_val,
+                                &mut top_tracks,
+                                &mut seen_track_ids,
+                                &mut seen_track_titles,
+                            );
+                            diag_notes.push(format!("p2(off={},st={},raw={},tot={},got={})", next_off, st, r, tot, top_tracks.len()));
+                        }
+                    } else {
+                        diag_notes.push(format!("p2(off={},st={})", next_off, st));
+                    }
+                }
+            }
+
+            if top_tracks.len() < 10 && !canonical_name.is_empty() {
+                for plain_off in [0usize, 10usize] {
+                    if top_tracks.len() >= 10 {
+                        break;
+                    }
+                    let url = format!(
+                        "https://api.spotify.com/v1/search?q={}&type=track&limit=10&offset={}",
+                        urlencoding::encode(&canonical_name),
+                        plain_off
+                    );
+                    let Ok(s_resp) = self.client().get(&url).bearer_auth(&token).send().await else {
+                        break;
+                    };
+                    let st = s_resp.status().as_u16();
+                    if !s_resp.status().is_success() {
+                        diag_notes.push(format!("plain(off={},st={})", plain_off, st));
+                        break;
+                    }
                     if let Ok(s_val) = s_resp.json::<serde_json::Value>().await {
-                        if let Some(arr) = s_val
-                            .get("tracks")
-                            .and_then(|t| t.get("items"))
-                            .and_then(|i| i.as_array())
-                        {
-                            for item in arr.iter().take(8) {
-                                top_tracks.push(parse_track_item_compact(item));
-                            }
+                        let (r, tot) = ingest_search_val(
+                            &s_val,
+                            &mut top_tracks,
+                            &mut seen_track_ids,
+                            &mut seen_track_titles,
+                        );
+                        diag_notes.push(format!("plain(off={},st={},raw={},tot={},got={})", plain_off, st, r, tot, top_tracks.len()));
+                        if r == 0 {
+                            break;
                         }
                     }
                 }
             }
-        }
+
+            if top_tracks.len() < 10 {
+                self.log_error(
+                    "get_artist_top_tracks",
+                    &format!("artist={}({}) {}", canonical_name, artist_id, diag_notes.join(" | ")),
+                );
+            }
+            top_tracks
+        };
 
         // Parse parallel albums & singles
         let mut releases: Vec<ArtistReleaseItem> = Vec::new();
@@ -2625,6 +3054,10 @@ impl SpotifyByokClient {
                                 .and_then(|u| u.as_str())
                                 .unwrap_or_default()
                                 .to_string();
+                            let total_tracks = item
+                                .get("total_tracks")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32);
                             releases.push(ArtistReleaseItem {
                                 id: rid,
                                 uri: ruri,
@@ -2632,6 +3065,7 @@ impl SpotifyByokClient {
                                 release_date,
                                 album_type,
                                 cover_url,
+                                total_tracks,
                             });
                         }
                     }
@@ -2645,8 +3079,121 @@ impl SpotifyByokClient {
             name,
             image_url,
             genres,
-            top_tracks,
+            monthly_listeners,
+            top_tracks: final_top_tracks,
             releases,
+        })
+    }
+
+    /// Paginated artist discography by exact release group (`album` or `single`).
+    /// Respects Spotify 2026 Development Mode's strict `limit <= 10` per request.
+    pub async fn get_artist_releases(
+        &self,
+        artist_id: String,
+        group: String,
+        offset: u32,
+    ) -> Result<ArtistReleasesPage, String> {
+        if let Some(wait_s) = self.rate_limit_remaining_secs("catalog").await {
+            return Err(format!("Spotify 接口限流，请 {} 秒后重试", wait_s));
+        }
+
+        let clean_group = if group.eq_ignore_ascii_case("single") {
+            "single"
+        } else {
+            "album"
+        };
+        let url = format!(
+            "https://api.spotify.com/v1/artists/{}/albums?include_groups={}&limit=10&offset={}",
+            artist_id, clean_group, offset
+        );
+        let resp = self.get_with_retry("get_artist_releases", &url).await?;
+        if !resp.status().is_success() {
+            return Err(self
+                .format_and_log_http_err(
+                    "get_artist_releases",
+                    &url,
+                    "读取歌手专辑列表失败",
+                    resp,
+                )
+                .await);
+        }
+
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let has_next_url = val
+            .get("next")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+
+        let mut items: Vec<ArtistReleaseItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let raw_arr = val.get("items").and_then(|i| i.as_array());
+        let raw_len = raw_arr.map(|a| a.len() as u32).unwrap_or(0);
+
+        if let Some(arr) = raw_arr {
+            for item in arr {
+                let rid = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if rid.is_empty() || !seen.insert(rid.clone()) {
+                    continue;
+                }
+                let ruri = item
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("spotify:album:{}", rid));
+                let rname = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let release_date = item
+                    .get("release_date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let album_type = item
+                    .get("album_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(clean_group)
+                    .to_string();
+                let cover_url = item
+                    .get("images")
+                    .and_then(|imgs| imgs.as_array())
+                    .and_then(|a| a.get(1).or_else(|| a.first()))
+                    .and_then(|img| img.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let total_tracks = item
+                    .get("total_tracks")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                items.push(ArtistReleaseItem {
+                    id: rid,
+                    uri: ruri,
+                    name: rname,
+                    release_date,
+                    album_type,
+                    cover_url,
+                    total_tracks,
+                });
+            }
+        }
+
+        let next_offset = offset.saturating_add(raw_len);
+        let has_more = has_next_url && raw_len > 0 && (total == 0 || next_offset < total);
+
+        Ok(ArtistReleasesPage {
+            items,
+            total,
+            offset,
+            next_offset,
+            has_more,
         })
     }
 
@@ -2741,6 +3288,7 @@ impl SpotifyByokClient {
                             .join(", ")
                     })
                     .unwrap_or_default();
+                let tartists = parse_track_artists(item);
                 let duration_sec = item
                     .get("duration_ms")
                     .and_then(|d| d.as_f64())
@@ -2752,6 +3300,7 @@ impl SpotifyByokClient {
                     track_number,
                     title,
                     artist: tartist,
+                    artists: tartists,
                     duration_sec,
                 });
             }
@@ -4019,6 +4568,10 @@ impl SpotifyByokClient {
                     .and_then(|u| u.as_str())
                     .unwrap_or_default()
                     .to_string();
+                let total_tracks = item
+                    .get("total_tracks")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
                 albums.push(ArtistReleaseItem {
                     id,
                     uri,
@@ -4026,6 +4579,7 @@ impl SpotifyByokClient {
                     release_date,
                     album_type,
                     cover_url,
+                    total_tracks,
                 });
             }
         }
@@ -4407,6 +4961,35 @@ fn extract_playlist_entries(
     tracks
 }
 
+fn parse_track_artists(item: &serde_json::Value) -> Vec<TrackArtistRef> {
+    item.get("artists")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    let id = x
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let name = x
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if id.is_empty() || name.is_empty() {
+                        None
+                    } else {
+                        Some(TrackArtistRef { id, name })
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_track_item_compact(item: &serde_json::Value) -> QueueTrackItem {
     let mut tr = parse_track_item(item);
     if let Some(small_url) = item
@@ -4459,14 +5042,8 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
                 .join(", ")
         })
         .unwrap_or_default();
-    let artist_id = item
-        .get("artists")
-        .and_then(|a| a.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|x| x.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let artists = parse_track_artists(item);
+    let artist_id = artists.first().map(|a| a.id.clone()).unwrap_or_default();
     let album = item
         .get("album")
         .and_then(|a| a.get("name"))
@@ -4507,6 +5084,7 @@ fn parse_track_item(item: &serde_json::Value) -> QueueTrackItem {
         title,
         artist,
         artist_id,
+        artists,
         album,
         album_id,
         cover_url,

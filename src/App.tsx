@@ -439,6 +439,8 @@ export function App() {
       history={bridge.history}
       artistDetail={bridge.artistDetail}
       artistLoading={bridge.artistLoading}
+      artistReleases={bridge.artistReleases}
+      artistReleasesLoading={bridge.artistReleasesLoading}
       albumDetail={bridge.albumDetail}
       albumLoading={bridge.albumLoading}
       playlists={bridge.playlists}
@@ -467,6 +469,7 @@ export function App() {
       onVolumeChange={bridge.setVolume}
       onToggleMute={bridge.toggleMute}
       onToggleShuffle={bridge.toggleShuffle}
+      onReshuffleQueue={bridge.reshuffleQueue}
       onCycleRepeat={bridge.cycleRepeat}
       onToggleLike={bridge.toggleLike}
       onCheckTrackLiked={bridge.checkTrackLiked}
@@ -480,6 +483,7 @@ export function App() {
       onClearSearch={bridge.clearSearch}
       onPlayQueueTrack={bridge.playQueueTrack}
       onLoadArtistDetail={bridge.loadArtistDetail}
+      onLoadArtistReleases={bridge.loadArtistReleases}
       onLoadAlbumDetail={bridge.loadAlbumDetail}
       onLoadAlbumByTrackId={bridge.loadAlbumByTrackId}
       onLoadPlaylists={bridge.loadPlaylists}

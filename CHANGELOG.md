@@ -4,6 +4,25 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.12 — 2026-12-28
+
+### Added
+- **One-Click Queue Reshuffle Die (`1..6`)**: Added a custom 6-sided SVG die button in the Queue header (both Small Card drawer and Big Card side panel) that forces Spotify to generate a fresh random queue without restarting the current track (`shuffle false → 280ms → true` when already active, guarded by optimistic shuffle locking so the bottom indicator dot never flickers). Each click guarantees a different rolled face (`1..6`) with tactile 180° tumble feedback and persists the last rolled face in `localStorage` across app restarts.
+- **Artist All Releases Secondary Page (`artist_releases`)**: Added a `See All ›` (`查看全部 ›`) entry on the Artist page Albums row, pushing into the existing side-panel `navStack` with full back-navigation (`Artist → All Releases → Album`). Supports independent `Albums | Singles` pagination (`limit=10` per Spotify 2026 Dev Mode cap, sorted reverse-chronologically by `release_date`), total count display, bottom `Load More` pagination, and a custom Scheme 2 SVG **Grid ↔ List** layout toggle (defaults to Grid on first open; preference persisted in `localStorage`).
+
+### Improved
+- **Official Real-Time Artist Top 10 + Expandable 5→10 View**: Artist `Top Tracks` now fetches Spotify's official real-time stream-ranked Top 10 via Spotify's public Embed CDN (`open.spotify.com/embed/artist/{id}` + concurrent `embed/track/{id}` for covers & full `artists[]` credits, consuming zero Web API quota) while cross-matching canonical-name search results for album metadata and falling back gracefully when offline; fixed multi-artist hints like `"Eminem, Nate Dogg"` from polluting artist searches. Shows 5 tracks by default with a left-aligned plain text `More` / `Less` (`更多` / `收起`) button smoothly unfolding tracks 6–10.
+- **Full Multi-Artist Collaboration UX**:
+  - Main playback controls (Big Poster & Small Card) now display full Spotify featuring credits (e.g. `Eminem, Nate Dogg`) with **individually hoverable & clickable artist chips** (preserving horizontal overflow glide) and per-track caching against SMTC overwrites.
+  - Artist Top Tracks show `All Artists · Album` for collaborations while keeping solo tracks clean.
+  - Track `...` context menu opens a **side-cascading submenu card** (right side by default, auto-flipping left near shell edges) for multi-artist collaborations on hover or click, and jumps directly to the featuring artist when opened on an artist's own page.
+- **Artist Hero Hard-Cut, Monthly Listeners, Unified 14px Top Bar & App-Wide Text Crispness**:
+  - Switched Artist hero portraits to a crisp edge-to-edge hard cut (`scale(1.02)` bleed to prevent subpixel gaps on wide portraits) with a Spotify-style lower-third readability scrim, and added bilingual monthly listener counts fetched concurrently by exact `artist_id` (`open.spotify.com/artist/{id}` SSR meta, zero Web API quota, silently omitted if unavailable; numeric digits styled in `Michroma` alongside `Resource Han Rounded CN` / `Inter`).
+  - Aligned all 5 top-row icons (`←`, `×`, `C`, Pin, Minimize) onto a single `14px` horizontal baseline with uniform `24×24px` sizing (`14px` glyphs) and shared borderless smoked-glass micro-tray material (`rgba(10, 11, 16, 0.62)` + `blur(10px)`).
+  - Audited and eliminated blur-inducing GPU text layers across the app: rounded floating menu coordinates to whole pixels (accounting for `effectiveScale`), removed permanent `will-change` on `.island-refract-stage`, `.track-menu-card`, `.tray-menu-card`, `.gpu-search-bar-slot`, `.glide-inner`/`.list-glide-inner`, and card shell containers, and switched context/tray menu entrances from `scale` rasterization to pure `opacity + y` glide.
+
+---
+
 ## v1.0.11 — 2026-12-22
 
 ### Added

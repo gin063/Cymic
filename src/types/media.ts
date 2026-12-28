@@ -21,6 +21,7 @@ export type SidePanelMode =
   | "devices"
   | "add_playlist"
   | "artist"
+  | "artist_releases"
   | "album";
 
 export type RepeatMode = "off" | "context" | "track";
@@ -53,6 +54,11 @@ export interface CoverCornerContrast {
   bottomLeft: CornerInkStyle;
 }
 
+export interface TrackArtistRef {
+  id: string;
+  name: string;
+}
+
 export interface MediaState {
   title: string;
   artist: string;
@@ -75,6 +81,7 @@ export interface MediaState {
   trackId?: string;
   trackUri?: string;
   artistId?: string;
+  artists?: TrackArtistRef[];
   albumId?: string;
   albumUri?: string;
   contextUri?: string;
@@ -112,6 +119,7 @@ export interface QueueTrackItem {
   title: string;
   artist: string;
   artist_id?: string;
+  artists?: TrackArtistRef[];
   album: string;
   album_id?: string;
   cover_url: string;
@@ -130,6 +138,26 @@ export interface ArtistReleaseItem {
   release_date: string;
   album_type: string;
   cover_url: string;
+  total_tracks?: number;
+}
+
+export type ArtistReleaseGroup = "album" | "single";
+
+export interface ArtistReleasesPage {
+  items: ArtistReleaseItem[];
+  total: number;
+  offset: number;
+  next_offset: number;
+  has_more: boolean;
+}
+
+export interface ArtistReleasesState {
+  artistId: string;
+  group: ArtistReleaseGroup;
+  items: ArtistReleaseItem[];
+  total: number;
+  nextOffset: number;
+  hasMore: boolean;
 }
 
 export interface ArtistDetail {
@@ -138,6 +166,7 @@ export interface ArtistDetail {
   name: string;
   image_url: string;
   genres: string[];
+  monthly_listeners?: string;
   top_tracks: QueueTrackItem[];
   releases: ArtistReleaseItem[];
 }
@@ -148,6 +177,7 @@ export interface AlbumTrackItem {
   track_number: number;
   title: string;
   artist: string;
+  artists?: TrackArtistRef[];
   duration_sec: number;
 }
 

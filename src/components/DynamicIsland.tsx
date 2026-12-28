@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Cast,
   Check,
+  ChevronRight,
   CirclePlus,
   Copy,
   Globe,
@@ -42,6 +43,8 @@ import type {
   ActiveDrawer,
   AlbumDetail,
   ArtistDetail,
+  ArtistReleaseGroup,
+  ArtistReleasesState,
   ByokStatus,
   DeviceItem,
   DockEdge,
@@ -55,16 +58,45 @@ import type {
   SidePanelMode,
   SpectrumFrame,
   SpectrumStyle,
+  TrackArtistRef,
 } from "../types/media";
 import { FluidAmbientCanvas, type WaterDropImpulse } from "./FluidAmbientCanvas";
 import { WaterRefractFilter, type RefractWaveImpulse } from "./WaterRefractFilter";
 import { SmoothScrollArea } from "./SmoothScrollArea";
 import { ExpandedSpectrum, MiniSpectrum } from "./SpectrumVisualizer";
-import { formatDeviceType, formatTrackCount, t, useLocale } from "../i18n";
+import {
+  formatDeviceType,
+  formatMonthlyListenersParts,
+  formatTrackCount,
+  t,
+  useLocale,
+} from "../i18n";
+
+export interface DynamicIslandPromoPreset {
+  posterMode?: boolean;
+  drawer?: ActiveDrawer;
+  sidePanel?: SidePanelMode;
+  dockEdge?: DockEdge;
+  lyricMotionMode?: LyricMotionStyle;
+  queueTab?: "queue" | "recent";
+  pinned?: boolean;
+  inlineLayout?: boolean;
+  instantGeometry?: boolean;
+  savedTrackUris?: Record<string, boolean>;
+  dropPulse?: {
+    id: number;
+    u: number;
+    v: number;
+    x: number;
+    y: number;
+    strength?: number;
+  };
+}
 
 interface DynamicIslandProps {
   isTauri?: boolean;
   visible?: boolean;
+  promoPreset?: DynamicIslandPromoPreset;
   media: MediaState;
   spectrumRef: MutableRefObject<SpectrumFrame>;
   lyrics: LyricsState;
@@ -73,6 +105,8 @@ interface DynamicIslandProps {
   history: QueueTrackItem[];
   artistDetail: ArtistDetail | null;
   artistLoading: boolean;
+  artistReleases?: ArtistReleasesState | null;
+  artistReleasesLoading?: boolean;
   albumDetail: AlbumDetail | null;
   albumLoading: boolean;
   playlists: PlaylistItem[];
@@ -101,6 +135,7 @@ interface DynamicIslandProps {
   onVolumeChange: (volume: number) => void;
   onToggleMute: () => void;
   onToggleShuffle: () => void;
+  onReshuffleQueue?: () => Promise<boolean>;
   onCycleRepeat: () => void;
   onToggleLike: () => void;
   onCheckTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
@@ -120,6 +155,11 @@ interface DynamicIslandProps {
   onClearSearch: () => void;
   onPlayQueueTrack: (index: number) => void;
   onLoadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
+  onLoadArtistReleases?: (
+    artistId: string,
+    group: ArtistReleaseGroup,
+    append?: boolean
+  ) => void;
   onLoadAlbumDetail: (albumIdOverride?: string) => void;
   onLoadAlbumByTrackId: (trackId: string) => void;
   onLoadPlaylists: (silent?: boolean, force?: boolean) => void;
@@ -875,6 +915,161 @@ function LyricConcentricIcon({
   );
 }
 
+type DieFace = 1 | 2 | 3 | 4 | 5 | 6;
+type ReleaseLayoutMode = "grid" | "list";
+
+const DIE_FACE_STORAGE_KEY = "cymic_queue_die_face_v1";
+const RELEASE_LAYOUT_STORAGE_KEY = "cymic_artist_releases_layout_v1";
+
+function loadSavedDieFace(): DieFace {
+  try {
+    const n = Number(window.localStorage.getItem(DIE_FACE_STORAGE_KEY));
+    if (n === 1 || n === 2 || n === 3 || n === 4 || n === 5 || n === 6) return n;
+  } catch {
+    // ignore
+  }
+  return 5;
+}
+
+function saveDieFace(face: DieFace): void {
+  try {
+    window.localStorage.setItem(DIE_FACE_STORAGE_KEY, String(face));
+  } catch {
+    // ignore
+  }
+}
+
+function loadSavedReleaseLayout(): ReleaseLayoutMode {
+  try {
+    const v = window.localStorage.getItem(RELEASE_LAYOUT_STORAGE_KEY);
+    if (v === "list" || v === "grid") return v;
+  } catch {
+    // ignore
+  }
+  return "grid";
+}
+
+function saveReleaseLayout(mode: ReleaseLayoutMode): void {
+  try {
+    window.localStorage.setItem(RELEASE_LAYOUT_STORAGE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
+
+const DIE_PIPS: Record<DieFace, Array<[number, number]>> = {
+  1: [[12, 12]],
+  2: [
+    [8.4, 8.4],
+    [15.6, 15.6],
+  ],
+  3: [
+    [8.2, 8.2],
+    [12, 12],
+    [15.8, 15.8],
+  ],
+  4: [
+    [8.4, 8.4],
+    [15.6, 8.4],
+    [8.4, 15.6],
+    [15.6, 15.6],
+  ],
+  5: [
+    [8.2, 8.2],
+    [15.8, 8.2],
+    [12, 12],
+    [8.2, 15.8],
+    [15.8, 15.8],
+  ],
+  6: [
+    [8.4, 7.8],
+    [15.6, 7.8],
+    [8.4, 12],
+    [15.6, 12],
+    [8.4, 16.2],
+    [15.6, 16.2],
+  ],
+};
+
+/** Custom 6-sided Cymic Reshuffle Die SVG — crisp 14px pip geometry across faces 1..6 */
+function QueueReshuffleDieIcon({
+  face,
+  size = 14,
+}: {
+  face: DieFace;
+  size?: number;
+}) {
+  const r = face === 1 ? 1.65 : face === 6 ? 1.15 : 1.28;
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3.2" y="3.2" width="17.6" height="17.6" rx="4.2" />
+      {DIE_PIPS[face].map(([cx, cy], idx) => (
+        <circle key={idx} cx={cx} cy={cy} r={r} fill="currentColor" stroke="none" />
+      ))}
+    </svg>
+  );
+}
+
+/** Custom Minimal Split-Grid / Dot-Track List SVG (Scheme 2) for Artist All Releases view toggle */
+function ReleaseLayoutIcon({
+  targetMode,
+  size = 14,
+}: {
+  targetMode: ReleaseLayoutMode;
+  size?: number;
+}) {
+  if (targetMode === "grid") {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        width={size}
+        height={size}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="4" y="4" width="6.2" height="6.2" rx="1.6" />
+        <rect x="13.8" y="4" width="6.2" height="6.2" rx="1.6" />
+        <rect x="4" y="13.8" width="6.2" height="6.2" rx="1.6" />
+        <rect x="13.8" y="13.8" width="6.2" height="6.2" rx="1.6" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="5" cy="6.5" r="1.35" fill="currentColor" stroke="none" />
+      <path d="M9.5 6.5h10.5" />
+      <circle cx="5" cy="12" r="1.35" fill="currentColor" stroke="none" />
+      <path d="M9.5 12h10.5" />
+      <circle cx="5" cy="17.5" r="1.35" fill="currentColor" stroke="none" />
+      <path d="M9.5 17.5h10.5" />
+    </svg>
+  );
+}
+
 /**
  * Apple Music style overflowing text with soft right fade and hover glide.
  */
@@ -937,6 +1132,136 @@ function HoverGlideText({
         }}
       >
         {text}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Multi-artist main player link bar: each collaborator is independently hoverable & clickable
+ * while preserving Apple-style horizontal overflow glide on long artist rosters.
+ */
+function HoverGlideArtists({
+  artists,
+  fallbackText,
+  className = "",
+  activeArtistId,
+  onSelectArtist,
+  onFallbackClick,
+}: {
+  artists?: TrackArtistRef[];
+  fallbackText: string;
+  className?: string;
+  activeArtistId?: string | null;
+  onSelectArtist: (artist: TrackArtistRef, e: React.MouseEvent) => void;
+  onFallbackClick: (e: React.MouseEvent) => void;
+}) {
+  const validArtists = useMemo(
+    () => (artists ?? []).filter((a) => Boolean(a.id && a.name)),
+    [artists]
+  );
+
+  if (validArtists.length <= 1) {
+    return (
+      <HoverGlideText
+        text={fallbackText}
+        className={className}
+        onClick={(e) => {
+          if (validArtists.length === 1) {
+            onSelectArtist(validArtists[0], e);
+          } else {
+            onFallbackClick(e);
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <HoverGlideArtistsMulti
+      artists={validArtists}
+      className={className}
+      activeArtistId={activeArtistId}
+      onSelectArtist={onSelectArtist}
+    />
+  );
+}
+
+function HoverGlideArtistsMulti({
+  artists,
+  className,
+  activeArtistId,
+  onSelectArtist,
+}: {
+  artists: TrackArtistRef[];
+  className: string;
+  activeArtistId?: string | null;
+  onSelectArtist: (artist: TrackArtistRef, e: React.MouseEvent) => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLSpanElement | null>(null);
+  const [overflowPx, setOverflowPx] = useState(0);
+  const [gliding, setGliding] = useState(false);
+  const keyStr = artists.map((a) => a.name).join(", ");
+
+  useEffect(() => {
+    const measure = () => {
+      const w = wrapRef.current;
+      const inner = innerRef.current;
+      if (!w || !inner) return;
+      const diff = Math.ceil(inner.scrollWidth - w.clientWidth);
+      setOverflowPx(diff > 2 ? diff : 0);
+    };
+    measure();
+    const id = window.setTimeout(measure, 120);
+    const ro =
+      typeof ResizeObserver !== "undefined" && wrapRef.current
+        ? new ResizeObserver(measure)
+        : null;
+    if (ro && wrapRef.current) ro.observe(wrapRef.current);
+    return () => {
+      window.clearTimeout(id);
+      ro?.disconnect();
+    };
+  }, [keyStr]);
+
+  const durationSec = Math.max(1.2, Math.min(4.8, overflowPx / 42));
+
+  return (
+    <div
+      ref={wrapRef}
+      className={`glide-wrap ${overflowPx > 0 ? "is-overflow" : ""} ${className} is-multi-artist`}
+      onMouseEnter={() => {
+        if (overflowPx > 0) setGliding(true);
+      }}
+      onMouseLeave={() => setGliding(false)}
+    >
+      <span
+        ref={innerRef}
+        className="glide-inner"
+        style={{
+          transform:
+            gliding && overflowPx > 0 ? `translateX(-${overflowPx + 6}px)` : "translateX(0px)",
+          transition: gliding
+            ? `transform ${durationSec}s cubic-bezier(0.25, 0.1, 0.25, 1) 0.18s`
+            : "transform 0.35s ease-out",
+        }}
+      >
+        {artists.map((ar, idx) => (
+          <span key={`${ar.id}-${idx}`} className="artist-chip-pair">
+            {idx > 0 && <span className="artist-name-sep">, </span>}
+            <button
+              type="button"
+              className={`artist-name-chip ${activeArtistId === ar.id ? "is-active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectArtist(ar, e);
+              }}
+            >
+              {ar.name}
+            </button>
+          </span>
+        ))}
       </span>
     </div>
   );
@@ -1672,6 +1997,7 @@ const PlaylistDetailTrackList = memo(function PlaylistDetailTrackList({
 export function DynamicIsland({
   isTauri = false,
   visible = true,
+  promoPreset,
   media,
   spectrumRef,
   lyrics,
@@ -1680,6 +2006,8 @@ export function DynamicIsland({
   history,
   artistDetail,
   artistLoading,
+  artistReleases = null,
+  artistReleasesLoading = false,
   albumDetail,
   albumLoading,
   playlists,
@@ -1708,6 +2036,7 @@ export function DynamicIsland({
   onVolumeChange,
   onToggleMute,
   onToggleShuffle,
+  onReshuffleQueue,
   onCycleRepeat,
   onToggleLike,
   onCheckTrackLiked,
@@ -1721,6 +2050,7 @@ export function DynamicIsland({
   onClearSearch,
   onPlayQueueTrack,
   onLoadArtistDetail,
+  onLoadArtistReleases,
   onLoadAlbumDetail,
   onLoadAlbumByTrackId,
   onLoadPlaylists,
@@ -1743,14 +2073,16 @@ export function DynamicIsland({
   onBoundsChange,
 }: DynamicIslandProps) {
   const locale = useLocale();
-  const [hovered, setHovered] = useState(false);
-  const [pinned, setPinned] = useState(false);
-  const [posterMode, setPosterMode] = useState(false);
-  const [drawer, setDrawer] = useState<ActiveDrawer>("none");
-  const [sidePanel, setSidePanel] = useState<SidePanelMode>("none");
+  const [hovered, setHovered] = useState(Boolean(promoPreset?.pinned));
+  const [pinned, setPinned] = useState(Boolean(promoPreset?.pinned));
+  const [posterMode, setPosterMode] = useState(Boolean(promoPreset?.posterMode));
+  const [drawer, setDrawer] = useState<ActiveDrawer>(promoPreset?.drawer ?? "none");
+  const [sidePanel, setSidePanel] = useState<SidePanelMode>(promoPreset?.sidePanel ?? "none");
   const [showRemaining, setShowRemaining] = useState(false);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
-  const [lyricMotionMode, setLyricMotionMode] = useState<LyricMotionStyle>(loadSavedLyricMotion);
+  const [lyricMotionMode, setLyricMotionMode] = useState<LyricMotionStyle>(
+    () => promoPreset?.lyricMotionMode ?? loadSavedLyricMotion()
+  );
   const [lyricReturnTick, setLyricReturnTick] = useState(0);
   const [checkedPlaylists, setCheckedPlaylists] = useState<Record<string, boolean>>({});
   const [membershipRefreshTick, setMembershipRefreshTick] = useState(0);
@@ -1817,7 +2149,7 @@ export function DynamicIsland({
     baseH: number;
   } | null>(null);
   const [searchTab, setSearchTab] = useState<"tracks" | "artists" | "albums">("tracks");
-  const [queueTab, setQueueTab] = useState<"queue" | "recent">("queue");
+  const [queueTab, setQueueTab] = useState<"queue" | "recent">(promoPreset?.queueTab ?? "queue");
   const [pendingAddTrack, setPendingAddTrack] = useState<{
     uri: string;
     title: string;
@@ -1826,7 +2158,9 @@ export function DynamicIsland({
   const [addSheetMode, setAddSheetMode] = useState<"add" | "remove">("add");
   const [membershipLoading, setMembershipLoading] = useState(false);
   const [addTargetLiked, setAddTargetLiked] = useState(false);
-  const [savedTrackUris, setSavedTrackUris] = useState<Record<string, boolean>>({});
+  const [savedTrackUris, setSavedTrackUris] = useState<Record<string, boolean>>(
+    () => promoPreset?.savedTrackUris ?? {}
+  );
   const [recentPlaylistTs, setRecentPlaylistTs] =
     useState<Record<string, number>>(loadRecentPlaylistTs);
   const [navStack, setNavStack] = useState<
@@ -1836,21 +2170,45 @@ export function DynamicIsland({
       | { kind: "lyrics" }
       | { kind: "devices" }
       | { kind: "artist"; artistId?: string; artistName?: string }
+      | {
+          kind: "artist_releases";
+          artistId: string;
+          artistName: string;
+          group: ArtistReleaseGroup;
+        }
       | { kind: "album"; albumId?: string }
     >
   >([]);
+  const [queueDieFace, setQueueDieFace] = useState<DieFace>(loadSavedDieFace);
+  const [queueDieRollTick, setQueueDieRollTick] = useState(0);
+  const [queueReshuffling, setQueueReshuffling] = useState(false);
+  const [artistReleasesTarget, setArtistReleasesTarget] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [artistReleasesGroup, setArtistReleasesGroup] = useState<ArtistReleaseGroup>("album");
+  const [artistReleasesLayout, setArtistReleasesLayout] = useState<ReleaseLayoutMode>(
+    loadSavedReleaseLayout
+  );
+  const [artistTopTracksExpanded, setArtistTopTracksExpanded] = useState(false);
   const [trackMenu, setTrackMenu] = useState<{
     trackId: string;
     trackUri: string;
     title: string;
     artistId?: string;
     artistName?: string;
+    artists?: TrackArtistRef[];
     albumId?: string;
+    allowTrackAlbumLookup?: boolean;
     playlistId?: string;
     left: number;
     top: number;
+    bottom?: number;
+    subLeft: number;
+    subSide: "right" | "left";
     openUpward: boolean;
   } | null>(null);
+  const [trackMenuArtistsOpen, setTrackMenuArtistsOpen] = useState(false);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [clientIdInput, setClientIdInput] = useState(byokStatus.client_id);
   const lastSyncedClientIdRef = useRef(byokStatus.client_id);
@@ -1865,7 +2223,58 @@ export function DynamicIsland({
     startClientX: number;
     startClientY: number;
   } | null>(null);
-  const [dockPos, setDockPos] = useState<DockPositionState>(loadSavedDockPos);
+  const [dockPos, setDockPos] = useState<DockPositionState>(() => {
+    if (promoPreset?.dockEdge) {
+      return { dockEdge: promoPreset.dockEdge, cxRatio: 0.5, cyRatio: 0.5 };
+    }
+    return loadSavedDockPos();
+  });
+  const lastPromoDropIdRef = useRef<number>(0);
+  useEffect(() => {
+    if (!promoPreset) return;
+    if (promoPreset.posterMode !== undefined) setPosterMode(promoPreset.posterMode);
+    if (promoPreset.drawer !== undefined) setDrawer(promoPreset.drawer);
+    if (promoPreset.sidePanel !== undefined) setSidePanel(promoPreset.sidePanel);
+    if (promoPreset.lyricMotionMode !== undefined) setLyricMotionMode(promoPreset.lyricMotionMode);
+    if (promoPreset.queueTab !== undefined) setQueueTab(promoPreset.queueTab);
+    if (promoPreset.pinned !== undefined) {
+      setPinned(promoPreset.pinned);
+      setHovered(promoPreset.pinned);
+    }
+    if (promoPreset.dockEdge !== undefined) {
+      setDockPos((prev) =>
+        prev.dockEdge === promoPreset.dockEdge
+          ? prev
+          : { ...prev, dockEdge: promoPreset.dockEdge! }
+      );
+    }
+    if (promoPreset.savedTrackUris !== undefined) {
+      setSavedTrackUris(promoPreset.savedTrackUris);
+    }
+    if (promoPreset.dropPulse && promoPreset.dropPulse.id !== lastPromoDropIdRef.current) {
+      lastPromoDropIdRef.current = promoPreset.dropPulse.id;
+      dropQueueRef.current.push({
+        u: promoPreset.dropPulse.u,
+        v: promoPreset.dropPulse.v,
+        strength: promoPreset.dropPulse.strength ?? -0.92,
+      });
+      refractQueueRef.current.push({
+        x: promoPreset.dropPulse.x,
+        y: promoPreset.dropPulse.y,
+      });
+      setDropSignal((s) => s + 1);
+    }
+  }, [
+    promoPreset?.posterMode,
+    promoPreset?.drawer,
+    promoPreset?.sidePanel,
+    promoPreset?.lyricMotionMode,
+    promoPreset?.queueTab,
+    promoPreset?.pinned,
+    promoPreset?.dockEdge,
+    promoPreset?.savedTrackUris,
+    promoPreset?.dropPulse?.id,
+  ]);
   const [viewSize, setViewSize] = useState(() => ({
     w: typeof window !== "undefined" ? window.innerWidth : 1920,
     h: typeof window !== "undefined" ? window.innerHeight : 1080,
@@ -2248,8 +2657,16 @@ export function DynamicIsland({
     if (sidePanel === "none" && drawer === "none") {
       setNavStack([]);
       setConfirmAction(null);
+      setArtistReleasesGroup("album");
+      setArtistTopTracksExpanded(false);
+      setQueueDieRollTick(0);
     }
   }, [sidePanel, drawer]);
+
+  // Reset Artist Top Tracks expand state whenever viewing a different artist
+  useEffect(() => {
+    setArtistTopTracksExpanded(false);
+  }, [artistDetail?.id]);
 
   // Auto-backfill track_count & cover onto saved external shortcuts once their detail loads
   useEffect(() => {
@@ -2397,17 +2814,20 @@ export function DynamicIsland({
       return Number(bIn) - Number(aIn);
     });
   }, [sortedPlaylists, addSheetMode, addTargetLiked, checkedPlaylists]);
-  const dockEdge = dockPos.dockEdge;
-  const isSideDocked = isTauri && (dockEdge === "left" || dockEdge === "right");
+  const dockEdge = promoPreset?.dockEdge ?? dockPos.dockEdge;
+  const isSideDocked =
+    (isTauri || Boolean(promoPreset?.dockEdge)) && (dockEdge === "left" || dockEdge === "right");
   const isLeftDocked =
-    isTauri && (dockEdge === "left" || dockEdge === "top-left" || dockEdge === "bottom-left");
+    (isTauri || Boolean(promoPreset?.dockEdge)) &&
+    (dockEdge === "left" || dockEdge === "top-left" || dockEdge === "bottom-left");
   const isRightDocked =
-    isTauri &&
+    (isTauri || Boolean(promoPreset?.dockEdge)) &&
     (dockEdge === "right" || dockEdge === "top-right" || dockEdge === "bottom-right");
   const isTopDocked =
-    isTauri && (dockEdge === "top" || dockEdge === "top-left" || dockEdge === "top-right");
+    (isTauri || Boolean(promoPreset?.dockEdge)) &&
+    (dockEdge === "top" || dockEdge === "top-left" || dockEdge === "top-right");
   const isBottomDocked =
-    isTauri &&
+    (isTauri || Boolean(promoPreset?.dockEdge)) &&
     (dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right");
 
   const shellAnchorClasses = useMemo(() => {
@@ -2472,7 +2892,12 @@ export function DynamicIsland({
     }
     if (isPoster) {
       return posterSideOpen
-        ? { width: 628, height: 494, borderRadius: 26, offsetX: isTauri ? 0 : 164 }
+        ? {
+            width: 628,
+            height: 494,
+            borderRadius: 26,
+            offsetX: isTauri || promoPreset?.inlineLayout ? 0 : 164,
+          }
         : { width: 300, height: 494, borderRadius: 26, offsetX: 0 };
     }
     if (drawerOpen) {
@@ -2589,7 +3014,7 @@ export function DynamicIsland({
   useLayoutEffect(() => {
     if (isDraggingRef.current) return;
 
-    if (!hasMountedPosRef.current || skipAnimNextRef.current) {
+    if (!hasMountedPosRef.current || skipAnimNextRef.current || promoPreset?.instantGeometry) {
       hasMountedPosRef.current = true;
       skipAnimNextRef.current = false;
       xMV.set(isTauri ? restRect.left : dims.offsetX);
@@ -3390,6 +3815,14 @@ export function DynamicIsland({
         artistName: artistDetail?.name || undefined,
       };
     }
+    if (active === "artist_releases" && artistReleasesTarget) {
+      return {
+        kind: "artist_releases" as const,
+        artistId: artistReleasesTarget.id,
+        artistName: artistReleasesTarget.name,
+        group: artistReleasesGroup,
+      };
+    }
     if (active === "album") {
       return { kind: "album" as const, albumId: albumDetail?.id || undefined };
     }
@@ -3428,6 +3861,15 @@ export function DynamicIsland({
       setDrawer("none");
       setSidePanel("artist");
       onLoadArtistDetail(prevEntry.artistId, prevEntry.artistName);
+      return;
+    }
+    if (prevEntry.kind === "artist_releases") {
+      setPosterMode(true);
+      setDrawer("none");
+      setArtistReleasesTarget({ id: prevEntry.artistId, name: prevEntry.artistName });
+      setArtistReleasesGroup(prevEntry.group);
+      setSidePanel("artist_releases");
+      onLoadArtistReleases?.(prevEntry.artistId, prevEntry.group, false);
       return;
     }
     if (prevEntry.kind === "album") {
@@ -3586,6 +4028,7 @@ export function DynamicIsland({
     // Toggle closed if clicking the same button
     if (trackMenu && trackMenu.trackUri === trackUri && trackMenu.playlistId === playlistId) {
       setTrackMenu(null);
+      setTrackMenuArtistsOpen(false);
       return;
     }
 
@@ -3597,12 +4040,38 @@ export function DynamicIsland({
       width: dims.width,
       height: dims.height,
     };
+    const scale = effectiveScale || 1;
+    const shellW = shellRect.width / scale;
+    const shellH = shellRect.height / scale;
+
+    // Build deduplicated artist targets (preserving full featuring list when available)
+    const resolvedArtists: TrackArtistRef[] = [];
+    if (track.artists && track.artists.length > 0) {
+      const seenA = new Set<string>();
+      for (const a of track.artists) {
+        if (a.id && a.name && !seenA.has(a.id)) {
+          seenA.add(a.id);
+          resolvedArtists.push(a);
+        }
+      }
+    } else if (track.artist_id) {
+      resolvedArtists.push({
+        id: track.artist_id,
+        name: track.artist || "",
+      });
+    }
 
     const showDirectRemove = Boolean(playlistId && !playlistId.startsWith("37i9d"));
     const showPickerRemove = !playlistId && Boolean(savedTrackUris[trackUri]);
-    const hasArtist = Boolean(track.artist_id);
-    const hasAlbum = Boolean(track.album_id || (playlistId?.startsWith("37i9d") && trackId));
-    const menuW = 140;
+    const hasArtist = resolvedArtists.length > 0;
+    const allowTrackAlbumLookup = Boolean(
+      !track.album_id &&
+        trackId &&
+        (playlistId?.startsWith("37i9d") || sidePanel === "artist")
+    );
+    const hasAlbum = Boolean(track.album_id || allowTrackAlbumLookup);
+    const menuW = 148;
+    const subW = 146;
     const itemCount =
       (hasArtist ? 1 : 0) +
       (hasAlbum ? 1 : 0) +
@@ -3610,24 +4079,46 @@ export function DynamicIsland({
       (showDirectRemove || showPickerRemove ? 1 : 0);
     const menuH = Math.max(1, itemCount) * 31 + 12;
 
-    const rawLeft = btnRect.right - shellRect.left - menuW;
-    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
-    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
-    const openUpward = spaceBelow < menuH + 6;
-    const top = openUpward
-      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
-      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+    const btnRight = (btnRect.right - shellRect.left) / scale;
+    const btnTop = (btnRect.top - shellRect.top) / scale;
+    const btnBottom = (btnRect.bottom - shellRect.top) / scale;
 
+    const rawLeft = btnRight - menuW;
+    const left = Math.round(Math.max(8, Math.min(shellW - menuW - 8, rawLeft)));
+    const spaceBelow = shellH - btnBottom - 8;
+    const openUpward = spaceBelow < menuH + 6;
+    const top = Math.round(
+      openUpward
+        ? Math.max(8, btnTop - menuH - 5)
+        : Math.min(shellH - menuH - 8, btnBottom + 5)
+    );
+    const bottom = openUpward
+      ? Math.round(Math.max(8, shellH - btnTop + 5))
+      : undefined;
+
+    // Right-side cascading submenu card for multi-artist collaborations (auto-flips left if near right edge)
+    const fitsRight = left + menuW + 6 + subW <= shellW - 8;
+    const subSide: "right" | "left" = fitsRight ? "right" : "left";
+    const subLeft = Math.round(
+      fitsRight ? left + menuW + 6 : Math.max(8, left - subW - 6)
+    );
+
+    setTrackMenuArtistsOpen(false);
     setTrackMenu({
       trackId,
       trackUri,
       title: track.title,
-      artistId: track.artist_id || undefined,
-      artistName: track.artist || undefined,
+      artistId: resolvedArtists[0]?.id || undefined,
+      artistName: resolvedArtists[0]?.name || track.artist || undefined,
+      artists: resolvedArtists.length > 0 ? resolvedArtists : undefined,
       albumId: track.album_id || undefined,
+      allowTrackAlbumLookup,
       playlistId,
       left,
       top,
+      bottom,
+      subLeft,
+      subSide,
       openUpward,
     });
 
@@ -3702,16 +4193,24 @@ export function DynamicIsland({
       width: dims.width,
       height: dims.height,
     };
-    const menuW = 140;
+    const scale = effectiveScale || 1;
+    const shellW = shellRect.width / scale;
+    const shellH = shellRect.height / scale;
+    const btnRight = (btnRect.right - shellRect.left) / scale;
+    const btnTop = (btnRect.top - shellRect.top) / scale;
+    const btnBottom = (btnRect.bottom - shellRect.top) / scale;
+    const menuW = 148;
     const itemCount = isOfficial ? 1 : 2;
     const menuH = itemCount * 31 + 12;
-    const rawLeft = btnRect.right - shellRect.left - menuW;
-    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
-    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
+    const rawLeft = btnRight - menuW;
+    const left = Math.round(Math.max(8, Math.min(shellW - menuW - 8, rawLeft)));
+    const spaceBelow = shellH - btnBottom - 8;
     const openUpward = spaceBelow < menuH + 6;
-    const top = openUpward
-      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
-      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+    const top = Math.round(
+      openUpward
+        ? Math.max(8, btnTop - menuH - 5)
+        : Math.min(shellH - menuH - 8, btnBottom + 5)
+    );
 
     setShortcutMenu({
       kind: "shortcut",
@@ -3743,16 +4242,24 @@ export function DynamicIsland({
       width: dims.width,
       height: dims.height,
     };
-    const menuW = 140;
+    const scale = effectiveScale || 1;
+    const shellW = shellRect.width / scale;
+    const shellH = shellRect.height / scale;
+    const btnRight = (btnRect.right - shellRect.left) / scale;
+    const btnTop = (btnRect.top - shellRect.top) / scale;
+    const btnBottom = (btnRect.bottom - shellRect.top) / scale;
+    const menuW = 148;
     const itemCount = isOwner ? 2 : 1;
     const menuH = itemCount * 31 + 12;
-    const rawLeft = btnRect.right - shellRect.left - menuW;
-    const left = Math.max(8, Math.min(shellRect.width - menuW - 8, rawLeft));
-    const spaceBelow = shellRect.height - (btnRect.bottom - shellRect.top) - 8;
+    const rawLeft = btnRight - menuW;
+    const left = Math.round(Math.max(8, Math.min(shellW - menuW - 8, rawLeft)));
+    const spaceBelow = shellH - btnBottom - 8;
     const openUpward = spaceBelow < menuH + 6;
-    const top = openUpward
-      ? Math.max(8, btnRect.top - shellRect.top - menuH - 5)
-      : Math.min(shellRect.height - menuH - 8, btnRect.bottom - shellRect.top + 5);
+    const top = Math.round(
+      openUpward
+        ? Math.max(8, btnTop - menuH - 5)
+        : Math.min(shellH - menuH - 8, btnBottom + 5)
+    );
 
     setShortcutMenu({
       kind: "library",
@@ -4358,6 +4865,43 @@ export function DynamicIsland({
     </>
   );
 
+  const handleReshuffleQueue = () => {
+    if (queueReshuffling || !onReshuffleQueue) return;
+    const candidates = ([1, 2, 3, 4, 5, 6] as DieFace[]).filter((f) => f !== queueDieFace);
+    const nextFace = candidates[Math.floor(Math.random() * candidates.length)];
+    setQueueDieFace(nextFace);
+    saveDieFace(nextFace);
+    setQueueDieRollTick((n) => n + 1);
+    setQueueReshuffling(true);
+    void onReshuffleQueue().finally(() => {
+      setQueueReshuffling(false);
+    });
+  };
+
+  const openArtistAllReleases = (artistId: string, artistName: string) => {
+    pushNavHistory();
+    setPosterMode(true);
+    setDrawer("none");
+    setArtistReleasesTarget({ id: artistId, name: artistName });
+    setArtistReleasesGroup("album");
+    setSidePanel("artist_releases");
+    onLoadArtistReleases?.(artistId, "album", false);
+  };
+
+  const switchArtistReleasesGroup = (nextGroup: ArtistReleaseGroup) => {
+    if (!artistReleasesTarget) return;
+    setArtistReleasesGroup(nextGroup);
+    onLoadArtistReleases?.(artistReleasesTarget.id, nextGroup, false);
+  };
+
+  const toggleArtistReleasesLayout = () => {
+    setArtistReleasesLayout((prev) => {
+      const next: ReleaseLayoutMode = prev === "grid" ? "list" : "grid";
+      saveReleaseLayout(next);
+      return next;
+    });
+  };
+
   // Queue & Recently Played Panel
   const renderQueueBody = (inSideCard = false) => (
     <>
@@ -4389,6 +4933,23 @@ export function DynamicIsland({
           </button>
         </div>
         <div className="drawer-header-actions">
+          {byokStatus.connected && queueTab === "queue" && onReshuffleQueue && (
+            <button
+              type="button"
+              className={`flat-icon-btn queue-die-btn ${queueReshuffling ? "is-rolling" : ""}`}
+              onClick={handleReshuffleQueue}
+              disabled={queueReshuffling}
+              title={t("reshuffleQueue", locale)}
+              aria-label={t("reshuffleQueue", locale)}
+            >
+              <span
+                key={queueDieRollTick}
+                className={`queue-die-glyph ${queueDieRollTick > 0 ? "is-tumble" : ""}`}
+              >
+                <QueueReshuffleDieIcon face={queueDieFace} size={inSideCard ? 14 : 13.5} />
+              </span>
+            </button>
+          )}
           {inSideCard && (
             <button
               type="button"
@@ -5002,9 +5563,21 @@ export function DynamicIsland({
               <div className="catalog-tabs" role="tablist">
                 {(
                   [
-                    { id: "tracks", label: t("searchTracksTitle", locale) },
-                    { id: "artists", label: t("searchArtistsTitle", locale) },
-                    { id: "albums", label: t("searchAlbumsTitle", locale) },
+                    {
+                      id: "tracks",
+                      label: t("searchTracksTitle", locale),
+                      count: searchResults?.tracks.length,
+                    },
+                    {
+                      id: "artists",
+                      label: t("searchArtistsTitle", locale),
+                      count: searchResults?.artists.length,
+                    },
+                    {
+                      id: "albums",
+                      label: t("searchAlbumsTitle", locale),
+                      count: searchResults?.albums.length,
+                    },
                   ] as const
                 ).map((tab) => (
                   <button
@@ -5015,7 +5588,10 @@ export function DynamicIsland({
                     className={`catalog-tab-btn ${searchTab === tab.id ? "is-active" : ""}`}
                     onClick={() => setSearchTab(tab.id)}
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    {tab.count !== undefined && (
+                      <span className="catalog-tab-count">{tab.count}</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -5655,77 +6231,147 @@ export function DynamicIsland({
               <div className="artist-portrait-fade" />
               <div className="artist-hero-info">
                 <div className="artist-name">{artistDetail.name}</div>
-                {artistDetail.genres.length > 0 && (
-                  <div className="artist-genres">{artistDetail.genres.join(" · ")}</div>
-                )}
+                {(() => {
+                  const parts = formatMonthlyListenersParts(artistDetail.monthly_listeners, locale);
+                  if (parts) {
+                    return (
+                      <div className="artist-listeners">
+                        {parts.prefix && <span>{parts.prefix}</span>}
+                        <span className="artist-listeners-num">{parts.num}</span>
+                        {parts.suffix && <span>{parts.suffix}</span>}
+                      </div>
+                    );
+                  }
+                  return artistDetail.genres.length > 0 ? (
+                    <div className="artist-genres">{artistDetail.genres.join(" · ")}</div>
+                  ) : null;
+                })()}
               </div>
             </div>
 
-            {artistDetail.top_tracks.length > 0 && (
-              <div className="side-section">
-                <div className="side-section-title">{t("topTracks", locale)}</div>
-                {artistDetail.top_tracks.map((tr, i) => {
-                  const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
-                  return (
-                    <div
-                      key={`${tr.id}-${i}`}
-                      className="queue-item is-cover-play-only"
-                    >
-                      <div className="queue-cover-wrap">
-                        {tr.cover_url ? (
-                          <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
-                        ) : (
-                          <div className="queue-cover queue-cover-empty" />
-                        )}
-                        <button
-                          type="button"
-                          className="queue-cover-play"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onPlayUri(trUri, buildOrderedQueueUris(artistDetail.top_tracks, i));
-                          }}
-                          aria-label={`播放 ${tr.title}`}
-                        >
-                          <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
-                        </button>
-                      </div>
-                      <div className="queue-meta">
-                        <ListGlideText className="queue-title">{tr.title}</ListGlideText>
-                        <ListGlideText className="queue-artist">{tr.album}</ListGlideText>
-                      </div>
-                      {byokStatus.connected && trUri && (
-                        <button
-                          type="button"
-                          className={`row-more-btn ${
-                            trackMenu && !trackMenu.playlistId && trackMenu.trackUri === trUri
-                              ? "is-open"
-                              : ""
-                          }`}
-                          onClick={(e) =>
-                            openTrackMenu(e, {
-                              ...tr,
-                              // Omit redundant "View Artist" when already viewing this exact artist
-                              artist_id:
-                                tr.artist_id && tr.artist_id !== artistDetail.id
-                                  ? tr.artist_id
-                                  : "",
-                            })
-                          }
-                          aria-label="更多操作"
-                        >
-                          <MoreHorizontal size={14} strokeWidth={2.1} />
-                        </button>
+            {artistDetail.top_tracks.length > 0 && (() => {
+              const primaryTracks = artistDetail.top_tracks.slice(0, 5);
+              const extraTracks = artistDetail.top_tracks.slice(5, 10);
+              const renderArtistTrackRow = (tr: QueueTrackItem, idx: number) => {
+                const trUri = tr.uri || (tr.id ? `spotify:track:${tr.id}` : "");
+                return (
+                  <div
+                    key={`${tr.id}-${idx}`}
+                    className="queue-item is-cover-play-only"
+                  >
+                    <div className="queue-cover-wrap">
+                      {tr.cover_url ? (
+                        <img src={tr.cover_url} alt={tr.title} className="queue-cover" loading="lazy" />
+                      ) : (
+                        <div className="queue-cover queue-cover-empty" />
                       )}
-                      <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
+                      <button
+                        type="button"
+                        className="queue-cover-play"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlayUri(trUri, buildOrderedQueueUris(artistDetail.top_tracks, idx));
+                        }}
+                        aria-label={`播放 ${tr.title}`}
+                      >
+                        <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+                      </button>
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                    <div className="queue-meta">
+                      <ListGlideText className="queue-title">{tr.title}</ListGlideText>
+                      <ListGlideText className="queue-artist">
+                        {((tr.artists && tr.artists.length > 1) ||
+                          (tr.artist && tr.artist.includes(","))) &&
+                        tr.artist
+                          ? tr.album
+                            ? `${tr.artist} · ${tr.album}`
+                            : tr.artist
+                          : tr.album}
+                      </ListGlideText>
+                    </div>
+                    {byokStatus.connected && trUri && (
+                      <button
+                        type="button"
+                        className={`row-more-btn ${
+                          trackMenu && !trackMenu.playlistId && trackMenu.trackUri === trUri
+                            ? "is-open"
+                            : ""
+                        }`}
+                        onClick={(e) => {
+                          const otherArtists = (tr.artists ?? []).filter(
+                            (a) => a.id && a.id !== artistDetail.id
+                          );
+                          openTrackMenu(e, {
+                            ...tr,
+                            // Omit current artist; preserve all featuring collaborators for quick jump
+                            artist_id:
+                              otherArtists[0]?.id ||
+                              (tr.artist_id && tr.artist_id !== artistDetail.id
+                                ? tr.artist_id
+                                : ""),
+                            artists: otherArtists,
+                          });
+                        }}
+                        aria-label="更多操作"
+                      >
+                        <MoreHorizontal size={14} strokeWidth={2.1} />
+                      </button>
+                    )}
+                    <span className="queue-dur">{formatTime(tr.duration_sec)}</span>
+                  </div>
+                );
+              };
+
+              return (
+                <div className="side-section">
+                  <div className="side-section-header">
+                    <div className="side-section-title">
+                      <span>{t("topTracks", locale)}</span>
+                      <span className="side-section-count">{artistDetail.top_tracks.length}</span>
+                    </div>
+                  </div>
+                  {primaryTracks.map((tr, i) => renderArtistTrackRow(tr, i))}
+                  {extraTracks.length > 0 && (
+                    <>
+                      <div
+                        className={`top-tracks-extra-wrap ${
+                          artistTopTracksExpanded ? "is-open" : ""
+                        }`}
+                        aria-hidden={!artistTopTracksExpanded}
+                      >
+                        <div className="top-tracks-extra-inner">
+                          {extraTracks.map((tr, i) => renderArtistTrackRow(tr, i + 5))}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="side-section-expand-btn"
+                        onClick={() => setArtistTopTracksExpanded((v) => !v)}
+                        aria-expanded={artistTopTracksExpanded}
+                      >
+                        {artistTopTracksExpanded ? t("showLess", locale) : t("showMore", locale)}
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {artistDetail.releases.length > 0 && (
               <div className="side-section">
-                <div className="side-section-title">{t("albumsAndSingles", locale)}</div>
+                <div className="side-section-header">
+                  <div className="side-section-title">{t("albumsAndSingles", locale)}</div>
+                  {onLoadArtistReleases && (
+                    <button
+                      type="button"
+                      className="side-section-more-btn"
+                      onClick={() => openArtistAllReleases(artistDetail.id, artistDetail.name)}
+                    >
+                      <span>{t("seeAll", locale)}</span>
+                      <ChevronRight size={12} strokeWidth={2.2} />
+                    </button>
+                  )}
+                </div>
                 <div className="release-grid">
                   {artistDetail.releases.slice(0, 6).map((rel) => (
                     <button
@@ -5758,6 +6404,180 @@ export function DynamicIsland({
       </SmoothScrollArea>
     </div>
   );
+
+  // Artist All Releases Secondary Page (Paginated Albums / Singles, Year-Desc, Grid / List Toggle)
+  const renderArtistReleasesSideCard = () => {
+    const activeData =
+      artistReleases &&
+      artistReleasesTarget &&
+      artistReleases.artistId === artistReleasesTarget.id &&
+      artistReleases.group === artistReleasesGroup
+        ? artistReleases
+        : null;
+    const items = activeData?.items ?? [];
+    const hasMore = Boolean(activeData?.hasMore);
+    const totalCount = activeData?.total ?? 0;
+    const targetToggleMode: ReleaseLayoutMode = artistReleasesLayout === "grid" ? "list" : "grid";
+
+    return (
+      <div className="side-panel-inner">
+        <div className="drawer-header">
+          <div className="drawer-title-group">
+            {navStack.length > 0 && (
+              <button
+                type="button"
+                className="flat-icon-btn"
+                onClick={handleNavBack}
+                aria-label={t("backLabel", locale)}
+              >
+                <ArrowLeft size={14} strokeWidth={2.05} />
+              </button>
+            )}
+            <span className="drawer-title">{t("allReleases", locale)}</span>
+          </div>
+          <div className="drawer-header-actions">
+            <button
+              type="button"
+              className="flat-icon-btn"
+              onClick={toggleArtistReleasesLayout}
+              title={
+                targetToggleMode === "list"
+                  ? t("switchToList", locale)
+                  : t("switchToGrid", locale)
+              }
+              aria-label={
+                targetToggleMode === "list"
+                  ? t("switchToList", locale)
+                  : t("switchToGrid", locale)
+              }
+            >
+              <ReleaseLayoutIcon targetMode={targetToggleMode} size={14} />
+            </button>
+            <button
+              type="button"
+              className="flat-icon-btn"
+              onClick={() => setSidePanel("none")}
+              aria-label="关闭侧栏"
+            >
+              <X size={14} strokeWidth={2.05} />
+            </button>
+          </div>
+        </div>
+
+        <div className="catalog-tabs releases-filter-tabs" role="tablist">
+          {(
+            [
+              { id: "album", label: t("releaseTabAlbums", locale) },
+              { id: "single", label: t("releaseTabSingles", locale) },
+            ] as const
+          ).map((tab) => {
+            const isActive = artistReleasesGroup === tab.id;
+            const showCount = isActive && activeData && (!artistReleasesLoading || totalCount > 0);
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                className={`catalog-tab-btn ${isActive ? "is-active" : ""}`}
+                onClick={() => switchArtistReleasesGroup(tab.id)}
+              >
+                <span>{tab.label}</span>
+                {showCount && <span className="catalog-tab-count">{totalCount}</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        <SmoothScrollArea className="releases-scroll">
+          {artistReleasesLoading && items.length === 0 ? (
+            <div className="drawer-empty">{t("loading", locale)}</div>
+          ) : items.length === 0 ? (
+            <div className="drawer-empty">{t("emptyReleases", locale)}</div>
+          ) : artistReleasesLayout === "grid" ? (
+            <div className="release-grid releases-page-grid">
+              {items.map((rel) => (
+                <button
+                  key={rel.id}
+                  type="button"
+                  className="release-card"
+                  onClick={() => openPosterSide("album", rel.id, undefined, undefined, false, true)}
+                >
+                  <div className="release-cover-wrap">
+                    {rel.cover_url ? (
+                      <img
+                        src={rel.cover_url}
+                        alt={rel.name}
+                        className="release-cover"
+                        loading="lazy"
+                      />
+                    ) : (
+                      <div className="release-cover queue-cover-empty" />
+                    )}
+                  </div>
+                  <ListGlideText className="release-name">{rel.name}</ListGlideText>
+                  <div className="release-year">{rel.release_date.slice(0, 4)}</div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="releases-list">
+              {items.map((rel) => {
+                const year = rel.release_date.slice(0, 4);
+                const metaParts = [
+                  year,
+                  rel.total_tracks ? formatTrackCount(rel.total_tracks, locale) : "",
+                ].filter(Boolean);
+                return (
+                  <button
+                    key={rel.id}
+                    type="button"
+                    className="queue-item release-list-row"
+                    onClick={() =>
+                      openPosterSide("album", rel.id, undefined, undefined, false, true)
+                    }
+                  >
+                    <div className="queue-cover-wrap">
+                      {rel.cover_url ? (
+                        <img
+                          src={rel.cover_url}
+                          alt={rel.name}
+                          className="queue-cover"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="queue-cover queue-cover-empty" />
+                      )}
+                    </div>
+                    <div className="queue-meta">
+                      <ListGlideText className="queue-title">{rel.name}</ListGlideText>
+                      <div className="queue-artist">{metaParts.join(" · ")}</div>
+                    </div>
+                    <ChevronRight size={13} strokeWidth={2} className="release-row-chevron" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {hasMore && artistReleasesTarget && (
+            <div className="releases-load-more-wrap">
+              <button
+                type="button"
+                className="releases-load-more-btn"
+                disabled={artistReleasesLoading}
+                onClick={() =>
+                  onLoadArtistReleases?.(artistReleasesTarget.id, artistReleasesGroup, true)
+                }
+              >
+                {artistReleasesLoading ? t("loadingMore", locale) : t("loadMore", locale)}
+              </button>
+            </div>
+          )}
+        </SmoothScrollArea>
+      </div>
+    );
+  };
 
   // Album Page Side Card
   const renderAlbumSideCard = () => (
@@ -5848,7 +6668,8 @@ export function DynamicIsland({
                             uri: trUri,
                             title: tr.title,
                             artist: tr.artist || albumDetail.artist,
-                            artist_id: albumDetail.artist_id || undefined,
+                            artist_id: tr.artists?.[0]?.id || albumDetail.artist_id || undefined,
+                            artists: tr.artists,
                             album: albumDetail.name,
                             // Omit redundant "View Album" since user is already inside this album
                             album_id: undefined,
@@ -5881,9 +6702,11 @@ export function DynamicIsland({
         ? `queue-${queueTab}`
         : sidePanel === "artist"
           ? `artist-${artistDetail?.id ?? "loading"}`
-          : sidePanel === "album"
-            ? `album-${albumDetail?.id ?? "loading"}`
-            : sidePanel;
+          : sidePanel === "artist_releases"
+            ? `artist-releases-${artistReleasesTarget?.id ?? "loading"}-${artistReleasesGroup}`
+            : sidePanel === "album"
+              ? `album-${albumDetail?.id ?? "loading"}`
+              : sidePanel;
 
   const compactDrawerDissolveKey =
     drawer === "playlists"
@@ -6192,7 +7015,7 @@ export function DynamicIsland({
                     >
                       <MonochromePlatformLogo
                         sourceApp={media.sourceApp}
-                        size={media.coverCorners?.topLeft.shield ? 15 : 18}
+                        size={media.coverCorners?.topLeft.shield ? 15 : 17}
                       />
                     </span>
 
@@ -6215,7 +7038,7 @@ export function DynamicIsland({
                         onClick={() => setPinned((v) => !v)}
                         aria-label={pinned ? "取消钉住位置" : "钉住当前位置"}
                       >
-                        <Pin size={15} strokeWidth={2.15} fill={pinned ? "currentColor" : "none"} />
+                        <Pin size={14} strokeWidth={2.05} fill={pinned ? "currentColor" : "none"} />
                       </button>
                       <button
                         type="button"
@@ -6224,7 +7047,7 @@ export function DynamicIsland({
                         onClick={togglePosterMode}
                         aria-label="返回标准浮岛"
                       >
-                        <Minimize2 size={15} strokeWidth={2.15} />
+                        <Minimize2 size={14} strokeWidth={2.05} />
                       </button>
                     </div>
                   </div>
@@ -6267,10 +7090,15 @@ export function DynamicIsland({
                           text={media.title}
                           className={`poster-title ${isLongTitle ? "is-long" : ""}`}
                         />
-                        <HoverGlideText
-                          text={media.artist}
+                        <HoverGlideArtists
+                          artists={media.artists}
+                          fallbackText={media.artist}
                           className={`poster-artist-link ${isShowingCurrentArtist ? "is-active" : ""}`}
-                          onClick={(e) => {
+                          activeArtistId={sidePanel === "artist" ? artistDetail?.id ?? null : null}
+                          onSelectArtist={(ar) => {
+                            openPosterSide("artist", undefined, ar.id, ar.name, false, sidePanel !== "none");
+                          }}
+                          onFallbackClick={(e) => {
                             e.stopPropagation();
                             openPosterSide("artist");
                           }}
@@ -6417,6 +7245,7 @@ export function DynamicIsland({
                             <div className="side-panel-inner">{renderAddToPlaylistBody(true)}</div>
                           )}
                           {sidePanel === "artist" && renderArtistSideCard()}
+                          {sidePanel === "artist_releases" && renderArtistReleasesSideCard()}
                           {sidePanel === "album" && renderAlbumSideCard()}
                         </motion.div>
                       </AnimatePresence>
@@ -6534,10 +7363,15 @@ export function DynamicIsland({
                         text={media.title}
                         className={`expanded-title ${isLongTitle ? "is-long" : ""}`}
                       />
-                      <HoverGlideText
-                        text={media.artist}
+                      <HoverGlideArtists
+                        artists={media.artists}
+                        fallbackText={media.artist}
                         className="expanded-artist-link"
-                        onClick={(e) => {
+                        activeArtistId={null}
+                        onSelectArtist={(ar) => {
+                          openPosterSide("artist", undefined, ar.id, ar.name, false, false);
+                        }}
+                        onFallbackClick={(e) => {
                           e.stopPropagation();
                           openPosterSide("artist");
                         }}
@@ -6821,44 +7655,72 @@ export function DynamicIsland({
               role="menu"
               style={{
                 left: trackMenu.left,
-                top: trackMenu.top,
-                transformOrigin: trackMenu.openUpward ? "bottom right" : "top right",
+                top: trackMenu.openUpward && trackMenu.bottom !== undefined ? undefined : trackMenu.top,
+                bottom: trackMenu.openUpward ? trackMenu.bottom : undefined,
               }}
-              initial={{ opacity: 0, scale: 0.92, y: trackMenu.openUpward ? 6 : -6 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.94, y: trackMenu.openUpward ? 4 : -4 }}
-              transition={{ type: "spring", stiffness: 460, damping: 32, mass: 0.68 }}
+              initial={{ opacity: 0, y: trackMenu.openUpward ? 5 : -5 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: trackMenu.openUpward ? 4 : -4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
               onPointerDown={(e) => e.stopPropagation()}
             >
               <div className="track-menu-glow" aria-hidden="true" />
               <div className="track-menu-grain" aria-hidden="true" />
               <div className="track-menu-inner">
-                {trackMenu.artistId && (
+                {trackMenu.artists && trackMenu.artists.length > 1 ? (
                   <button
                     type="button"
-                    className="track-menu-item"
+                    className={`track-menu-item track-menu-expand-trigger ${
+                      trackMenuArtistsOpen ? "is-expanded" : ""
+                    }`}
                     role="menuitem"
-                    onClick={() => {
-                      const cur = trackMenu;
-                      setTrackMenu(null);
-                      if (cur.artistId) {
-                        openPosterSide("artist", undefined, cur.artistId, cur.artistName, false, true);
-                      }
-                    }}
+                    aria-haspopup="menu"
+                    aria-expanded={trackMenuArtistsOpen}
+                    onMouseEnter={() => setTrackMenuArtistsOpen(true)}
+                    onClick={() => setTrackMenuArtistsOpen((v) => !v)}
                   >
                     <User size={13} strokeWidth={2.1} />
-                    <span>{t("menuViewArtist", locale)}</span>
+                    <span className="track-menu-label">{t("menuViewArtist", locale)}</span>
+                    <ChevronRight
+                      size={12}
+                      strokeWidth={2.1}
+                      className={`track-menu-chevron ${trackMenuArtistsOpen ? "is-open" : ""}`}
+                    />
                   </button>
+                ) : (
+                  trackMenu.artistId && (
+                    <button
+                      type="button"
+                      className="track-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        const cur = trackMenu;
+                        setTrackMenu(null);
+                        if (cur.artistId) {
+                          openPosterSide("artist", undefined, cur.artistId, cur.artistName, false, true);
+                        }
+                      }}
+                    >
+                      <User size={13} strokeWidth={2.1} />
+                      <span className="track-menu-label">
+                        {sidePanel === "artist" && trackMenu.artistName
+                          ? trackMenu.artistName
+                          : t("menuViewArtist", locale)}
+                      </span>
+                    </button>
+                  )
                 )}
 
-                {(trackMenu.albumId || (trackMenu.playlistId?.startsWith("37i9d") && trackMenu.trackId)) && (
+                {(trackMenu.albumId || trackMenu.allowTrackAlbumLookup) && (
                   <button
                     type="button"
                     className="track-menu-item"
                     role="menuitem"
+                    onMouseEnter={() => setTrackMenuArtistsOpen(false)}
                     onClick={() => {
                       const cur = trackMenu;
                       setTrackMenu(null);
+                      setTrackMenuArtistsOpen(false);
                       if (cur.albumId) {
                         openPosterSide("album", cur.albumId, undefined, undefined, false, true);
                       } else if (cur.trackId) {
@@ -6879,9 +7741,11 @@ export function DynamicIsland({
                   type="button"
                   className="track-menu-item"
                   role="menuitem"
+                  onMouseEnter={() => setTrackMenuArtistsOpen(false)}
                   onClick={() => {
                     const cur = trackMenu;
                     setTrackMenu(null);
+                    setTrackMenuArtistsOpen(false);
                     setAddSheetMode("add");
                     setPendingAddTrack({
                       uri: cur.trackUri,
@@ -6904,9 +7768,11 @@ export function DynamicIsland({
                     type="button"
                     className="track-menu-item is-danger"
                     role="menuitem"
+                    onMouseEnter={() => setTrackMenuArtistsOpen(false)}
                     onClick={() => {
                       const cur = trackMenu;
                       setTrackMenu(null);
+                      setTrackMenuArtistsOpen(false);
                       if (cur.playlistId) {
                         const plId = cur.playlistId;
                         setConfirmAction({
@@ -6932,9 +7798,11 @@ export function DynamicIsland({
                       type="button"
                       className="track-menu-item is-danger"
                       role="menuitem"
+                      onMouseEnter={() => setTrackMenuArtistsOpen(false)}
                       onClick={() => {
                         const cur = trackMenu;
                         setTrackMenu(null);
+                        setTrackMenuArtistsOpen(false);
                         setAddSheetMode("remove");
                         setPendingAddTrack({
                           uri: cur.trackUri,
@@ -6955,6 +7823,51 @@ export function DynamicIsland({
                 )}
               </div>
             </motion.div>
+
+            {/* Side-cascading multi-artist submenu card (opens right by default, flips left near edge) */}
+            <AnimatePresence>
+              {trackMenuArtistsOpen && trackMenu.artists && trackMenu.artists.length > 1 && (
+                <motion.div
+                  key="artist-submenu-card"
+                  className={`track-menu-card track-menu-subcard is-${trackMenu.subSide}`}
+                  role="menu"
+                  style={{
+                    left: trackMenu.subLeft,
+                    top:
+                      trackMenu.openUpward && trackMenu.bottom !== undefined
+                        ? undefined
+                        : trackMenu.top,
+                    bottom: trackMenu.openUpward ? trackMenu.bottom : undefined,
+                  }}
+                  initial={{ opacity: 0, x: trackMenu.subSide === "right" ? -5 : 5 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: trackMenu.subSide === "right" ? -4 : 4 }}
+                  transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div className="track-menu-glow" aria-hidden="true" />
+                  <div className="track-menu-grain" aria-hidden="true" />
+                  <div className="track-menu-inner">
+                    {trackMenu.artists.map((ar) => (
+                      <button
+                        key={ar.id}
+                        type="button"
+                        className="track-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setTrackMenu(null);
+                          setTrackMenuArtistsOpen(false);
+                          openPosterSide("artist", undefined, ar.id, ar.name, false, true);
+                        }}
+                      >
+                        <User size={12.5} strokeWidth={2.05} />
+                        <span className="track-menu-label">{ar.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         )}
       </AnimatePresence>
@@ -6978,12 +7891,11 @@ export function DynamicIsland({
               style={{
                 left: shortcutMenu.left,
                 top: shortcutMenu.top,
-                transformOrigin: shortcutMenu.openUpward ? "bottom right" : "top right",
               }}
-              initial={{ opacity: 0, scale: 0.92, y: shortcutMenu.openUpward ? 6 : -6 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.94, y: shortcutMenu.openUpward ? 4 : -4 }}
-              transition={{ type: "spring", stiffness: 460, damping: 32, mass: 0.68 }}
+              initial={{ opacity: 0, y: shortcutMenu.openUpward ? 5 : -5 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: shortcutMenu.openUpward ? 4 : -4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
               onPointerDown={(e) => e.stopPropagation()}
             >
               <div className="track-menu-glow" aria-hidden="true" />

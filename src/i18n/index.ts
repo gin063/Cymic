@@ -44,6 +44,18 @@ const DICT = {
     recentHistory: "最近",
     topTracks: "热门",
     albumsAndSingles: "专辑",
+    seeAll: "查看全部",
+    showMore: "更多",
+    showLess: "收起",
+    allReleases: "全部发行",
+    releaseTabAlbums: "专辑",
+    releaseTabSingles: "单曲",
+    emptyReleases: "暂无发行",
+    loadMore: "加载更多",
+    loadingMore: "加载中...",
+    switchToList: "切换列表视图",
+    switchToGrid: "切换网格视图",
+    reshuffleQueue: "重新随机播放队列",
     searchTracksTitle: "歌曲",
     searchArtistsTitle: "歌手",
     searchAlbumsTitle: "专辑",
@@ -174,6 +186,18 @@ const DICT = {
     recentHistory: "Recent",
     topTracks: "Top Tracks",
     albumsAndSingles: "Albums",
+    seeAll: "See All",
+    showMore: "More",
+    showLess: "Less",
+    allReleases: "All Releases",
+    releaseTabAlbums: "Albums",
+    releaseTabSingles: "Singles",
+    emptyReleases: "No releases",
+    loadMore: "Load More",
+    loadingMore: "Loading...",
+    switchToList: "List view",
+    switchToGrid: "Grid view",
+    reshuffleQueue: "Reshuffle queue",
     searchTracksTitle: "Tracks",
     searchArtistsTitle: "Artists",
     searchAlbumsTitle: "Albums",
@@ -503,6 +527,47 @@ export function formatDeviceType(
     default:
       return raw || "Device";
   }
+}
+
+export interface MonthlyListenersParts {
+  prefix: string;
+  num: string;
+  suffix: string;
+}
+
+export function formatMonthlyListenersParts(
+  raw: string | undefined | null,
+  locale: ResolvedLocale = currentLocale
+): MonthlyListenersParts | null {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  if (locale !== "zh-CN") {
+    return { prefix: "", num: s, suffix: " monthly listeners" };
+  }
+  const upper = s.toUpperCase().replace(/,/g, "");
+  const num = Number.parseFloat(upper);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const fmt = (v: number) =>
+    v >= 100 ? Math.round(v).toString() : Number(v.toFixed(1)).toString();
+  if (upper.endsWith("B")) {
+    return { prefix: "每月 ", num: fmt(num * 10), suffix: " 亿名听众" };
+  }
+  if (upper.endsWith("M")) {
+    const wan = num * 100;
+    return wan >= 10000
+      ? { prefix: "每月 ", num: fmt(wan / 10000), suffix: " 亿名听众" }
+      : { prefix: "每月 ", num: fmt(wan), suffix: " 万名听众" };
+  }
+  if (upper.endsWith("K")) {
+    const rawCount = num * 1000;
+    return rawCount >= 10000
+      ? { prefix: "每月 ", num: fmt(rawCount / 10000), suffix: " 万名听众" }
+      : { prefix: "每月 ", num: Math.round(rawCount).toLocaleString("en-US"), suffix: " 名听众" };
+  }
+  if (num >= 10000) {
+    return { prefix: "每月 ", num: fmt(num / 10000), suffix: " 万名听众" };
+  }
+  return { prefix: "每月 ", num: Math.round(num).toLocaleString("en-US"), suffix: " 名听众" };
 }
 
 export function setAppLocalePref(pref: LocalePref): ResolvedLocale {

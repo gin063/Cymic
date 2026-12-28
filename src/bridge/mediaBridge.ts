@@ -3,6 +3,10 @@ import type { MutableRefObject } from "react";
 import type {
   AlbumDetail,
   ArtistDetail,
+  ArtistReleaseGroup,
+  ArtistReleaseItem,
+  ArtistReleasesPage,
+  ArtistReleasesState,
   ByokStatus,
   CornerInkStyle,
   CoverCornerContrast,
@@ -16,6 +20,7 @@ import type {
   SearchResultPayload,
   SpectrumFrame,
   SpectrumGradientSpec,
+  TrackArtistRef,
 } from "../types/media";
 import { createProceduralSpectrumSampler, DEMO_TRACKS } from "./mockTracks";
 import { getResolvedLocale, localizeRuntimeMessage, setAppLocalePref, t } from "../i18n";
@@ -1156,6 +1161,7 @@ interface RustSpotifyExtraState {
   track_artist: string | null;
   hd_cover_url: string | null;
   artist_id: string | null;
+  artists?: TrackArtistRef[];
   album_id: string | null;
   album_uri: string | null;
   context_uri: string | null;
@@ -1175,6 +1181,8 @@ export interface MediaBridgeApi {
   history: QueueTrackItem[];
   artistDetail: ArtistDetail | null;
   artistLoading: boolean;
+  artistReleases: ArtistReleasesState | null;
+  artistReleasesLoading: boolean;
   albumDetail: AlbumDetail | null;
   albumLoading: boolean;
   playlists: PlaylistItem[];
@@ -1199,6 +1207,7 @@ export interface MediaBridgeApi {
   setVolume: (volume: number) => void;
   toggleMute: () => void;
   toggleShuffle: () => void;
+  reshuffleQueue: () => Promise<boolean>;
   cycleRepeat: () => void;
   toggleLike: () => void;
   checkTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
@@ -1218,6 +1227,11 @@ export interface MediaBridgeApi {
   clearSearch: () => void;
   playQueueTrack: (index: number) => void;
   loadArtistDetail: (artistIdOverride?: string, artistNameOverride?: string) => void;
+  loadArtistReleases: (
+    artistId: string,
+    group: ArtistReleaseGroup,
+    append?: boolean
+  ) => void;
   loadAlbumDetail: (albumIdOverride?: string) => void;
   loadAlbumByTrackId: (trackId: string) => void;
   loadPlaylists: (silent?: boolean, force?: boolean) => void;
@@ -1465,6 +1479,8 @@ export function useMediaBridge(): MediaBridgeApi {
   const [history, setHistory] = useState<QueueTrackItem[]>([]);
   const [artistDetail, setArtistDetail] = useState<ArtistDetail | null>(null);
   const [artistLoading, setArtistLoading] = useState(false);
+  const [artistReleases, setArtistReleases] = useState<ArtistReleasesState | null>(null);
+  const [artistReleasesLoading, setArtistReleasesLoading] = useState(false);
   const [albumDetail, setAlbumDetail] = useState<AlbumDetail | null>(null);
   const [albumLoading, setAlbumLoading] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistItem[]>(() => initialCache?.playlists ?? []);
@@ -1482,6 +1498,9 @@ export function useMediaBridge(): MediaBridgeApi {
   const [searchLoading, setSearchLoading] = useState(false);
   const searchSeqRef = useRef(0);
   const hdCoverCacheRef = useRef<Map<string, string>>(loadPersistedHdCovers());
+  const fullArtistCacheRef = useRef<
+    Map<string, { artist: string; artists?: TrackArtistRef[] }>
+  >(new Map());
   const rememberHdCover = useCallback((title?: string, artist?: string, hdUrl?: string) => {
     if (!title || !hdUrl || !hdUrl.startsWith("https://")) return;
     const key = `${title}|${artist ?? ""}`;
@@ -1641,6 +1660,9 @@ export function useMediaBridge(): MediaBridgeApi {
   const playlistsInFlightRef = useRef(false);
   const playlistsLastFetchRef = useRef(0);
   const artistCacheRef = useRef<Map<string, ArtistDetail>>(new Map());
+  const artistReleasesCacheRef = useRef<Map<string, ArtistReleasesState>>(new Map());
+  const artistReleasesReqSeqRef = useRef(0);
+  const reshuffleInFlightRef = useRef(false);
   const albumCacheRef = useRef<Map<string, AlbumDetail>>(new Map());
   const likedCacheRef = useRef<Map<string, { liked: boolean; ts: number }>>(new Map());
   const artistInFlightRef = useRef<string | null>(null);
@@ -1763,13 +1785,12 @@ export function useMediaBridge(): MediaBridgeApi {
         return null;
       }
 
-      const applyHdPalette = (hdUrl: string, expectedTrackKey: string) => {
+      const applyHdPalette = (hdUrl: string, expectedTitle: string) => {
         if (!hdUrl || hdUrl === lastPaletteSrcRef.current) return;
         lastPaletteSrcRef.current = hdUrl;
         void extractPaletteFromImage(hdUrl).then((extracted) => {
           if (!extracted) return;
-          const liveKey = `${mediaRef.current.title}|${mediaRef.current.artist}`;
-          if (liveKey !== expectedTrackKey) return;
+          if (mediaRef.current.title !== expectedTitle) return;
           setMedia((prev) => ({
             ...prev,
             palette: extracted.palette,
@@ -1793,10 +1814,33 @@ export function useMediaBridge(): MediaBridgeApi {
         const nextTrackId = extra.track_id ?? prev.trackId;
         const nextTrackUri = extra.track_uri ?? prev.trackUri;
         const nextHdCover = extra.hd_cover_url ?? prev.hdCoverUrl;
+        const apiArtist = extra.track_artist?.trim() || "";
+        const nextArtist =
+          apiArtist &&
+          (!prev.artist ||
+            apiArtist.includes(",") ||
+            apiArtist.length > prev.artist.length)
+            ? apiArtist
+            : prev.artist;
+        const nextArtists =
+          extra.artists && extra.artists.length > 0 ? extra.artists : prev.artists;
+        if (apiArtist && prev.title) {
+          const rawKey = lastTrackKeyRef.current || `${prev.title}|${prev.artist}`;
+          fullArtistCacheRef.current.set(rawKey, {
+            artist: apiArtist,
+            artists: extra.artists,
+          });
+          if (fullArtistCacheRef.current.size > 120) {
+            const first = fullArtistCacheRef.current.keys().next().value;
+            if (first !== undefined) fullArtistCacheRef.current.delete(first);
+          }
+        }
         if (nextHdCover && prev.title && extra.track_title) {
-          const cacheKey = `${prev.title}|${prev.artist}`;
           rememberHdCover(prev.title, prev.artist, nextHdCover);
-          applyHdPalette(nextHdCover, cacheKey);
+          if (nextArtist !== prev.artist) {
+            rememberHdCover(prev.title, nextArtist, nextHdCover);
+          }
+          applyHdPalette(nextHdCover, prev.title);
         }
         const nextArtistId = extra.artist_id ?? prev.artistId;
         const nextAlbumId = extra.album_id ?? prev.albumId;
@@ -1806,6 +1850,8 @@ export function useMediaBridge(): MediaBridgeApi {
         const nextDeviceType = extra.device_type ?? prev.activeDeviceType;
 
         if (
+          prev.artist === nextArtist &&
+          prev.artists === nextArtists &&
           prev.trackId === nextTrackId &&
           prev.trackUri === nextTrackUri &&
           prev.hdCoverUrl === nextHdCover &&
@@ -1820,6 +1866,8 @@ export function useMediaBridge(): MediaBridgeApi {
         }
         return {
           ...prev,
+          artist: nextArtist,
+          artists: nextArtists,
           trackId: nextTrackId,
           trackUri: nextTrackUri,
           hdCoverUrl: nextHdCover,
@@ -2017,6 +2065,7 @@ export function useMediaBridge(): MediaBridgeApi {
           void invokeTauri("spotify_set_locale", { locale: resolved }).catch(() => {});
           // Clear cached metadata so next visit fetches localized strings
           artistCacheRef.current.clear();
+          artistReleasesCacheRef.current.clear();
           albumCacheRef.current.clear();
           playlistCacheRef.current.clear();
           if (byokRef.current.connected) {
@@ -2175,6 +2224,7 @@ export function useMediaBridge(): MediaBridgeApi {
               trackUri: undefined,
               hdCoverUrl: immediateHd,
               artistId: undefined,
+              artists: undefined,
               albumId: undefined,
               albumUri: undefined,
             }));
@@ -2198,6 +2248,7 @@ export function useMediaBridge(): MediaBridgeApi {
               trackUri: undefined,
               hdCoverUrl: undefined,
               artistId: undefined,
+              artists: undefined,
               albumId: undefined,
               albumUri: undefined,
             }));
@@ -2246,7 +2297,16 @@ export function useMediaBridge(): MediaBridgeApi {
 
         setMedia((prev) => {
           const nextTitle = payload.title || t("waitingTitle");
-          const nextArtist = payload.artist || "";
+          const rawSmtcArtist = payload.artist || "";
+          const cachedFull = fullArtistCacheRef.current.get(trackKey);
+          const keepEnrichedSameTrack =
+            !trackChanged &&
+            Boolean(prev.artist) &&
+            Boolean(rawSmtcArtist) &&
+            prev.artist.includes(",") &&
+            prev.artist.toLowerCase().includes(rawSmtcArtist.toLowerCase());
+          const nextArtist = cachedFull?.artist || (keepEnrichedSameTrack ? prev.artist : rawSmtcArtist);
+          const nextArtists = cachedFull?.artists ?? (trackChanged ? undefined : prev.artists);
           const nextAlbum = payload.album || "";
           const nextCover = cover ? cover : trackChanged ? "" : prev.coverUrl;
           const nextDur = Math.max(1, payload.duration_sec || 1);
@@ -2278,6 +2338,7 @@ export function useMediaBridge(): MediaBridgeApi {
             ...prev,
             title: nextTitle,
             artist: nextArtist,
+            artists: nextArtists,
             album: nextAlbum,
             coverUrl: nextCover,
             isPlaying: effectivePlaying,
@@ -2949,6 +3010,63 @@ export function useMediaBridge(): MediaBridgeApi {
     }, 65);
   }, [isTauri, flushShuffleSync]);
 
+  // One-click Queue Reshuffle: forces Spotify to generate a fresh random queue without restarting
+  // the active track, while guarding optimistic shuffle=true state so the bottom dot never flickers.
+  const reshuffleQueue = useCallback(async (): Promise<boolean> => {
+    if (reshuffleInFlightRef.current) return false;
+    if (!isTauri) {
+      setQueue((prev) => {
+        if (prev.length < 2) return prev;
+        const copy = [...prev];
+        for (let i = copy.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [copy[i], copy[j]] = [copy[j], copy[i]];
+        }
+        return copy;
+      });
+      setMedia((prev) => ({ ...prev, shuffle: true }));
+      return true;
+    }
+    if (!byokRef.current.connected) {
+      showToast(t("needByokGeneralToast"));
+      return false;
+    }
+
+    reshuffleInFlightRef.current = true;
+    const wasShuffled = Boolean(mediaRef.current.shuffle);
+    modeGuardUntilRef.current = performance.now() + 3400;
+    managedShuffleRef.current = true;
+    savePlaybackModes(true, mediaRef.current.repeatMode);
+    setMedia((prev) => ({ ...prev, shuffle: true }));
+
+    if (modeVerifyTimerRef.current !== null) {
+      window.clearTimeout(modeVerifyTimerRef.current);
+      modeVerifyTimerRef.current = null;
+    }
+    if (shuffleCoalesceTimerRef.current !== null) {
+      window.clearTimeout(shuffleCoalesceTimerRef.current);
+      shuffleCoalesceTimerRef.current = null;
+    }
+    pendingShuffleRef.current = null;
+
+    try {
+      await invokeTauri("spotify_reshuffle_queue", { currentlyShuffled: wasShuffled });
+      scheduleQueueAutoRefresh([380, 1150]);
+      scheduleModeVerify("shuffle");
+      return true;
+    } catch (e) {
+      if (!wasShuffled) {
+        managedShuffleRef.current = false;
+        savePlaybackModes(false, mediaRef.current.repeatMode);
+        setMedia((prev) => ({ ...prev, shuffle: false }));
+      }
+      showToast(localizeRuntimeMessage(String(e)));
+      return false;
+    } finally {
+      reshuffleInFlightRef.current = false;
+    }
+  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify, showToast]);
+
   // Persistent Repeat toggle: remembers user's preference permanently across restarts & playback states
   const cycleRepeat = useCallback(() => {
     const order: RepeatMode[] = ["off", "context", "track"];
@@ -3187,7 +3305,9 @@ export function useMediaBridge(): MediaBridgeApi {
         let skippedForInFlight = false;
         try {
           let artistId = initialArtistId;
-          const nameHint = artistNameOverride || cur.artist;
+          const primaryFallbackName =
+            cur.artists?.[0]?.name || cur.artist.split(",")[0]?.trim() || cur.artist;
+          const nameHint = artistNameOverride || primaryFallbackName;
           if (!artistId) {
             const extra = await invokeTauri<RustSpotifyExtraState>("spotify_get_extra_state");
             if (extra?.artist_id) {
@@ -3244,6 +3364,122 @@ export function useMediaBridge(): MediaBridgeApi {
           }
         }
       })();
+    },
+    [isTauri, invokeTauri, showToast]
+  );
+
+  // Paginated Artist Releases loader (independent cache & pagination per `artistId:group`, sorted newest first)
+  const loadArtistReleases = useCallback(
+    (artistId: string, group: ArtistReleaseGroup, append = false) => {
+      const cleanId = artistId.trim();
+      if (!cleanId) return;
+      const cacheKey = `${cleanId}:${group}`;
+
+      const normalizeDateKey = (d: string) => {
+        const s = (d || "").trim();
+        if (s.length === 4) return `${s}-00-00`;
+        if (s.length === 7) return `${s}-00`;
+        return s || "0000-00-00";
+      };
+
+      const mergeAndSortReleases = (
+        existing: ArtistReleaseItem[],
+        incoming: ArtistReleaseItem[]
+      ): ArtistReleaseItem[] => {
+        const byId = new Map<string, ArtistReleaseItem>();
+        for (const item of existing) byId.set(item.id, item);
+        for (const item of incoming) byId.set(item.id, item);
+        return Array.from(byId.values()).sort((a, b) =>
+          normalizeDateKey(b.release_date).localeCompare(normalizeDateKey(a.release_date))
+        );
+      };
+
+      if (!isTauri) {
+        const dt = DEMO_TRACKS[trackIndexRef.current];
+        const demoItems: ArtistReleaseItem[] = DEMO_TRACKS.map((d, idx) => ({
+          id: `demo-${group}-${idx}`,
+          uri: `spotify:album:demo-${idx}`,
+          name: group === "single" ? `${d.title} (Single)` : d.album,
+          release_date: String(2025 - idx),
+          album_type: group,
+          cover_url: d.coverUrl || dt.coverUrl,
+          total_tracks: group === "single" ? 1 : 10,
+        }));
+        const nextState: ArtistReleasesState = {
+          artistId: cleanId,
+          group,
+          items: demoItems,
+          total: demoItems.length,
+          nextOffset: demoItems.length,
+          hasMore: false,
+        };
+        artistReleasesCacheRef.current.set(cacheKey, nextState);
+        setArtistReleases(nextState);
+        setArtistReleasesLoading(false);
+        return;
+      }
+
+      if (!byokRef.current.connected) {
+        showToast(t("needByokArtistToast"));
+        return;
+      }
+
+      const cached = artistReleasesCacheRef.current.get(cacheKey);
+      if (!append && cached) {
+        artistReleasesReqSeqRef.current += 1;
+        setArtistReleases(cached);
+        setArtistReleasesLoading(false);
+        return;
+      }
+
+      const offset = append && cached ? cached.nextOffset : 0;
+      if (append && cached && !cached.hasMore) return;
+
+      const reqSeq = ++artistReleasesReqSeqRef.current;
+      if (!append) {
+        setArtistReleases({
+          artistId: cleanId,
+          group,
+          items: [],
+          total: 0,
+          nextOffset: 0,
+          hasMore: false,
+        });
+      }
+      setArtistReleasesLoading(true);
+
+      void invokeTauri<ArtistReleasesPage>("spotify_get_artist_releases", {
+        artistId: cleanId,
+        group,
+        offset,
+      })
+        .then((page) => {
+          if (!page) return;
+          const prevItems = append && cached ? cached.items : [];
+          const merged = mergeAndSortReleases(prevItems, page.items);
+          const nextState: ArtistReleasesState = {
+            artistId: cleanId,
+            group,
+            items: merged,
+            total: page.total || merged.length,
+            nextOffset: page.next_offset,
+            hasMore: page.has_more,
+          };
+          lruSet(artistReleasesCacheRef.current, cacheKey, nextState, 32);
+          if (artistReleasesReqSeqRef.current === reqSeq) {
+            setArtistReleases(nextState);
+          }
+        })
+        .catch((e) => {
+          if (artistReleasesReqSeqRef.current === reqSeq) {
+            showToast(localizeRuntimeMessage(String(e)));
+          }
+        })
+        .finally(() => {
+          if (artistReleasesReqSeqRef.current === reqSeq) {
+            setArtistReleasesLoading(false);
+          }
+        });
     },
     [isTauri, invokeTauri, showToast]
   );
@@ -4400,6 +4636,8 @@ export function useMediaBridge(): MediaBridgeApi {
     history,
     artistDetail,
     artistLoading,
+    artistReleases,
+    artistReleasesLoading,
     albumDetail,
     albumLoading,
     playlists,
@@ -4424,6 +4662,7 @@ export function useMediaBridge(): MediaBridgeApi {
     setVolume,
     toggleMute,
     toggleShuffle,
+    reshuffleQueue,
     cycleRepeat,
     toggleLike,
     checkTrackLiked,
@@ -4437,6 +4676,7 @@ export function useMediaBridge(): MediaBridgeApi {
     clearSearch,
     playQueueTrack,
     loadArtistDetail,
+    loadArtistReleases,
     loadAlbumDetail,
     loadAlbumByTrackId,
     loadPlaylists,

@@ -265,10 +265,10 @@ export function TrayMenuCard({
   // the dual support channel drawer grows upward smoothly with zero vertical jump or clipping
   const nearBottom = menu.y > vh * 0.55 || menu.y <= 0;
   const anchorX = menu.x > 0 ? menu.x - CARD_WIDTH + 22 : vw - CARD_WIDTH - EDGE_PAD;
-  const left = Math.max(EDGE_PAD, Math.min(vw - CARD_WIDTH - EDGE_PAD, anchorX));
+  const left = Math.round(Math.max(EDGE_PAD, Math.min(vw - CARD_WIDTH - EDGE_PAD, anchorX)));
   const anchorBottomY = menu.y > 0 ? Math.min(vh - EDGE_PAD, menu.y) : vh - EDGE_PAD;
-  const bottom = Math.max(EDGE_PAD, vh - anchorBottomY);
-  const top = Math.max(EDGE_PAD, Math.min(vh - 430 - EDGE_PAD, menu.y + 8));
+  const bottom = Math.round(Math.max(EDGE_PAD, vh - anchorBottomY));
+  const top = Math.round(Math.max(EDGE_PAD, Math.min(vh - 430 - EDGE_PAD, menu.y + 8)));
 
   const accent = palette[0] || "#c4c9d6";
   const supportAccent = buildVividSupportAccent(palette);
@@ -299,20 +299,14 @@ export function TrayMenuCard({
                 top: nearBottom ? undefined : top,
                 bottom: nearBottom ? bottom : undefined,
                 width: CARD_WIDTH,
-                transformOrigin: nearBottom ? "bottom right" : "top right",
                 "--tray-accent": accent,
                 "--tray-support-accent": supportAccent,
               } as React.CSSProperties
             }
-            initial={{ opacity: 0, scale: 0.93, y: nearBottom ? 10 : -10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: nearBottom ? 6 : -6 }}
-            transition={{
-              type: "spring",
-              stiffness: 430,
-              damping: 32,
-              mass: 0.72,
-            }}
+            initial={{ opacity: 0, y: nearBottom ? 8 : -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: nearBottom ? 5 : -5 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => {
               e.preventDefault();
