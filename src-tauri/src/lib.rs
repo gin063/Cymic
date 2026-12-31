@@ -2,6 +2,7 @@ mod audio_fft;
 mod audio_vol;
 mod lyrics;
 mod net_proxy;
+mod single_instance;
 mod smtc;
 mod spotify_byok;
 mod updater;
@@ -1099,6 +1100,10 @@ fn disable_windows_ecoqos() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !single_instance::acquire_or_signal_existing() {
+        return;
+    }
+
     #[cfg(target_os = "windows")]
     disable_windows_ecoqos();
 
@@ -1195,6 +1200,26 @@ pub fn run() {
             }
 
             let _ = setup_tray(app);
+
+            // If the user tries to launch a second Cymic process, unhide the existing island
+            // (handy when it was previously hidden from the tray icon).
+            let wake_app = app.handle().clone();
+            single_instance::spawn_wake_listener(move || {
+                let state = wake_app.state::<AppState>();
+                state.island_visible.store(true, Ordering::Relaxed);
+                state.tray_menu_open.store(false, Ordering::Relaxed);
+                let _ = wake_app.emit("app://set-island-vis", true);
+                let _ = wake_app.emit(
+                    "app://tray-menu",
+                    TrayMenuEventPayload {
+                        open: false,
+                        x: 0.0,
+                        y: 0.0,
+                        island_visible: true,
+                        spotify_only: state.smtc.is_spotify_only(),
+                    },
+                );
+            });
 
             // Delay background Spotify warm-launch by 650ms so Pulse Island's own window
             // renders first without competing for cold-start CPU & disk I/O.

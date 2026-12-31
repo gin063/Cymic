@@ -15,7 +15,7 @@ function readAppVersion(): string {
       // try next source
     }
   }
-  return "1.0.12";
+  return "1.0.13";
 }
 
 export default defineConfig({

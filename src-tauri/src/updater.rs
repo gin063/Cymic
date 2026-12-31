@@ -501,9 +501,12 @@ impl AppUpdater {
         // Keep Windows "Apps & Features" DisplayVersion in sync when running from an installed path
         if let Some(dir) = staged.target_exe.parent() {
             update_uninstall_registry_version_if_matching(dir, &staged.version);
+            // Release single-instance mutex BEFORE spawning the updated exe so it is never blocked
+            crate::single_instance::release_for_handoff();
             let mut cmd = std::process::Command::new(&staged.target_exe);
-            cmd.current_dir(dir);
+            cmd.current_dir(dir).arg("--update-handoff");
             if cmd.spawn().is_err() {
+                crate::single_instance::reacquire_after_failed_handoff();
                 // New exe is already in place; user can relaunch manually if spawn failed
                 return Err("更新已就绪，请手动重新启动 Cymic".to_string());
             }

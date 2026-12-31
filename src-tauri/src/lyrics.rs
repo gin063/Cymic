@@ -119,7 +119,7 @@ pub struct LyricsCache {
 
 fn build_lyrics_http(proxy: &ProxySnapshot) -> reqwest::Client {
     let builder = reqwest::Client::builder()
-        .user_agent("Cymic/1.0.12 (desktop acoustic companion)")
+        .user_agent("Cymic/1.0.13 (desktop acoustic companion)")
         .timeout(Duration::from_secs(5));
     net_proxy::apply_proxy_snapshot(builder, proxy)
         .build()

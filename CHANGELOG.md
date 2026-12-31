@@ -4,6 +4,14 @@ All notable user-facing changes to **Cymic** are documented in this file.
 
 ---
 
+## v1.0.13 — 2026-12-31
+
+### Added
+- **Single-Instance Process Guard (`single_instance.rs`)**: Uses a Windows session-scoped named mutex (`Local\Cymic_SingleInstance_Mutex_v1`) checked at process entry before Tauri/WebView2/SMTC/WASAPI initialize, immediately exiting duplicate launches while signaling the existing instance via a 0%-CPU named event (`Local\Cymic_SingleInstance_Wake_v1`) to unhide the floating island if it was hidden in the system tray.
+- **Hot-Update Lock Handoff**: `updater::apply_and_restart` explicitly releases the mutex prior to spawning the updated `cymic.exe` with `--update-handoff` (with a 3s retry window and automatic rollback re-acquire if spawn fails), ensuring in-app updates never self-block.
+
+---
+
 ## v1.0.12 — 2026-12-28
 
 ### Added
