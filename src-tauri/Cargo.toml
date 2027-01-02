@@ -1,6 +1,6 @@
 [package]
 name = "cymic"
-version = "1.0.13"
+version = "1.1.0"
 description = "Cymic — Obsidian floating acoustic companion for desktop"
 authors = ["Levi"]
 license = "MIT"

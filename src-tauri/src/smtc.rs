@@ -59,6 +59,10 @@ impl SmtcController {
         Arc::clone(&self.media_playing)
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.media_playing.load(Ordering::Relaxed)
+    }
+
     pub fn latest_state(&self) -> Option<MediaStatePayload> {
         self.latest.lock().ok().and_then(|g| g.clone())
     }
@@ -473,12 +477,14 @@ mod windows_impl {
         let mut cached_audio = audio_vol::AppAudioState::default();
         let mut last_vol_poll = std::time::Instant::now() - Duration::from_secs(5);
         let mut last_emitted: Option<(MediaStatePayload, std::time::Instant)> = None;
+        let mut missing_session_ticks: u8 = 0;
 
         loop {
             let only = spotify_only.load(Ordering::Relaxed);
             let mut is_playing_now = false;
             let mut is_audible_now = false;
             if let Some(session) = pick_session(&manager, only) {
+                missing_session_ticks = 0;
                 if let Some((payload, cover_changed)) = snapshot_session(
                     &session,
                     &mut last_track_key,
@@ -533,6 +539,39 @@ mod windows_impl {
                         stored_prev.cover_data_uri = None;
                         last_emitted = Some((stored_prev, now));
                     }
+                }
+            } else if let Some((prev, prev_at)) = last_emitted.clone() {
+                // Media session disappeared (e.g. user closed Spotify Desktop mid-playback):
+                // confirm across 2 ticks (~400ms), then immediately halt runaway progress & notify
+                // frontend so Built-in Player can seamlessly continue from the exact position!
+                missing_session_ticks = missing_session_ticks.saturating_add(1);
+                if missing_session_ticks >= 2 {
+                    let elapsed_sec = prev_at.elapsed().as_secs_f64();
+                    let stopped_pos = if prev.is_playing {
+                        (prev.position_sec + elapsed_sec).min(prev.duration_sec)
+                    } else {
+                        prev.position_sec
+                    };
+                    let mut stopped_payload = prev.clone();
+                    stopped_payload.is_playing = false;
+                    stopped_payload.position_sec = stopped_pos;
+                    stopped_payload.cover_data_uri = None;
+                    if let Ok(mut guard) = latest.lock() {
+                        *guard = Some(stopped_payload.clone());
+                    }
+                    let _ = app.emit("media://state", stopped_payload);
+                    if prev.is_playing && prev.source_app == "Spotify" {
+                        let _ = app.emit(
+                            "app://smtc-spotify-closed",
+                            serde_json::json!({
+                                "position_sec": stopped_pos,
+                                "title": prev.title,
+                                "artist": prev.artist,
+                            }),
+                        );
+                    }
+                    last_emitted = None;
+                    missing_session_ticks = 0;
                 }
             }
             media_playing.store(is_audible_now, Ordering::Relaxed);

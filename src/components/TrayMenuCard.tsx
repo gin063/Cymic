@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   Globe,
+  Headphones,
   Link2,
   Power,
   RefreshCw,
@@ -50,12 +51,14 @@ interface TrayMenuCardProps {
   palette: [string, string, string];
   isPlaying: boolean;
   liquidEnabled: boolean;
+  builtinPlayerEnabled?: boolean;
   byokConnected: boolean;
   updateState: AppUpdateState;
   onClose: () => void;
   onToggleIsland: () => void;
   onResetPosition: () => void;
   onToggleSpotifyOnly: () => void;
+  onToggleBuiltinPlayer?: () => void;
   onToggleLiquid: () => void;
   onSelectLocale: (pref: LocalePref) => void;
   onConnectSpotify: () => void;
@@ -191,12 +194,14 @@ export function TrayMenuCard({
   palette,
   isPlaying,
   liquidEnabled,
+  builtinPlayerEnabled = true,
   byokConnected,
   updateState,
   onClose,
   onToggleIsland,
   onResetPosition,
   onToggleSpotifyOnly,
+  onToggleBuiltinPlayer,
   onToggleLiquid,
   onSelectLocale,
   onConnectSpotify,
@@ -403,6 +408,24 @@ export function TrayMenuCard({
                   <span className="tray-pill-knob" />
                 </span>
               </button>
+
+              {onToggleBuiltinPlayer && (
+                <button
+                  type="button"
+                  className="tray-menu-item"
+                  role="menuitemcheckbox"
+                  aria-checked={builtinPlayerEnabled}
+                  onClick={onToggleBuiltinPlayer}
+                >
+                  <span className="tray-item-left">
+                    <Headphones size={13.5} strokeWidth={2.1} />
+                    <span>{t("trayBuiltinPlayer", locale)}</span>
+                  </span>
+                  <span className={`tray-pill-switch ${builtinPlayerEnabled ? "is-on" : ""}`}>
+                    <span className="tray-pill-knob" />
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"

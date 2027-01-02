@@ -1,8 +1,8 @@
-# Cymic User Guide (v1.0.13)
+# Cymic User Guide (v1.1.0)
 
 [简体中文](USER_GUIDE.md) · **English**
 
-Cymic is a floating obsidian acoustic music player for Windows 10 / 11, deeply tailored for **Spotify Desktop** while staying compatible with any media player that supports Windows SMTC.
+Cymic is a floating obsidian acoustic music player for Windows 10 / 11 with a **Built-in Spotify Web Playback SDK Engine** (plays music directly with zero Spotify Desktop RAM overhead), supports live queue-preserving hot-switching with **Spotify Desktop**, and remains compatible with any Windows SMTC media player.
 
 ![Cymic Multi-Form Floating Island Overview](showcase/en/01-hero.png)
 
@@ -11,9 +11,10 @@ Cymic is a floating obsidian acoustic music player for Windows 10 / 11, deeply t
 ## 1. Quick Start
 
 ### 1.1 Installation & Launch
-- **Installer (`Cymic_1.0.13_x64-setup.exe`)**: Double-click to run the borderless obsidian setup wizard. Supports custom install paths, desktop/Start Menu shortcuts, and standard Windows uninstallation (both via Windows Apps & Features and by double-clicking `uninstall.exe`).
-- **Portable (`Cymic_1.0.13_x64_portable.exe`)**: Double-click to run immediately with zero installation or registry writes.
-- **Silent Spotify Warm-Up & Queue Restore**: On startup, Cymic automatically checks for local Spotify Desktop; if not running, it silently launches Spotify minimized (without popping up the main window) while restoring your last track snapshot and pre-fetching your play queue.
+- **Installer (`Cymic_1.1.0_x64-setup.exe`)**: Double-click to run the borderless obsidian setup wizard. Supports custom install paths, desktop/Start Menu shortcuts, and standard Windows uninstallation (both via Windows Apps & Features and by double-clicking `uninstall.exe`).
+- **Portable (`Cymic_1.1.0_x64_portable.exe`)**: Double-click to run immediately with zero installation or registry writes.
+- **Single-Instance Guard**: Launching Cymic a second time automatically exits the duplicate process and wakes the running floating island if hidden in the tray.
+- **Built-in Lightweight Playback (Default ON, Zero Desktop Wake)**: Once connected to your personal Spotify API (Premium required), Cymic registers as an official `"Cymic"` Spotify Connect device and plays audio directly inside WebView2 (256 kbps AAC, zero Spotify Desktop RAM). Cold startup never forces `Spotify.exe` open. Whenever you want Lossless FLAC, offline cache, or EQ, toggle **Built-in Player** off in the tray to hot-switch seamlessly to Spotify Desktop.
 
 ### 1.2 Connecting Your Spotify Personal API (BYOK PKCE)
 Without an API connection, you still get core playback controls, per-app volume, real-time spectrums, and synced lyrics. Connecting your free personal Client ID unlocks Queue, Recent History, Library, Liked Songs, Catalog Search, External Playlist Links, Artist/Album pages, Spotify Connect device switching, and 640px HD album art.
@@ -49,9 +50,9 @@ Without an API connection, you still get core playback controls, per-app volume,
   - Click again (hollow icon) to restore free dragging and auto-collapse.
 - **Proportional Corner Drag-to-Scale (`75%–125%`)**:
   - Move your pointer onto the Small or Big Card to subtly reveal the **curved three-dot** corner handle in the bottom-right; drag to scale proportionally (with a live percentage pill), or **double-click the handle to reset to `100%`**.
-- **Stationary Drawer Anchoring**:
-  - Opening a drawer on the Small Card keeps playback controls anchored in place and expands downward (shifting upward only by the exact amount needed if screen space below is tight).
-  - Opening a side panel on an un-docked Big Card keeps the main cover card stationary and unfolds adaptively to the right or left based on available screen space.
+- **Stationary Under-Card Sliding Drawers**:
+  - Opening a drawer on the Small Card keeps playback controls anchored while the fully rendered drawer slides smoothly out from underneath the main card (and tucks cleanly back underneath before unmounting; shifts upward only when screen space below is tight).
+  - Opening a side panel on an un-docked Big Card keeps the main cover card stationary and unfolds adaptively left or right; snapping across screen edges cross-glides the main card and side panel smoothly on dual tracks.
 - **Quick Toggle Between Big & Small Card**: Tap anywhere on the Big Card's cover (or click the top-right shrink icon) to return to the Small Card.
 
 ---
@@ -63,7 +64,7 @@ Without an API connection, you still get core playback controls, per-app volume,
 ### 3.1 Playback, Persistent Modes & Scrubbing
 - **Play / Pause, Previous, Next, Shuffle, Repeat**: Active Shuffle and Repeat states highlight in pure white with a bottom indicator dot and **persist permanently** across app restarts and track changes.
 - **Progress Bar**: Click or drag anywhere to seek accurately; click the right-hand total duration to toggle **remaining time** (`-mm:ss`).
-- **Per-App Volume**: Click the speaker icon to mute/unmute; drag the volume slider to adjust only the active player's Windows Core Audio session volume (0ms local latency, leaving other apps untouched).
+- **Independent Volume**: Click the speaker icon to mute/unmute. In **Built-in Player** mode, the slider directly controls Cymic's own persisted playback volume; when playing on external desktop apps, it seamlessly controls the active player's Windows Core Audio session volume (0ms local latency, leaving other apps untouched).
 
 ### 3.2 Real-Time Audio Spectrums (Small Card)
 - Three WASAPI Loopback 2048-FFT visualizers dynamically colored by the live album cover:
@@ -82,17 +83,19 @@ Click the icons along the bottom-left bar (opens a downward drawer on Small Card
 
 ### 4.1 Lyrics
 - Automatically fetches synced LRC via Local Cache → **LRCLIB Concurrent Timeline Consensus** (with Traditional/Simplified normalization & mismatch guard) → Kugou → NetEase, and detects instrumental tracks.
-- **3 Centered Motion Styles**: Click the **concentric core** icon next to the Lyrics title to cycle:
+- **3 Centered Motion Styles & Cohesive Whole-Canvas Scroll**: Lyric transitions glide the entire lyric sheet as one unified smooth motion; click the **concentric core** icon next to the Lyrics title to cycle:
   - **Beam**: Top-down luminous focus with subtle active-line glow;
-  - **Ripple**: Staggered smooth line cascade;
+  - **Ripple**: Soft glowing active line with outward liquid ripple waves across adjacent lines;
   - **Sweep**: Soft vertical light sweep across the active lyric line.
 - **Timing Nudge & Browsing**: Click `-0.5` / `+0.5` repeatedly to accumulate offset in place (click the offset badge to reset to `0`); click any lyric line to jump playback; scroll freely and Cymic auto-returns to the live line 2.2s after you stop scrolling.
 
-### 4.2 Queue & Recent History
+### 4.2 Queue, 3D Reshuffle Die & Recent History
 - Switch between **Queue** and **Recent** in the panel header.
-- **Queue**: Displays upcoming tracks with smooth linear list animation when tracks advance. Hover any cover and click Play for instant order-preserving jumps (auto-continues within the same playlist at queue end). In sequential playback, local playlist files omitted by Spotify Cloud are automatically interleaved back into the queue with a `Local` badge.
-- **Recent**: Shows cloud recently-played tracks (if an older token reports insufficient scope, disconnect and reconnect once in the tray).
-- **Unified `···` Menu**: Queue, Recent, Search, Playlist Detail, Artist Top Tracks, and Album Tracks all share a clean `···` row menu with **View Artist / View Album / Add to Playlist**, plus **Remove from Playlist** whenever the track is already saved in any playlist.
+- **Queue & One-Click 3D Reshuffle Die**:
+  - Displays upcoming tracks with smooth linear list animation when tracks advance. Hover any cover and click Play for instant order-preserving jumps (auto-continues within the same playlist at queue end). In sequential playback, local playlist files omitted by Spotify Cloud are automatically interleaved back into the queue with a `Local` badge.
+  - **3D Physical Reshuffle Die**: While Shuffle is ON, click the 6-sided die in the Queue header to roll it on its corner pivot and generate a fresh full-playlist random queue with zero audio stutter (remembers the last rolled face across restarts). If Shuffle is OFF, clicking safely blocks and shows a `Turn on Shuffle first` toast.
+- **Recent**: Merges real-time local play history ahead of Spotify Cloud recently-played tracks (bypassing Spotify's 30s cloud lag). Playing any track directly from **Recent** preserves your existing Up Next queue intact.
+- **Unified `···` Menu & Multi-Artist Submenu**: Queue, Recent, Search, Playlist Detail, Artist Top Tracks, and Album Tracks share a clean `···` menu with **View Artist / View Album / Add to Playlist** (plus **Remove from Playlist** if already saved). On collaborations, hovering or clicking **View Artist** unfolds a side-cascading submenu to jump to any featured artist.
 
 ### 4.3 Library, Playlist Details & Catalog Search
 
@@ -114,9 +117,13 @@ Click the icons along the bottom-left bar (opens a downward drawer on Small Card
 - Displays Liked Songs and all personal playlists sorted by recently played. Using a local `snapshot_id` index, Cymic highlights every playlist already containing the track with a solid white checkmark.
 - **Two-Way Toggle**: Click an unchecked playlist to add; click a checked playlist to remove (with confirmation). Click the top-right `+` to create a new playlist and add the track immediately.
 
-### 4.5 Artist Pages, Album Pages & Spotify Connect Devices
-- **Artist & Album Pages**: Click the artist or album name on the main player to open their detail panel directly (if the side panel is showing a previous track's artist/album, clicking switches straight to the current track without closing first). Supports deep multi-level navigation with a top-left `←` back button.
-- **Spotify Connect Devices**: Click the device icon next to the volume bar to switch playback seamlessly across Desktop, Phone, and Speakers. An active dot glows beneath the icon, and the icon automatically switches to a smartphone silhouette when playing on a phone.
+### 4.5 Artist Pages, All Releases, Album Pages & Spotify Connect Devices
+- **Artist Pages (Top 10 + All Releases + Monthly Listeners)**:
+  - Click any artist name on the main player (collaborations support individually hoverable & clickable artist chips) to open their detail panel directly, with unlimited multi-level navigation via the top-left `←` button.
+  - **Top Tracks**: Displays official real-time stream-ranked Top 10 tracks (shows 5 by default; click **More / Less** to smoothly unfold tracks 6–10, with full collaboration credits).
+  - **All Releases Secondary Page**: Click **See All ›** on the Albums row to browse the full discography sorted reverse-chronologically by year, with independent **Albums / Singles** filters and a **Grid ↔ List** layout toggle (preference persisted).
+  - Displays live monthly listener counts below the artist hero portrait.
+- **Album Pages & Spotify Connect Devices**: Click any album title to jump straight to its tracklist. Click the device icon next to the volume bar to switch playback seamlessly across Built-in `"Cymic"`, Desktop, Phone, and Speakers. An active dot glows beneath the icon, and the icon automatically switches to a smartphone silhouette when playing on a phone.
 
 ---
 
@@ -130,6 +137,7 @@ Click the icons along the bottom-left bar (opens a downward drawer on Small Card
   - **Show Island**: Toggle visibility without closing the menu.
   - **Reset Position**: Snap the Island back to top-center immediately.
   - **Spotify Only** (on by default): Restricts control to Spotify; turn off to control browsers or other Windows SMTC media players.
+  - **Built-in Player** (on by default): Plays music directly through Cymic's embedded Spotify Web Playback SDK (zero Spotify Desktop RAM, up to 256 kbps AAC). Toggle off anytime to hot-switch seamlessly to local Spotify Desktop (Lossless FLAC / offline cache / EQ) while preserving your queue and playback position; if Spotify Desktop closes mid-playback while Built-in Player is enabled, Cymic automatically continues seamlessly.
   - **Liquid Ripple** (off by default): Enables 180Hz physical shallow-water click ripples and optical refraction across cards.
   - **Language**: Instant **Auto / 中 / EN** switching (also updates Spotify API artist/album locale).
   - **Connect / Disconnect Spotify**: Quick shortcut to connect when signed out; when connected, clicking cross-dissolves to a crimson confirmation state to prevent accidental disconnects.
@@ -156,6 +164,8 @@ Active only when the Cymic window has focus and you are not typing in an input f
 
 ## 6. FAQ
 
+- **What is the difference between Built-in Player and Spotify Desktop, and why did v1.1 ask me to re-authorize?**
+  Built-in Player uses the official Spotify Web Playback SDK (up to 256 kbps AAC, online streaming, zero Desktop RAM), whereas Spotify Desktop supports Lossless FLAC, offline cache, and EQ. You can hot-switch between them anytime via the tray **Built-in Player** toggle. Upgrading from v1.0.x to v1.1.0 adds the `streaming` OAuth scope—simply click **Disconnect Spotify** in the tray and reconnect once to enable Built-in playback.
 - **Why is there a ~1 second pause the very first time I open "Add to Playlist"?**
   On first use, Cymic builds a local `snapshot_id` index of your playlists on disk. Every subsequent open (including after restarts) hits unchanged playlists in milliseconds with zero extra pagination calls.
 - **Why does toggling Shuffle/Repeat or switching devices occasionally lag 30+ seconds on Spotify Desktop?**

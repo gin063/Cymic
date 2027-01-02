@@ -23,6 +23,12 @@ import type {
   TrackArtistRef,
 } from "../types/media";
 import { createProceduralSpectrumSampler, DEMO_TRACKS } from "./mockTracks";
+import {
+  loadBuiltinVolume,
+  SpotifyWebPlayerEngine,
+  type SpotifyWebPlayerSnapshot,
+} from "./spotifyWebPlayer";
+import type { ReshuffleRollHandle } from "../components/QueueReshuffleDie";
 import { getResolvedLocale, localizeRuntimeMessage, setAppLocalePref, t } from "../i18n";
 import type { LocalePref } from "../i18n";
 
@@ -1207,7 +1213,7 @@ export interface MediaBridgeApi {
   setVolume: (volume: number) => void;
   toggleMute: () => void;
   toggleShuffle: () => void;
-  reshuffleQueue: () => Promise<boolean>;
+  reshuffleQueue: () => Promise<ReshuffleRollHandle>;
   cycleRepeat: () => void;
   toggleLike: () => void;
   checkTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
@@ -1269,7 +1275,7 @@ export interface MediaBridgeApi {
     addCurrentTrack: boolean,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  playUri: (uri: string, queueUris?: string[]) => void;
+  playUri: (uri: string, queueUris?: string[], options?: { preserveQueue?: boolean }) => void;
   playAlbumTrack: (albumUri: string, offsetPosition: number) => void;
   playContext: (contextUri: string, offsetPosition?: number, offsetUri?: string) => void;
   connectByok: (clientId: string) => Promise<boolean>;
@@ -1281,6 +1287,29 @@ export interface MediaBridgeApi {
 }
 
 const PLAYBACK_MODES_STORAGE_KEY = "cymic_playback_modes_v1";
+const LOCAL_HISTORY_STORAGE_KEY = "cymic_local_history_v1";
+
+function loadPersistedHistory(): QueueTrackItem[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is QueueTrackItem => Boolean(x) && typeof x.title === "string" && Boolean(x.title.trim()))
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedHistory(items: QueueTrackItem[]): void {
+  try {
+    window.localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function normalizeRepeat(mode: string): RepeatMode {
   if (mode === "track" || mode === "context") return mode;
@@ -1463,7 +1492,10 @@ function interleavePlaylistLocalTracks(
   return result;
 }
 
-export function useMediaBridge(): MediaBridgeApi {
+export function useMediaBridge(options?: {
+  builtinPlayerEnabled?: boolean;
+}): MediaBridgeApi {
+  const builtinPlayerEnabled = options?.builtinPlayerEnabled ?? true;
   const isTauri = isTauriRuntime();
   const initialCacheRef = useRef<CachedSessionSnapshot | null | undefined>(undefined);
   if (initialCacheRef.current === undefined) {
@@ -1476,7 +1508,8 @@ export function useMediaBridge(): MediaBridgeApi {
   const [lyrics, setLyrics] = useState<LyricsState>(EMPTY_LYRICS);
   const [queue, setQueue] = useState<QueueTrackItem[]>(() => initialCache?.queue ?? []);
   const [queueLoading, setQueueLoading] = useState(false);
-  const [history, setHistory] = useState<QueueTrackItem[]>([]);
+  const [history, setHistory] = useState<QueueTrackItem[]>(() => (isTauri ? loadPersistedHistory() : []));
+  const recentRefreshTimerRef = useRef<number | null>(null);
   const [artistDetail, setArtistDetail] = useState<ArtistDetail | null>(null);
   const [artistLoading, setArtistLoading] = useState(false);
   const [artistReleases, setArtistReleases] = useState<ArtistReleasesState | null>(null);
@@ -1498,6 +1531,18 @@ export function useMediaBridge(): MediaBridgeApi {
   const [searchLoading, setSearchLoading] = useState(false);
   const searchSeqRef = useRef(0);
   const hdCoverCacheRef = useRef<Map<string, string>>(loadPersistedHdCovers());
+  const paletteCacheRef = useRef<Map<string, ExtractedCoverPalette>>(new Map());
+  const sdkEngineRef = useRef<SpotifyWebPlayerEngine | null>(null);
+  const sdkDeviceIdRef = useRef<string | null>(null);
+  const sdkActiveRef = useRef<boolean>(false);
+  const sdkLiveContextRef = useRef<string | null>(null);
+  const sdkNeedsReauthShownRef = useRef<boolean>(false);
+  const builtinEnabledRef = useRef<boolean>(builtinPlayerEnabled);
+  builtinEnabledRef.current = builtinPlayerEnabled;
+  const prevBuiltinEnabledRef = useRef<boolean>(builtinPlayerEnabled);
+  const pendingHotTransferToBuiltinRef = useRef<{ play: boolean } | null>(null);
+  const hotSwitchSeqRef = useRef(0);
+  const [byokSessionSeq, setByokSessionSeq] = useState(0);
   const fullArtistCacheRef = useRef<
     Map<string, { artist: string; artists?: TrackArtistRef[] }>
   >(new Map());
@@ -1663,6 +1708,20 @@ export function useMediaBridge(): MediaBridgeApi {
   const artistReleasesCacheRef = useRef<Map<string, ArtistReleasesState>>(new Map());
   const artistReleasesReqSeqRef = useRef(0);
   const reshuffleInFlightRef = useRef(false);
+  // Holds queue UI strictly frozen while the 3D reshuffle die is spinning/braking so no
+  // background `refreshQueue` timer can reveal the new queue before the die lands!
+  const reshuffleRevealLockedRef = useRef(false);
+  const pendingReshuffledQueueRef = useRef<QueueTrackItem[] | null>(null);
+  // Guards against Spotify Cloud `/me/player/queue` propagation lag echoing the pre-jump queue
+  // right after the user manually clicks a track inside Queue (`playQueueTrack`).
+  const queueJumpGuardRef = useRef<{
+    expectedHeadUri: string;
+    expectedHeadTitle: string;
+    jumpedKeys: Set<string>;
+    untilMs: number;
+  } | null>(null);
+  const degenerateQueueRetryAtRef = useRef<number>(0);
+  const seqPlayedUrisRef = useRef<Set<string>>(new Set());
   const albumCacheRef = useRef<Map<string, AlbumDetail>>(new Map());
   const likedCacheRef = useRef<Map<string, { liked: boolean; ts: number }>>(new Map());
   const artistInFlightRef = useRef<string | null>(null);
@@ -1911,6 +1970,15 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
 
+      // Never mutate visible queue while the 3D reshuffle die is still spinning/braking,
+      // and preserve zero-stutter staged reshuffled queue until user advances / clicks / finishes current track
+      if (
+        reshuffleRevealLockedRef.current ||
+        (pendingReshuffledQueueRef.current && pendingReshuffledQueueRef.current.length > 0)
+      ) {
+        return;
+      }
+
       // Show loading spinner only when we have no cached items yet (instant render on repeat open)
       const showSpinner = !silent && queueRef.current.length === 0;
       if (showSpinner) setQueueLoading(true);
@@ -1920,18 +1988,32 @@ export function useMediaBridge(): MediaBridgeApi {
           queue: QueueTrackItem[];
         }>("spotify_get_queue");
         if (res) {
-          // Strip stale leading track(s) if Spotify's cloud queue hasn't popped the newly playing track yet
+          // Strip stale leading track(s) if Spotify's cloud queue hasn't popped the newly playing track yet,
+          // and guard against Spotify Connect's transient degenerate single-track echo (where `/me/player/queue`
+          // briefly returns 6-20 identical copies of the current track right after a manual queue jump!)
           const cur = mediaRef.current;
           let cleaned = Array.isArray(res.queue) ? res.queue : [];
           let curFoundInQueueHead = false;
           if (!isWaitingPlaceholder(cur.title)) {
+            const isCurrentItem = (it: QueueTrackItem) =>
+              (Boolean(cur.trackId) && Boolean(it.id) && it.id === cur.trackId) ||
+              isSameTrackTitle(cur.title, cur.artist, it.title, it.artist);
+
+            if (cleaned.length >= 2 && cleaned.every(isCurrentItem)) {
+              // Transient Spotify Connect repeat/sync echo: NEVER replace a valid queue with N copies
+              // of the current song; hold existing queue and schedule one delayed silent re-check.
+              const nowMs = performance.now();
+              if (nowMs - degenerateQueueRetryAtRef.current > 2500) {
+                degenerateQueueRetryAtRef.current = nowMs;
+                window.setTimeout(() => {
+                  void refreshQueue(true);
+                }, 900);
+              }
+              return;
+            }
+
             let stripIdx = 0;
-            while (
-              stripIdx < cleaned.length &&
-              stripIdx < 2 &&
-              ((cur.trackId && cleaned[stripIdx].id === cur.trackId) ||
-                isSameTrackTitle(cur.title, cur.artist, cleaned[stripIdx].title, cleaned[stripIdx].artist))
-            ) {
+            while (stripIdx < cleaned.length && isCurrentItem(cleaned[stripIdx])) {
               stripIdx += 1;
               curFoundInQueueHead = true;
             }
@@ -2011,6 +2093,33 @@ export function useMediaBridge(): MediaBridgeApi {
           }
 
           if (cleaned.length > 0) {
+            // Suppress stale pre-jump Spotify Cloud queue echoes right after `playQueueTrack`
+            // so the optimistically slid-up queue NEVER flashes back to the old queue!
+            const jumpGuard = queueJumpGuardRef.current;
+            if (jumpGuard) {
+              if (performance.now() >= jumpGuard.untilMs) {
+                queueJumpGuardRef.current = null;
+              } else {
+                const head = cleaned[0];
+                const headUri = head.uri || (head.id ? `spotify:track:${head.id}` : "");
+                const headTitleKey = head.title.trim().toLowerCase();
+                const matchesExpected =
+                  (Boolean(jumpGuard.expectedHeadUri) && headUri === jumpGuard.expectedHeadUri) ||
+                  (Boolean(jumpGuard.expectedHeadTitle) &&
+                    headTitleKey === jumpGuard.expectedHeadTitle);
+                if (matchesExpected) {
+                  queueJumpGuardRef.current = null;
+                } else {
+                  const headIsStaleJumped =
+                    (Boolean(headUri) && jumpGuard.jumpedKeys.has(headUri)) ||
+                    (Boolean(headTitleKey) && jumpGuard.jumpedKeys.has(headTitleKey));
+                  if (headIsStaleJumped) {
+                    return;
+                  }
+                  queueJumpGuardRef.current = null;
+                }
+              }
+            }
             rememberHdTracks(cleaned);
             liveQueueSyncedThisBoot = true;
             setQueue(cleaned);
@@ -2048,6 +2157,7 @@ export function useMediaBridge(): MediaBridgeApi {
     let unlistenState: (() => void) | undefined;
     let unlistenSpectrum: (() => void) | undefined;
     let unlistenLocale: (() => void) | undefined;
+    let unlistenDesktopClosed: (() => void) | undefined;
     let disposed = false;
     const startupQueueTimers: number[] = [];
 
@@ -2108,6 +2218,17 @@ export function useMediaBridge(): MediaBridgeApi {
 
       const applyPayload = async (payload: RustMediaPayload) => {
         const now = performance.now();
+        // When Cymic's built-in Web Playback SDK owns playback, defer SMTC frames so WebView2's
+        // own MediaSession or stale Spotify Desktop SMTC never fights the SDK's native stream state.
+        if (
+          sdkActiveRef.current &&
+          (mediaRef.current.isPlaying ||
+            (payload.source_app || "Spotify") === "Spotify" ||
+            (payload.source_app || "").toLowerCase().includes("cymic") ||
+            (payload.source_app || "").toLowerCase().includes("webview"))
+        ) {
+          return;
+        }
         // If Spotify is still cold-booting and reports empty metadata, preserve cached last-session display
         if (!payload.title.trim()) {
           if (mediaRef.current.title && mediaRef.current.title !== "等待播放...") {
@@ -2159,21 +2280,59 @@ export function useMediaBridge(): MediaBridgeApi {
 
         if (trackChanged) {
           const prevMedia = mediaRef.current;
-          if (prevMedia.title && prevMedia.title !== "等待播放..." && prevMedia.title !== "Waiting...") {
+          if (
+            prevMedia.title &&
+            prevMedia.title !== "等待播放..." &&
+            prevMedia.title !== "Waiting..." &&
+            prevMedia.title !== "Waiting for playback..."
+          ) {
             prevTrackMetaRef.current = { title: prevMedia.title, artist: prevMedia.artist };
-            setHistory((h) => [
-              {
-                id: `${Date.now()}`,
-                title: prevMedia.title,
-                artist: prevMedia.artist,
-                album: prevMedia.album,
-                cover_url: prevMedia.coverUrl,
-                duration_sec: prevMedia.durationSec,
-              },
-              ...h
-                .filter((x) => !(x.title === prevMedia.title && x.artist === prevMedia.artist))
-                .slice(0, 14),
-            ]);
+            const prevUri =
+              prevMedia.trackUri || (prevMedia.trackId ? `spotify:track:${prevMedia.trackId}` : "");
+            const entry: QueueTrackItem = {
+              id: prevMedia.trackId || `local-${Date.now()}`,
+              uri: prevUri || undefined,
+              title: prevMedia.title,
+              artist: prevMedia.artist,
+              artist_id: prevMedia.artistId,
+              artists: prevMedia.artists,
+              album: prevMedia.album,
+              album_id: prevMedia.albumId,
+              cover_url: prevMedia.hdCoverUrl || prevMedia.coverUrl,
+              hd_cover_url: prevMedia.hdCoverUrl,
+              duration_sec: prevMedia.durationSec,
+              added_at: new Date().toISOString(),
+            };
+            setHistory((h) => {
+              const next = [
+                entry,
+                ...h.filter(
+                  (x) =>
+                    !(
+                      (prevUri && x.uri === prevUri) ||
+                      isSameTrackTitle(x.title, x.artist, prevMedia.title, prevMedia.artist)
+                    )
+                ),
+              ].slice(0, 30);
+              savePersistedHistory(next);
+              return next;
+            });
+            if (byokRef.current.connected) {
+              if (recentRefreshTimerRef.current !== null) {
+                window.clearTimeout(recentRefreshTimerRef.current);
+              }
+              recentRefreshTimerRef.current = window.setTimeout(() => {
+                recentRefreshTimerRef.current = null;
+                void invokeTauri<QueueTrackItem[]>("spotify_get_recently_played")
+                  .then((list) => {
+                    if (Array.isArray(list)) {
+                      rememberHdTracks(list);
+                      setRecentTracks(list);
+                    }
+                  })
+                  .catch(() => {});
+              }, 2600);
+            }
           }
           lastTrackChangedAtRef.current = Date.now();
           lastTrackKeyRef.current = trackKey;
@@ -2181,15 +2340,44 @@ export function useMediaBridge(): MediaBridgeApi {
           // 0ms immediate queue pop + 640px HD cover reuse on ANY track advance:
           // eliminates misaligned SMTC->HD pixel shift completely for queued tracks!
           const curQ = queueRef.current;
-          const matchedHeadIdx = curQ
-            .slice(0, 3)
-            .findIndex((item) =>
-              isSameTrackTitle(payload.title, payload.artist, item.title, item.artist)
+          const stagedDesktop = pendingReshuffledQueueRef.current;
+          let matchedQueueHd: string | undefined = undefined;
+          if (stagedDesktop && stagedDesktop.length > 0 && mediaRef.current.repeatMode !== "track") {
+            const matchesStagedHead = isSameTrackTitle(
+              payload.title,
+              payload.artist,
+              stagedDesktop[0].title,
+              stagedDesktop[0].artist
             );
-          const matchedQueueHd =
-            matchedHeadIdx >= 0 ? curQ[matchedHeadIdx]?.hd_cover_url || undefined : undefined;
-          if (matchedHeadIdx >= 0) {
-            setQueue(curQ.slice(matchedHeadIdx + 1));
+            if (!matchesStagedHead) {
+              pendingReshuffledQueueRef.current = null;
+              const batchUris = stagedDesktop
+                .map((it) => it.uri || (it.id ? `spotify:track:${it.id}` : ""))
+                .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+              if (batchUris.length > 0) {
+                managedShuffleRef.current = true;
+                modeGuardUntilRef.current = performance.now() + 2600;
+                setQueue(stagedDesktop.slice(1));
+                void invokeTauri("spotify_play_uris", { uris: batchUris })
+                  .then(() => scheduleQueueAutoRefresh([550, 1400]))
+                  .catch(() => {});
+              }
+            } else {
+              pendingReshuffledQueueRef.current = null;
+              matchedQueueHd = stagedDesktop[0].hd_cover_url || undefined;
+              setQueue(stagedDesktop.slice(1));
+            }
+          } else {
+            const matchedHeadIdx = curQ
+              .slice(0, 3)
+              .findIndex((item) =>
+                isSameTrackTitle(payload.title, payload.artist, item.title, item.artist)
+              );
+            matchedQueueHd =
+              matchedHeadIdx >= 0 ? curQ[matchedHeadIdx]?.hd_cover_url || undefined : undefined;
+            if (matchedHeadIdx >= 0) {
+              setQueue(curQ.slice(matchedHeadIdx + 1));
+            }
           }
 
           void fetchLyricsForTrack(
@@ -2234,7 +2422,12 @@ export function useMediaBridge(): MediaBridgeApi {
             extraSyncTimersRef.current = [350, 850, 1500, 2600].map((delay) =>
               window.setTimeout(() => void syncSpotifyExtra(), delay)
             );
-            scheduleQueueAutoRefresh([850, 2000]);
+            const jumpActive =
+              Boolean(queueJumpGuardRef.current) &&
+              performance.now() < (queueJumpGuardRef.current?.untilMs ?? 0);
+            if (!jumpActive) {
+              scheduleQueueAutoRefresh([850, 2000]);
+            }
           } else {
             // Non-Spotify media source (e.g. YouTube / YouTube Music / local player):
             // clear previous Spotify HD cover & track IDs immediately and skip Spotify API polls.
@@ -2357,6 +2550,79 @@ export function useMediaBridge(): MediaBridgeApi {
         void applyPayload(event.payload);
       });
 
+      // Seamless automatic handoff when user closes Spotify Desktop mid-playback while Built-in Player is enabled:
+      // Transfers/resumes the exact track & second onto Cymic's warm WebView2 player and re-syncs WASAPI spectrum!
+      unlistenDesktopClosed = await listen<{
+        position_sec: number;
+        title: string;
+        artist: string;
+      }>("app://smtc-spotify-closed", (event) => {
+        if (disposed) return;
+        if (!builtinEnabledRef.current || !byokRef.current.connected || sdkActiveRef.current) {
+          return;
+        }
+        const cur = mediaRef.current;
+        const posSec =
+          typeof event.payload?.position_sec === "number" && Number.isFinite(event.payload.position_sec)
+            ? Math.max(0, event.payload.position_sec)
+            : Math.max(0, cur.positionSec);
+        const fallbackPositionMs = Math.round(posSec * 1000);
+        const fallbackUris: string[] = [];
+        if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
+          fallbackUris.push(cur.trackUri);
+        } else if (cur.trackId) {
+          fallbackUris.push(`spotify:track:${cur.trackId}`);
+        }
+        for (const item of queueRef.current.slice(0, 20)) {
+          const u = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+          if (u && !u.startsWith("spotify:local:") && !fallbackUris.includes(u)) {
+            fallbackUris.push(u);
+          }
+        }
+
+        void sdkEngineRef.current?.activateElement();
+        playGuardRef.current = {
+          targetPlaying: true,
+          untilMs: performance.now() + 2400,
+        };
+        const resumeDirectOnBuiltin = () =>
+          invokeTauri("media_toggle_play", {
+            fallbackContextUri: cur.contextUri ?? null,
+            fallbackTrackUri: cur.trackUri ?? (cur.trackId ? `spotify:track:${cur.trackId}` : null),
+            fallbackUris: fallbackUris.length > 0 ? fallbackUris : null,
+            fallbackPositionMs,
+          });
+
+        const warmId = sdkDeviceIdRef.current;
+        const hasLiveCtx = Boolean(
+          cur.contextUri &&
+            (cur.contextUri.startsWith("spotify:playlist:") ||
+              cur.contextUri.startsWith("spotify:album:"))
+        );
+        const handoffPromise = warmId
+          ? invokeTauri("spotify_hot_switch_to_builtin", {
+              deviceId: warmId,
+              play: true,
+              fallbackContextUri: cur.contextUri ?? null,
+              fallbackUris,
+              fallbackPositionMs,
+              shuffle: cur.shuffle,
+              hasLiveContext: hasLiveCtx,
+            }).catch(() => resumeDirectOnBuiltin())
+          : resumeDirectOnBuiltin();
+
+        void handoffPromise
+          .then(() => {
+            if (!disposed) {
+              showToast(t("desktopClosedAutoBuiltinToast"));
+              scheduleQueueAutoRefresh([650, 1500]);
+            }
+          })
+          .catch(() => {
+            playGuardRef.current.untilMs = 0;
+          });
+      });
+
       unlistenSpectrum = await listen<RustSpectrumPayload>(
         "media://spectrum",
         (event) => {
@@ -2384,6 +2650,7 @@ export function useMediaBridge(): MediaBridgeApi {
       unlistenState?.();
       unlistenSpectrum?.();
       unlistenLocale?.();
+      unlistenDesktopClosed?.();
       for (const id of startupQueueTimers) {
         window.clearTimeout(id);
       }
@@ -2410,6 +2677,632 @@ export function useMediaBridge(): MediaBridgeApi {
     syncSpotifyExtra,
     refreshQueue,
     scheduleQueueAutoRefresh,
+  ]);
+
+  // Sync tray Built-in Player toggle to Rust AND execute seamless live hot-switches ON <-> OFF.
+  // Because the embedded Spotify Web Playback SDK singleton stays connected across toggles
+  // (never hitting Spotify SDK's `disconnect()` + `new Spotify.Player()` zombie-404 bug!),
+  // switching back from Desktop -> Built-in transfers instantaneously over the already-warm device!
+  useEffect(() => {
+    if (!isTauri) return;
+    const prevEnabled = prevBuiltinEnabledRef.current;
+    prevBuiltinEnabledRef.current = builtinPlayerEnabled;
+    const isUserHotSwitch = prevEnabled !== builtinPlayerEnabled;
+
+    void invokeTauri("spotify_set_builtin_player", {
+      enabled: builtinPlayerEnabled,
+      deviceId: builtinPlayerEnabled ? sdkDeviceIdRef.current : null,
+    }).catch(() => {});
+
+    if (!isUserHotSwitch || !byokStatus.connected) return;
+
+    const buildHandoffPayload = () => {
+      const cur = mediaRef.current;
+      const uris: string[] = [];
+      if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
+        uris.push(cur.trackUri);
+      } else if (cur.trackId) {
+        uris.push(`spotify:track:${cur.trackId}`);
+      }
+      const sourceQ =
+        pendingReshuffledQueueRef.current && pendingReshuffledQueueRef.current.length > 0
+          ? pendingReshuffledQueueRef.current
+          : queueRef.current;
+      for (const item of sourceQ.slice(0, 40)) {
+        const u = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+        if (u && !u.startsWith("spotify:local:") && !uris.includes(u)) {
+          uris.push(u);
+        }
+      }
+      const hasStaged = Boolean(
+        pendingReshuffledQueueRef.current && pendingReshuffledQueueRef.current.length > 0
+      );
+      const hasLiveContext =
+        !hasStaged &&
+        (sdkActiveRef.current
+          ? Boolean(
+              sdkLiveContextRef.current &&
+                (sdkLiveContextRef.current.startsWith("spotify:playlist:") ||
+                  sdkLiveContextRef.current.startsWith("spotify:album:"))
+            )
+          : Boolean(
+              cur.contextUri &&
+                (cur.contextUri.startsWith("spotify:playlist:") ||
+                  cur.contextUri.startsWith("spotify:album:"))
+            ));
+      return {
+        fallbackContextUri: cur.contextUri ?? null,
+        fallbackUris: uris,
+        fallbackPositionMs: Math.max(0, Math.round(cur.positionSec * 1000)),
+        shuffle: cur.shuffle,
+        hasLiveContext,
+      };
+    };
+
+    const seq = ++hotSwitchSeqRef.current;
+    if (!builtinPlayerEnabled) {
+      pendingHotTransferToBuiltinRef.current = null;
+      if (sdkActiveRef.current && mediaRef.current.isPlaying) {
+        const handoff = buildHandoffPayload();
+        pendingReshuffledQueueRef.current = null;
+        showToast(t("switchingToDesktopToast"));
+        void invokeTauri<string>("spotify_hot_switch_to_desktop", {
+          play: true,
+          excludeDeviceId: sdkDeviceIdRef.current,
+          ...handoff,
+        })
+          .then(() => {
+            if (hotSwitchSeqRef.current !== seq) return;
+            sdkActiveRef.current = false;
+            void invokeTauri("media_set_builtin_playing", { playing: false }).catch(() => {});
+            showToast(t("switchedToDesktopToast"));
+            scheduleQueueAutoRefresh([650, 1500]);
+          })
+          .catch((e) => {
+            if (hotSwitchSeqRef.current !== seq) return;
+            showToast(localizeRuntimeMessage(String(e)));
+          });
+      }
+      return;
+    }
+
+    // Hot-switch Desktop -> Built-in while actively playing
+    if (mediaRef.current.isPlaying) {
+      showToast(t("switchingToBuiltinToast"));
+      const warmId = sdkDeviceIdRef.current;
+      if (warmId && sdkEngineRef.current) {
+        const handoff = buildHandoffPayload();
+        pendingHotTransferToBuiltinRef.current = null;
+        pendingReshuffledQueueRef.current = null;
+        void sdkEngineRef.current.activateElement();
+        void invokeTauri("spotify_hot_switch_to_builtin", {
+          deviceId: warmId,
+          play: true,
+          ...handoff,
+        })
+          .then(() => {
+            if (hotSwitchSeqRef.current !== seq) return;
+            showToast(t("switchedToBuiltinToast"));
+            scheduleQueueAutoRefresh([650, 1500]);
+          })
+          .catch((e) => {
+            if (hotSwitchSeqRef.current !== seq) return;
+            showToast(localizeRuntimeMessage(String(e)));
+          });
+      } else {
+        // SDK is still connecting on cold boot: `onReady` will complete the hot-switch
+        pendingHotTransferToBuiltinRef.current = { play: true };
+      }
+    }
+  }, [
+    isTauri,
+    byokStatus.connected,
+    builtinPlayerEnabled,
+    invokeTauri,
+    showToast,
+    scheduleQueueAutoRefresh,
+  ]);
+
+  // Persistent singleton Spotify Web Playback SDK engine (lives for the entire BYOK session;
+  // NEVER torn down & re-instantiated when toggling Built-in ON <-> OFF so `"Cymic"` stays
+  // registered and immune to Spotify Web Playback SDK's reconnect zombie-404 bug!).
+  useEffect(() => {
+    if (!isTauri) return;
+    if (!byokStatus.connected) {
+      pendingHotTransferToBuiltinRef.current = null;
+      sdkEngineRef.current?.disconnect();
+      sdkEngineRef.current = null;
+      sdkDeviceIdRef.current = null;
+      sdkActiveRef.current = false;
+      void invokeTauri("media_set_builtin_playing", { playing: false }).catch(() => {});
+      return;
+    }
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    let retryCount = 0;
+
+    const applySdkSnapshot = (snap: SpotifyWebPlayerSnapshot | null) => {
+      if (cancelled) return;
+      if (!snap) {
+        if (sdkActiveRef.current) {
+          sdkActiveRef.current = false;
+          sdkLiveContextRef.current = null;
+          void invokeTauri("media_set_builtin_playing", { playing: false }).catch(() => {});
+        }
+        return;
+      }
+
+      const nowTs = performance.now();
+      sdkActiveRef.current = true;
+      sdkLiveContextRef.current = snap.contextUri ?? null;
+      hasLiveSessionRef.current = true;
+      // Never clear `managedShuffleRef` during an active mode-guard window (e.g. while
+      // `play_uris_at_position` clears native shuffle right before `PUT /play { uris }` lands!)
+      if (snap.contextUri && nowTs >= modeGuardUntilRef.current) {
+        managedShuffleRef.current = false;
+      }
+      void invokeTauri("media_set_builtin_playing", { playing: snap.isPlaying }).catch(() => {});
+
+      // Respect optimistic skip guard so stale pre-skip frames never flicker back
+      if (nowTs < skipGuardRef.current.untilMs && snap.title) {
+        const { oldTitle, targetTitle } = skipGuardRef.current;
+        if (targetTitle) {
+          if (snap.title !== targetTitle) return;
+          skipGuardRef.current.untilMs = 0;
+        } else if (snap.title === oldTitle) {
+          return;
+        } else {
+          skipGuardRef.current.untilMs = 0;
+        }
+      } else if (snap.title && snap.title !== skipGuardRef.current.oldTitle) {
+        skipGuardRef.current.untilMs = 0;
+      }
+
+      const trackKey = `${snap.title}|${snap.artist}`;
+      const trackChanged = Boolean(snap.title) && trackKey !== lastTrackKeyRef.current;
+
+      if (snap.artists.length > 0) {
+        lruSet(
+          fullArtistCacheRef.current,
+          trackKey,
+          { artist: snap.artist, artists: snap.artists },
+          240
+        );
+      }
+
+      const hdCover = snap.hdCoverUrl || hdCoverCacheRef.current.get(trackKey) || "";
+      // Prefer the tiny 64x64 thumbnail (~2KB, often already cached from Queue!) for instant palette
+      // extraction instead of waiting for a 640x640 HD JPEG just to downsample it to 64x64!
+      const paletteSrc = snap.thumbCoverUrl || hdCover;
+      const cachedPalette =
+        paletteCacheRef.current.get(trackKey) ||
+        (paletteSrc ? paletteCacheRef.current.get(paletteSrc) : undefined);
+
+      if (hdCover) {
+        hdCoverCacheRef.current.set(trackKey, hdCover);
+        schedulePersistHdCovers(hdCoverCacheRef.current);
+      }
+      if (paletteSrc && paletteSrc !== lastPaletteSrcRef.current) {
+        lastPaletteSrcRef.current = paletteSrc;
+        lastCoverRef.current = hdCover || paletteSrc;
+        if (!cachedPalette) {
+          void extractPaletteFromImage(paletteSrc).then((extracted) => {
+            if (!extracted || cancelled) return;
+            lruSet(paletteCacheRef.current, trackKey, extracted, 160);
+            lruSet(paletteCacheRef.current, paletteSrc, extracted, 160);
+            if (lastPaletteSrcRef.current !== paletteSrc) return;
+            setMedia((prev) => ({
+              ...prev,
+              palette: extracted.palette,
+              spectrumGradient: extracted.spectrumGradient,
+              coverCorners: extracted.coverCorners,
+              coverFitScale: extracted.coverFitScale,
+            }));
+          });
+        }
+      }
+
+      if (trackChanged) {
+        const prevMedia = mediaRef.current;
+        if (
+          prevMedia.title &&
+          prevMedia.title !== "等待播放..." &&
+          prevMedia.title !== "Waiting..." &&
+          prevMedia.title !== "Waiting for playback..."
+        ) {
+          prevTrackMetaRef.current = { title: prevMedia.title, artist: prevMedia.artist };
+          const prevUri =
+            prevMedia.trackUri || (prevMedia.trackId ? `spotify:track:${prevMedia.trackId}` : "");
+          const entry: QueueTrackItem = {
+            id: prevMedia.trackId || `local-${Date.now()}`,
+            uri: prevUri || undefined,
+            title: prevMedia.title,
+            artist: prevMedia.artist,
+            artist_id: prevMedia.artistId,
+            artists: prevMedia.artists,
+            album: prevMedia.album,
+            album_id: prevMedia.albumId,
+            cover_url: prevMedia.hdCoverUrl || prevMedia.coverUrl,
+            hd_cover_url: prevMedia.hdCoverUrl,
+            duration_sec: prevMedia.durationSec,
+            added_at: new Date().toISOString(),
+          };
+          setHistory((h) => {
+            const next = [
+              entry,
+              ...h.filter(
+                (x) =>
+                  !(
+                    (prevUri && x.uri === prevUri) ||
+                    isSameTrackTitle(x.title, x.artist, prevMedia.title, prevMedia.artist)
+                  )
+              ),
+            ].slice(0, 30);
+            savePersistedHistory(next);
+            return next;
+          });
+          if (byokRef.current.connected) {
+            if (recentRefreshTimerRef.current !== null) {
+              window.clearTimeout(recentRefreshTimerRef.current);
+            }
+            recentRefreshTimerRef.current = window.setTimeout(() => {
+              recentRefreshTimerRef.current = null;
+              void invokeTauri<QueueTrackItem[]>("spotify_get_recently_played")
+                .then((list) => {
+                  if (Array.isArray(list)) {
+                    rememberHdTracks(list);
+                    setRecentTracks(list);
+                  }
+                })
+                .catch(() => {});
+            }, 2600);
+          }
+        }
+        lastTrackChangedAtRef.current = Date.now();
+        lastTrackKeyRef.current = trackKey;
+        if (!snap.shuffle && snap.trackUri) {
+          seqPlayedUrisRef.current.add(snap.trackUri);
+        }
+
+        const curQ = queueRef.current;
+        // If user had a zero-stutter staged reshuffled queue and the previous track ended naturally
+        // onto Spotify's old next track, seamlessly pivot to the staged reshuffled batch now!
+        const staged = pendingReshuffledQueueRef.current;
+        if (staged && staged.length > 0 && mediaRef.current.repeatMode !== "track") {
+          const matchesStagedHead = isSameTrackTitle(
+            snap.title,
+            snap.artist,
+            staged[0].title,
+            staged[0].artist
+          );
+          if (!matchesStagedHead) {
+            pendingReshuffledQueueRef.current = null;
+            const batchUris = staged
+              .map((it) => it.uri || (it.id ? `spotify:track:${it.id}` : ""))
+              .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+            if (batchUris.length > 0) {
+              managedShuffleRef.current = true;
+              modeGuardUntilRef.current = performance.now() + 2600;
+              setQueue(staged.slice(1));
+              void invokeTauri("spotify_play_uris", { uris: batchUris })
+                .then(() => scheduleQueueAutoRefresh([550, 1400]))
+                .catch(() => {});
+            }
+          } else {
+            pendingReshuffledQueueRef.current = null;
+            setQueue(staged.slice(1));
+          }
+        } else {
+          const matchedHeadIdx = curQ
+            .slice(0, 3)
+            .findIndex((item) =>
+              isSameTrackTitle(snap.title, snap.artist, item.title, item.artist)
+            );
+          if (matchedHeadIdx >= 0) {
+            setQueue(curQ.slice(matchedHeadIdx + 1));
+          }
+        }
+
+        void fetchLyricsForTrack(snap.title, snap.artist, snap.album, snap.durationSec);
+        const jumpActive =
+          Boolean(queueJumpGuardRef.current) &&
+          performance.now() < (queueJumpGuardRef.current?.untilMs ?? 0);
+        if (!jumpActive) {
+          scheduleQueueAutoRefresh([420, 1300]);
+        }
+        window.setTimeout(() => {
+          if (!cancelled) void syncSpotifyExtra();
+        }, 280);
+      }
+
+      let effectivePlaying = snap.isPlaying;
+      if (nowTs < playGuardRef.current.untilMs) {
+        if (snap.isPlaying === playGuardRef.current.targetPlaying) {
+          playGuardRef.current.untilMs = 0;
+        } else {
+          effectivePlaying = playGuardRef.current.targetPlaying;
+        }
+      }
+
+      let effectivePos = snap.positionSec;
+      let acceptClockAnchor = true;
+      if (!trackChanged && nowTs < seekGuardRef.current.untilMs) {
+        if (Math.abs(snap.positionSec - seekGuardRef.current.targetSec) <= 3.0) {
+          seekGuardRef.current.untilMs = 0;
+        } else {
+          acceptClockAnchor = false;
+          const anchor = clockAnchorRef.current;
+          const elapsed = anchor.isPlaying ? (nowTs - anchor.capturedAtMs) / 1000 : 0;
+          effectivePos = Math.min(
+            Math.max(1, snap.durationSec || 1),
+            Math.max(0, anchor.posSec + elapsed)
+          );
+        }
+      } else if (trackChanged) {
+        seekGuardRef.current.untilMs = 0;
+      }
+
+      if (acceptClockAnchor) {
+        clockAnchorRef.current = {
+          posSec: effectivePos,
+          capturedAtMs: nowTs,
+          isPlaying: effectivePlaying,
+        };
+      }
+
+      const volumeGuarded = nowTs < volumeGuardUntilRef.current;
+      const volState = sdkEngineRef.current?.getVolumeState() ?? {
+        volume: loadBuiltinVolume(),
+        muted: false,
+      };
+
+      setMedia((prev) => ({
+        ...prev,
+        title: snap.title,
+        artist: snap.artist,
+        artists: snap.artists.length > 0 ? snap.artists : prev.artists,
+        artistId: snap.artistId || (trackChanged ? undefined : prev.artistId),
+        album: snap.album || prev.album,
+        albumId: snap.albumId || (trackChanged ? undefined : prev.albumId),
+        albumUri: snap.albumUri || (trackChanged ? undefined : prev.albumUri),
+        trackId: snap.trackId || (trackChanged ? undefined : prev.trackId),
+        trackUri: snap.trackUri || (trackChanged ? undefined : prev.trackUri),
+        contextUri: snap.contextUri || prev.contextUri,
+        coverUrl: hdCover || prev.coverUrl,
+        hdCoverUrl: hdCover || (trackChanged ? undefined : prev.hdCoverUrl),
+        palette: cachedPalette ? cachedPalette.palette : prev.palette,
+        spectrumGradient: cachedPalette ? cachedPalette.spectrumGradient : prev.spectrumGradient,
+        coverCorners: cachedPalette ? cachedPalette.coverCorners : prev.coverCorners,
+        coverFitScale: cachedPalette ? cachedPalette.coverFitScale : prev.coverFitScale,
+        isPlaying: effectivePlaying,
+        positionSec: effectivePos,
+        durationSec: Math.max(1, snap.durationSec),
+        volume: volumeGuarded ? prev.volume : volState.volume,
+        muted: volumeGuarded ? prev.muted : volState.muted,
+        // User's persistent Shuffle & Repeat toggles in Cymic are authoritative (matching Desktop
+        // mode's `applyPayload`), so Spotify's internal `set_shuffle(false)` workaround for `uris`
+        // queue jumps can NEVER extinguish the user's Shuffle button!
+        shuffle: prev.shuffle,
+        repeatMode: prev.repeatMode,
+        sourceApp: "Spotify",
+        activeDeviceType: "Computer",
+      }));
+    };
+
+    const engine = new SpotifyWebPlayerEngine({
+      getAccessToken: async () => {
+        try {
+          return await invokeTauri<string>("spotify_get_access_token");
+        } catch {
+          return null;
+        }
+      },
+      onReady: (deviceId) => {
+        if (cancelled) return;
+        sdkDeviceIdRef.current = deviceId;
+        void invokeTauri("spotify_set_builtin_player", {
+          enabled: builtinEnabledRef.current,
+          deviceId: builtinEnabledRef.current ? deviceId : null,
+        }).catch(() => {});
+        // Reflect Cymic's saved independent volume when idle before first playback
+        if (!hasLiveSessionRef.current && builtinEnabledRef.current) {
+          const v = engine.getVolumeState();
+          setMedia((prev) => ({ ...prev, volume: v.volume, muted: v.muted }));
+        }
+        // Complete seamless Desktop -> Built-in hot-switch once the embedded Connect device comes online
+        const pendingHot = pendingHotTransferToBuiltinRef.current;
+        if (pendingHot && builtinEnabledRef.current) {
+          pendingHotTransferToBuiltinRef.current = null;
+          void engine.activateElement();
+          const cur = mediaRef.current;
+          const fallbackUris: string[] = [];
+          if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
+            fallbackUris.push(cur.trackUri);
+          } else if (cur.trackId) {
+            fallbackUris.push(`spotify:track:${cur.trackId}`);
+          }
+          for (const item of queueRef.current.slice(0, 40)) {
+            const u = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+            if (u && !u.startsWith("spotify:local:") && !fallbackUris.includes(u)) {
+              fallbackUris.push(u);
+            }
+          }
+          const hasLiveCtx = Boolean(
+            cur.contextUri &&
+              (cur.contextUri.startsWith("spotify:playlist:") ||
+                cur.contextUri.startsWith("spotify:album:"))
+          );
+          void invokeTauri("spotify_hot_switch_to_builtin", {
+            deviceId,
+            play: pendingHot.play,
+            fallbackContextUri: cur.contextUri ?? null,
+            fallbackUris,
+            fallbackPositionMs: Math.max(0, Math.round(cur.positionSec * 1000)),
+            shuffle: cur.shuffle,
+            hasLiveContext: hasLiveCtx,
+          })
+            .then(() => {
+              if (!cancelled) {
+                showToast(t("switchedToBuiltinToast"));
+                scheduleQueueAutoRefresh([650, 1500]);
+              }
+            })
+            .catch((e) => {
+              if (!cancelled) showToast(localizeRuntimeMessage(String(e)));
+            });
+        }
+      },
+      onNotReady: () => {
+        if (cancelled) return;
+        sdkDeviceIdRef.current = null;
+        sdkActiveRef.current = false;
+        void invokeTauri("spotify_set_builtin_player", {
+          enabled: builtinEnabledRef.current,
+          deviceId: null,
+        }).catch(() => {});
+        void invokeTauri("media_set_builtin_playing", { playing: false }).catch(() => {});
+      },
+      onStateChange: applySdkSnapshot,
+      onNeedsReauth: () => {
+        if (cancelled) return;
+        sdkDeviceIdRef.current = null;
+        sdkActiveRef.current = false;
+        void invokeTauri("spotify_set_builtin_player", {
+          enabled: builtinEnabledRef.current,
+          deviceId: null,
+        }).catch(() => {});
+        if (!sdkNeedsReauthShownRef.current) {
+          sdkNeedsReauthShownRef.current = true;
+          showToast(t("builtinNeedsReauthToast"));
+        }
+      },
+      onUnsupported: (reason) => {
+        if (cancelled) return;
+        sdkDeviceIdRef.current = null;
+        sdkActiveRef.current = false;
+        void invokeTauri("spotify_set_builtin_player", {
+          enabled: builtinEnabledRef.current,
+          deviceId: null,
+        }).catch(() => {});
+        // Retry up to 3 times on transient cold-boot SDK script / Connect / ready-timeout hiccups
+        if (
+          retryCount < 3 &&
+          (reason === "sdk_load_failed" ||
+            reason === "connect_failed" ||
+            reason === "connect_exception" ||
+            reason === "ready_timeout")
+        ) {
+          retryCount += 1;
+          const backoffMs = 2000 + (retryCount - 1) * 1200;
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            if (!cancelled && builtinEnabledRef.current) {
+              void engine.start();
+            }
+          }, backoffMs);
+        }
+      },
+    });
+
+    sdkEngineRef.current = engine;
+    void engine.start();
+
+    // One-time-per-session cold-start silent-audio self-healing watchdog:
+    // Occasionally Edge WebView2's Widevine EME audio renderer stalls on the very first cold-boot
+    // track (SDK progress advances while audio output & WASAPI spectrum stay dead silent until
+    // the next track). Automatically detects >=2.2s of advancing silent playback on an unmuted
+    // Built-in session and recovers via soft seek-flush (Attempt 1) or 160ms pause/resume (Attempt 2),
+    // then disarms permanently the moment real audio energy (> 0.008) is confirmed!
+    let coldAudioVerified = false;
+    let silentStartMs = 0;
+    let silentStartPosSec = 0;
+    let silentTrackKey = "";
+    let silentRecoveryAttempts = 0;
+    let silentRecovering = false;
+    const silentWatchdogId = window.setInterval(() => {
+      if (cancelled || coldAudioVerified || silentRecovering) return;
+      if (!sdkActiveRef.current || !builtinEnabledRef.current) {
+        silentStartMs = 0;
+        return;
+      }
+      const cur = mediaRef.current;
+      if (!cur.isPlaying || cur.muted || cur.volume <= 0.05) {
+        silentStartMs = 0;
+        return;
+      }
+      if (spectrumRef.current.overallEnergy > 0.008) {
+        coldAudioVerified = true;
+        window.clearInterval(silentWatchdogId);
+        return;
+      }
+      const now = performance.now();
+      const anchor = clockAnchorRef.current;
+      const livePosSec =
+        anchor.isPlaying && anchor.capturedAtMs > 0
+          ? anchor.posSec + Math.max(0, (now - anchor.capturedAtMs) / 1000)
+          : cur.positionSec;
+      const trackKey = cur.trackUri || cur.trackId || cur.title;
+      if (!silentStartMs || trackKey !== silentTrackKey) {
+        silentStartMs = now;
+        silentStartPosSec = livePosSec;
+        silentTrackKey = trackKey;
+        return;
+      }
+      const elapsedMs = now - silentStartMs;
+      const posAdvancedSec = livePosSec - silentStartPosSec;
+      if (elapsedMs >= 2200 && posAdvancedSec >= 1.2) {
+        if (silentRecoveryAttempts >= 2) {
+          // Stop retrying after 2 attempts (e.g. user's Windows OS mixer is muted)
+          coldAudioVerified = true;
+          window.clearInterval(silentWatchdogId);
+          return;
+        }
+        const hardReset = silentRecoveryAttempts >= 1;
+        silentRecoveryAttempts += 1;
+        silentRecovering = true;
+        silentStartMs = 0;
+        if (hardReset) {
+          // Prevent UI Play/Pause button from flickering during 160ms EME pipeline reset
+          playGuardRef.current = {
+            targetPlaying: true,
+            untilMs: performance.now() + 950,
+          };
+        }
+        void engine.nudgeAudioOutput(hardReset).finally(() => {
+          silentRecovering = false;
+        });
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(silentWatchdogId);
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      engine.disconnect();
+      if (sdkEngineRef.current === engine) {
+        sdkEngineRef.current = null;
+      }
+      sdkDeviceIdRef.current = null;
+      sdkActiveRef.current = false;
+      void invokeTauri("spotify_set_builtin_player", {
+        enabled: builtinEnabledRef.current,
+        deviceId: null,
+      }).catch(() => {});
+      void invokeTauri("media_set_builtin_playing", { playing: false }).catch(() => {});
+    };
+  }, [
+    isTauri,
+    byokStatus.connected,
+    byokSessionSeq,
+    invokeTauri,
+    fetchLyricsForTrack,
+    syncSpotifyExtra,
+    scheduleQueueAutoRefresh,
+    showToast,
   ]);
 
   // Persist last playback snapshot across restarts ONLY on meaningful state changes
@@ -2542,10 +3435,39 @@ export function useMediaBridge(): MediaBridgeApi {
       !isTauri ||
       !byokStatus.connected ||
       !media.isPlaying ||
+      media.repeatMode === "track" ||
+      media.durationSec <= 15
+    ) {
+      return;
+    }
+    // Zero-stutter staged reshuffle commit right at the fade-out tail (~0.55s before track end)
+    const pendingReshuffled = pendingReshuffledQueueRef.current;
+    if (
+      pendingReshuffled &&
+      pendingReshuffled.length > 0 &&
+      media.positionSec >= media.durationSec - 0.55
+    ) {
+      const stagedKey = `staged|${media.trackUri || media.title}|${Math.floor(media.durationSec)}`;
+      if (lastAutoAdvanceKeyRef.current !== stagedKey) {
+        lastAutoAdvanceKeyRef.current = stagedKey;
+        pendingReshuffledQueueRef.current = null;
+        const batchUris = pendingReshuffled
+          .map((it) => it.uri || (it.id ? `spotify:track:${it.id}` : ""))
+          .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+        if (batchUris.length > 0) {
+          managedShuffleRef.current = true;
+          modeGuardUntilRef.current = performance.now() + 2600;
+          setQueue(pendingReshuffled.slice(1));
+          void invokeTauri("spotify_play_uris", { uris: batchUris })
+            .then(() => scheduleQueueAutoRefresh([550, 1400]))
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+    if (
       queue.length > 0 ||
       queueLoading ||
-      media.repeatMode === "track" ||
-      media.durationSec <= 15 ||
       media.positionSec < media.durationSec - 1.6
     ) {
       return;
@@ -2618,8 +3540,41 @@ export function useMediaBridge(): MediaBridgeApi {
 
   const togglePlay = useCallback(() => {
     const cur = mediaRef.current;
+
+    // 0ms direct built-in Web Playback SDK toggle (zero Web API quota, zero Desktop wake!)
+    if (isTauri && sdkActiveRef.current && sdkEngineRef.current) {
+      const nextPlaying = !cur.isPlaying;
+      playGuardRef.current = {
+        targetPlaying: nextPlaying,
+        untilMs: performance.now() + 800,
+      };
+      clockAnchorRef.current = {
+        posSec: cur.positionSec,
+        capturedAtMs: performance.now(),
+        isPlaying: nextPlaying,
+      };
+      void invokeTauri("media_set_builtin_playing", { playing: nextPlaying }).catch(() => {});
+      setMedia((prev) => ({ ...prev, isPlaying: nextPlaying }));
+      void sdkEngineRef.current
+        .togglePlay()
+        .then(() => {
+          if (nextPlaying && byokRef.current.connected) {
+            scheduleQueueAutoRefresh([550, 1500]);
+          }
+        })
+        .catch((e) => {
+          playGuardRef.current.untilMs = 0;
+          showToast(String(e));
+        });
+      return;
+    }
+
     const isColdSession = isTauri && !hasLiveSessionRef.current;
     if (isColdSession) {
+      if (builtinEnabledRef.current) {
+        sdkEngineRef.current?.kickConnectIfDisconnected();
+      }
+      void sdkEngineRef.current?.activateElement();
       const fallbackUris: string[] = [];
       if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
         fallbackUris.push(cur.trackUri);
@@ -2634,8 +3589,9 @@ export function useMediaBridge(): MediaBridgeApi {
       }
       const fallbackPositionMs = Math.max(0, Math.round(cur.positionSec * 1000));
 
+      const usingBuiltin = builtinEnabledRef.current;
       const hintTimer = window.setTimeout(() => {
-        showToast(t("wakingSpotifyToast"));
+        showToast(usingBuiltin ? t("wakingBuiltinToast") : t("wakingSpotifyToast"));
       }, 420);
 
       void invokeTauri("media_toggle_play", {
@@ -2643,6 +3599,7 @@ export function useMediaBridge(): MediaBridgeApi {
         fallbackTrackUri: cur.trackUri ?? (cur.trackId ? `spotify:track:${cur.trackId}` : null),
         fallbackUris: fallbackUris.length > 0 ? fallbackUris : null,
         fallbackPositionMs,
+        fallbackShuffle: cur.shuffle,
       })
         .then(() => {
           window.clearTimeout(hintTimer);
@@ -2669,9 +3626,29 @@ export function useMediaBridge(): MediaBridgeApi {
       isPlaying: nextPlaying,
     };
     if (isTauri) {
+      const resumeUris: string[] = [];
+      if (nextPlaying) {
+        void sdkEngineRef.current?.activateElement();
+        if (cur.trackUri && !cur.trackUri.startsWith("spotify:local:")) {
+          resumeUris.push(cur.trackUri);
+        } else if (cur.trackId) {
+          resumeUris.push(`spotify:track:${cur.trackId}`);
+        }
+        for (const item of queueRef.current.slice(0, 20)) {
+          const u = item.uri || (item.id ? `spotify:track:${item.id}` : "");
+          if (u && !u.startsWith("spotify:local:") && !resumeUris.includes(u)) {
+            resumeUris.push(u);
+          }
+        }
+      }
       void invokeTauri("media_toggle_play", {
-        fallbackUris: null,
-        fallbackPositionMs: null,
+        fallbackContextUri: nextPlaying ? cur.contextUri ?? null : null,
+        fallbackTrackUri: nextPlaying
+          ? cur.trackUri ?? (cur.trackId ? `spotify:track:${cur.trackId}` : null)
+          : null,
+        fallbackUris: resumeUris.length > 0 ? resumeUris : null,
+        fallbackPositionMs: nextPlaying ? Math.max(0, Math.round(cur.positionSec * 1000)) : null,
+        fallbackShuffle: cur.shuffle,
       })
         .then(() => {
           if (nextPlaying && byokRef.current.connected) {
@@ -2688,8 +3665,97 @@ export function useMediaBridge(): MediaBridgeApi {
 
   const nextTrack = useCallback(() => {
     if (isTauri) {
+      // Zero-stutter staged reshuffle: clicking Next seamlessly launches the freshly shuffled batch!
+      const staged = pendingReshuffledQueueRef.current;
+      if (staged && staged.length > 0) {
+        pendingReshuffledQueueRef.current = null;
+        const target = staged[0];
+        const batchUris = staged
+          .map((it) => it.uri || (it.id ? `spotify:track:${it.id}` : ""))
+          .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+        if (batchUris.length > 0) {
+          void sdkEngineRef.current?.activateElement();
+          skipGuardRef.current = {
+            oldTitle: mediaRef.current.title,
+            targetTitle: target.title,
+            untilMs: performance.now() + 1600,
+          };
+          managedShuffleRef.current = true;
+          modeGuardUntilRef.current = performance.now() + 2600;
+          setQueue(staged.slice(1));
+          clockAnchorRef.current = {
+            posSec: 0,
+            capturedAtMs: performance.now(),
+            isPlaying: true,
+          };
+          setMedia((prev) => ({
+            ...prev,
+            title: target.title,
+            artist: target.artist,
+            album: target.album,
+            coverUrl: target.cover_url || prev.coverUrl,
+            hdCoverUrl: target.hd_cover_url || undefined,
+            positionSec: 0,
+            durationSec: Math.max(1, target.duration_sec || prev.durationSec),
+            isPlaying: true,
+          }));
+          void invokeTauri("spotify_play_uris", { uris: batchUris })
+            .then(() => scheduleQueueAutoRefresh([550, 1400]))
+            .catch((e) => {
+              skipGuardRef.current.untilMs = 0;
+              showToast(String(e));
+              void refreshQueue(true);
+            });
+          return;
+        }
+      }
+
       // 0ms optimistic switch using head of prefetched queue for silky immediate feel
       const nextQueued = queueRef.current[0];
+      // Prevent managed 75-track sequential `uris` batches (Liked Songs / newest-first playlists)
+      // from wrapping back to track #0 when Repeat=context is active: seamlessly load tracks #76..#150!
+      const curMedia = mediaRef.current;
+      const inManagedUrisBatch = sdkActiveRef.current
+        ? !sdkLiveContextRef.current
+        : !curMedia.contextUri || curMedia.contextUri === "spotify:collection:tracks";
+      const isManagedSeqWrap =
+        byokRef.current.connected &&
+        !curMedia.shuffle &&
+        curMedia.repeatMode !== "track" &&
+        inManagedUrisBatch &&
+        (queueRef.current.length <= 1 ||
+          (typeof nextQueued?.uri === "string" && seqPlayedUrisRef.current.has(nextQueued.uri)));
+
+      if (isManagedSeqWrap) {
+        if (curMedia.trackUri) {
+          seqPlayedUrisRef.current.add(curMedia.trackUri);
+        }
+        void invokeTauri<boolean>("spotify_replenish_queue", {
+          currentTrackUri: curMedia.trackUri ?? null,
+          artistId: curMedia.artistId ?? null,
+          shuffle: false,
+          advanceNow: true,
+          direction: "next",
+        })
+          .then((advanced) => {
+            if (advanced) {
+              scheduleQueueAutoRefresh([550, 1400]);
+            } else if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
+            } else {
+              void invokeTauri("media_next").catch((e) => showToast(String(e)));
+            }
+          })
+          .catch(() => {
+            if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
+            } else {
+              void invokeTauri("media_next").catch((e) => showToast(String(e)));
+            }
+          });
+        return;
+      }
+
       if (nextQueued) {
         skipGuardRef.current = {
           oldTitle: mediaRef.current.title,
@@ -2713,7 +3779,11 @@ export function useMediaBridge(): MediaBridgeApi {
           isPlaying: true,
         }));
         scheduleQueueAutoRefresh([520]);
-        void invokeTauri("media_next").catch((e) => showToast(String(e)));
+        if (sdkActiveRef.current && sdkEngineRef.current) {
+          void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
+        } else {
+          void invokeTauri("media_next").catch((e) => showToast(String(e)));
+        }
         return;
       }
 
@@ -2733,17 +3803,27 @@ export function useMediaBridge(): MediaBridgeApi {
           .then((advanced) => {
             if (advanced) {
               scheduleQueueAutoRefresh([600, 1400]);
+            } else if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
             } else {
               void invokeTauri("media_next").catch((e) => showToast(String(e)));
             }
           })
           .catch(() => {
-            void invokeTauri("media_next").catch((e) => showToast(String(e)));
+            if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
+            } else {
+              void invokeTauri("media_next").catch((e) => showToast(String(e)));
+            }
           });
         return;
       }
 
-      void invokeTauri("media_next").catch((e) => showToast(String(e)));
+      if (sdkActiveRef.current && sdkEngineRef.current) {
+        void sdkEngineRef.current.nextTrack().catch((e) => showToast(String(e)));
+      } else {
+        void invokeTauri("media_next").catch((e) => showToast(String(e)));
+      }
       return;
     }
     selectDemoTrack(trackIndexRef.current + 1);
@@ -2771,16 +3851,26 @@ export function useMediaBridge(): MediaBridgeApi {
           .then((moved) => {
             if (moved) {
               scheduleQueueAutoRefresh([600, 1400]);
+            } else if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.previousTrack().catch((e) => showToast(String(e)));
             } else {
               void invokeTauri("media_prev").catch((e) => showToast(String(e)));
             }
           })
           .catch(() => {
-            void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+            if (sdkActiveRef.current && sdkEngineRef.current) {
+              void sdkEngineRef.current.previousTrack().catch((e) => showToast(String(e)));
+            } else {
+              void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+            }
           });
         return;
       }
-      void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+      if (sdkActiveRef.current && sdkEngineRef.current) {
+        void sdkEngineRef.current.previousTrack().catch((e) => showToast(String(e)));
+      } else {
+        void invokeTauri("media_prev").catch((e) => showToast(String(e)));
+      }
       return;
     }
     if (mediaRef.current.positionSec > 5) {
@@ -2804,9 +3894,13 @@ export function useMediaBridge(): MediaBridgeApi {
         isPlaying: mediaRef.current.isPlaying,
       };
       if (isTauri) {
-        void invokeTauri("media_seek", { positionSec: clamped }).catch((e) =>
-          showToast(String(e))
-        );
+        if (sdkActiveRef.current && sdkEngineRef.current) {
+          void sdkEngineRef.current.seek(clamped).catch((e) => showToast(String(e)));
+        } else {
+          void invokeTauri("media_seek", { positionSec: clamped }).catch((e) =>
+            showToast(String(e))
+          );
+        }
       }
       setMedia((prev) => ({ ...prev, positionSec: clamped }));
     },
@@ -2838,6 +3932,16 @@ export function useMediaBridge(): MediaBridgeApi {
 
       if (!isTauri) return;
 
+      // Built-in player mode: directly control Cymic's independent playback volume (persisted locally)
+      if (
+        sdkEngineRef.current &&
+        (sdkActiveRef.current ||
+          (builtinEnabledRef.current && Boolean(sdkDeviceIdRef.current) && !hasLiveSessionRef.current))
+      ) {
+        void sdkEngineRef.current.setVolume(clamped);
+        return;
+      }
+
       volumePendingRef.current = clamped;
       const elapsed = now - lastVolumeSentAtRef.current;
       if (elapsed >= 45) {
@@ -2866,6 +3970,16 @@ export function useMediaBridge(): MediaBridgeApi {
     volumeGuardUntilRef.current = performance.now() + 600;
     setMedia((prev) => ({ ...prev, muted: nextMuted }));
     if (isTauri) {
+      if (
+        sdkEngineRef.current &&
+        (sdkActiveRef.current ||
+          (builtinEnabledRef.current && Boolean(sdkDeviceIdRef.current) && !hasLiveSessionRef.current))
+      ) {
+        void sdkEngineRef.current.setMuted(nextMuted).then((st) => {
+          setMedia((prev) => ({ ...prev, volume: st.volume, muted: st.muted }));
+        });
+        return;
+      }
       void invokeTauri<RustVolumeReply>("media_set_mute", { muted: nextMuted }).catch((e) =>
         showToast(String(e))
       );
@@ -2989,6 +4103,9 @@ export function useMediaBridge(): MediaBridgeApi {
   // Persistent Shuffle toggle: remembers user's preference permanently across restarts & playback states
   const toggleShuffle = useCallback(() => {
     const nextShuffle = !mediaRef.current.shuffle;
+    if (!nextShuffle) {
+      pendingReshuffledQueueRef.current = null;
+    }
     modeGuardUntilRef.current = performance.now() + 2600;
     managedShuffleRef.current = nextShuffle;
     savePlaybackModes(nextShuffle, mediaRef.current.repeatMode);
@@ -3010,12 +4127,18 @@ export function useMediaBridge(): MediaBridgeApi {
     }, 65);
   }, [isTauri, flushShuffleSync]);
 
-  // One-click Queue Reshuffle: forces Spotify to generate a fresh random queue without restarting
-  // the active track, while guarding optimistic shuffle=true state so the bottom dot never flickers.
-  const reshuffleQueue = useCallback(async (): Promise<boolean> => {
-    if (reshuffleInFlightRef.current) return false;
+  // One-click Queue Reshuffle with Staged Commit (0ms mid-song stutter across ALL modes):
+  // Only active while Shuffle is ON; fetches/generates the new shuffled queue in the background
+  // and holds it in a `commit` closure so the 3D corner-pivot die lands BEFORE the new list reveals.
+  const reshuffleQueue = useCallback(async (): Promise<ReshuffleRollHandle> => {
+    if (reshuffleInFlightRef.current) return { ok: false };
+    if (!mediaRef.current.shuffle) {
+      showToast(t("enableShuffleFirstToast"));
+      return { ok: false };
+    }
     if (!isTauri) {
-      setQueue((prev) => {
+      const nextList = (() => {
+        const prev = queueRef.current;
         if (prev.length < 2) return prev;
         const copy = [...prev];
         for (let i = copy.length - 1; i > 0; i--) {
@@ -3023,21 +4146,34 @@ export function useMediaBridge(): MediaBridgeApi {
           [copy[i], copy[j]] = [copy[j], copy[i]];
         }
         return copy;
-      });
-      setMedia((prev) => ({ ...prev, shuffle: true }));
-      return true;
+      })();
+      return {
+        ok: true,
+        commit: () => setQueue(nextList),
+      };
     }
     if (!byokRef.current.connected) {
       showToast(t("needByokGeneralToast"));
-      return false;
+      return { ok: false };
     }
 
     reshuffleInFlightRef.current = true;
-    const wasShuffled = Boolean(mediaRef.current.shuffle);
+    reshuffleRevealLockedRef.current = true;
+    // Cancel any background queue-refresh timers so nothing can update the queue before the die lands!
+    for (const id of queueReloadTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    queueReloadTimersRef.current = [];
+    seqPlayedUrisRef.current.clear();
+    const cur = mediaRef.current;
+    const wasShuffled = Boolean(cur.shuffle);
+    const prevFingerprint = queueRef.current
+      .slice(0, 6)
+      .map((item) => item.uri || item.id || item.title)
+      .join("|");
+
     modeGuardUntilRef.current = performance.now() + 3400;
     managedShuffleRef.current = true;
-    savePlaybackModes(true, mediaRef.current.repeatMode);
-    setMedia((prev) => ({ ...prev, shuffle: true }));
 
     if (modeVerifyTimerRef.current !== null) {
       window.clearTimeout(modeVerifyTimerRef.current);
@@ -3049,23 +4185,167 @@ export function useMediaBridge(): MediaBridgeApi {
     }
     pendingShuffleRef.current = null;
 
+    let handoffToCommit = false;
     try {
-      await invokeTauri("spotify_reshuffle_queue", { currentlyShuffled: wasShuffled });
-      scheduleQueueAutoRefresh([380, 1150]);
-      scheduleModeVerify("shuffle");
-      return true;
-    } catch (e) {
-      if (!wasShuffled) {
-        managedShuffleRef.current = false;
-        savePlaybackModes(false, mediaRef.current.repeatMode);
-        setMedia((prev) => ({ ...prev, shuffle: false }));
+      const curUri = cur.trackUri ?? (cur.trackId ? `spotify:track:${cur.trackId}` : null);
+      const curPosMs = Math.max(0, Math.round(cur.positionSec * 1000));
+      const hasLiveContext = sdkActiveRef.current
+        ? Boolean(
+            sdkLiveContextRef.current &&
+              (sdkLiveContextRef.current.startsWith("spotify:playlist:") ||
+                sdkLiveContextRef.current.startsWith("spotify:album:"))
+          )
+        : Boolean(
+            cur.contextUri &&
+              (cur.contextUri.startsWith("spotify:playlist:") ||
+                cur.contextUri.startsWith("spotify:album:"))
+          );
+      const queueProbeUris = queueRef.current
+        .slice(0, 6)
+        .map((item) => item.uri || (item.id ? `spotify:track:${item.id}` : ""))
+        .filter((u) => Boolean(u) && !u.startsWith("spotify:local:"));
+      const reshuffleRes = await invokeTauri<{ staged_queue: QueueTrackItem[] | null }>(
+        "spotify_reshuffle_queue",
+        {
+          currentlyShuffled: wasShuffled,
+          currentTrackUri: curUri,
+          currentPositionMs: curPosMs,
+          contextUri: cur.contextUri ?? null,
+          hasLiveContext,
+          currentTitle: cur.title || null,
+          currentArtist: cur.artist || null,
+          queueProbeUris,
+        }
+      );
+
+      // Zero-stutter full-pool staged queue: NEVER calls PUT /play or set_shuffle(false),
+      // and unlocks + updates visible queue STRICTLY inside `commit()` (+140ms after die lands)!
+      if (reshuffleRes?.staged_queue && reshuffleRes.staged_queue.length > 0) {
+        const freshBatch = reshuffleRes.staged_queue;
+        handoffToCommit = true;
+        return {
+          ok: true,
+          commit: () => {
+            reshuffleRevealLockedRef.current = false;
+            pendingReshuffledQueueRef.current = freshBatch;
+            setQueue(freshBatch);
+            for (const item of freshBatch) {
+              if (item.hd_cover_url) {
+                hdCoverCacheRef.current.set(`${item.title}|${item.artist}`, item.hd_cover_url);
+              }
+            }
+            schedulePersistHdCovers(hdCoverCacheRef.current);
+          },
+        };
       }
+
+      // Fallback for unreadable editorial/radio contexts or `uris`-only sessions (Search / Artist Top):
+      // locally Fisher-Yates shuffle the live queue as a zero-stutter staged batch so the 3D die NEVER spins in vain!
+      const localPool = queueRef.current.filter(
+        (it) => !it.is_local && Boolean(it.uri || it.id)
+      );
+      if (localPool.length >= 2) {
+        const localShuffled = [...localPool];
+        for (let i = localShuffled.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = localShuffled[i];
+          localShuffled[i] = localShuffled[j];
+          localShuffled[j] = tmp;
+        }
+        // Guarantee a visibly different head when >= 2 tracks exist
+        if (
+          localShuffled.length >= 2 &&
+          localShuffled[0].uri === localPool[0].uri
+        ) {
+          const swapIdx = 1 + Math.floor(Math.random() * (localShuffled.length - 1));
+          const tmp = localShuffled[0];
+          localShuffled[0] = localShuffled[swapIdx];
+          localShuffled[swapIdx] = tmp;
+        }
+        handoffToCommit = true;
+        return {
+          ok: true,
+          commit: () => {
+            reshuffleRevealLockedRef.current = false;
+            pendingReshuffledQueueRef.current = localShuffled;
+            setQueue(localShuffled);
+          },
+        };
+      }
+
+      // Fallback for unreadable editorial playlists: poll Spotify queue while keeping UI locked until die lands
+      pendingReshuffledQueueRef.current = null;
+      let stagedQueue: QueueTrackItem[] | null = null;
+      const delays = [180, 220, 260, 320];
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        await new Promise((r) => window.setTimeout(r, delays[attempt]));
+        try {
+          const res = await invokeTauri<{
+            currently_playing: QueueTrackItem | null;
+            queue: QueueTrackItem[];
+          }>("spotify_get_queue");
+          if (res && Array.isArray(res.queue)) {
+            let cleaned = res.queue;
+            const liveCur = mediaRef.current;
+            if (!isWaitingPlaceholder(liveCur.title)) {
+              let stripIdx = 0;
+              while (
+                stripIdx < cleaned.length &&
+                stripIdx < 2 &&
+                ((liveCur.trackId && cleaned[stripIdx].id === liveCur.trackId) ||
+                  isSameTrackTitle(
+                    liveCur.title,
+                    liveCur.artist,
+                    cleaned[stripIdx].title,
+                    cleaned[stripIdx].artist
+                  ))
+              ) {
+                stripIdx += 1;
+              }
+              if (stripIdx > 0) cleaned = cleaned.slice(stripIdx);
+            }
+            stagedQueue = cleaned;
+            const nextFingerprint = cleaned
+              .slice(0, 6)
+              .map((item) => item.uri || item.id || item.title)
+              .join("|");
+            if (cleaned.length > 0 && nextFingerprint !== prevFingerprint) {
+              break;
+            }
+          }
+        } catch {
+          // retry next poll slot
+        }
+      }
+
+      handoffToCommit = true;
+      return {
+        ok: true,
+        commit: () => {
+          reshuffleRevealLockedRef.current = false;
+          if (stagedQueue && stagedQueue.length > 0) {
+            setQueue(stagedQueue);
+            for (const item of stagedQueue) {
+              if (item.hd_cover_url) {
+                hdCoverCacheRef.current.set(`${item.title}|${item.artist}`, item.hd_cover_url);
+              }
+            }
+            schedulePersistHdCovers(hdCoverCacheRef.current);
+          } else {
+            void refreshQueue(true);
+          }
+        },
+      };
+    } catch (e) {
       showToast(localizeRuntimeMessage(String(e)));
-      return false;
+      return { ok: false };
     } finally {
       reshuffleInFlightRef.current = false;
+      if (!handoffToCommit) {
+        reshuffleRevealLockedRef.current = false;
+      }
     }
-  }, [isTauri, invokeTauri, scheduleQueueAutoRefresh, scheduleModeVerify, showToast]);
+  }, [isTauri, invokeTauri, refreshQueue, scheduleModeVerify, showToast]);
 
   // Persistent Repeat toggle: remembers user's preference permanently across restarts & playback states
   const cycleRepeat = useCallback(() => {
@@ -3130,6 +4410,7 @@ export function useMediaBridge(): MediaBridgeApi {
         if (demoIdx >= 0) selectDemoTrack(demoIdx);
         return;
       }
+      void sdkEngineRef.current?.activateElement();
 
       // Local files cannot be started via Spotify Web API `PUT /play`:
       // - At queue index 0: trigger native SMTC `media_next` (1-hop skip cleanly plays the local track!)
@@ -3198,6 +4479,20 @@ export function useMediaBridge(): MediaBridgeApi {
         untilMs: performance.now() + 1600,
       };
       const remaining = list.slice(index + 1);
+      const jumpedKeys = new Set<string>();
+      for (const skipped of list.slice(0, index + 1)) {
+        const su = skipped.uri || (skipped.id ? `spotify:track:${skipped.id}` : "");
+        if (su) jumpedKeys.add(su);
+        if (skipped.title?.trim()) jumpedKeys.add(skipped.title.trim().toLowerCase());
+      }
+      const nextExpected = remaining[0];
+      queueJumpGuardRef.current = {
+        expectedHeadUri:
+          nextExpected?.uri || (nextExpected?.id ? `spotify:track:${nextExpected.id}` : ""),
+        expectedHeadTitle: nextExpected?.title?.trim().toLowerCase() || "",
+        jumpedKeys,
+        untilMs: performance.now() + 2800,
+      };
       setQueue(remaining);
       if (remaining.length === 0) setQueueLoading(true);
       clockAnchorRef.current = {
@@ -3217,13 +4512,17 @@ export function useMediaBridge(): MediaBridgeApi {
         isPlaying: true,
       }));
 
-      // Keep logical Shuffle lit when Option B+ switches to a managed `uris` batch (index >= 1)
-      if (index >= 1 && mediaRef.current.shuffle) {
+      const wasStagedReshuffle = Boolean(pendingReshuffledQueueRef.current);
+      pendingReshuffledQueueRef.current = null;
+
+      // Keep logical Shuffle lit when Option B+ switches to a managed `uris` batch (index >= 1 or staged)
+      if ((index >= 1 || wasStagedReshuffle) && mediaRef.current.shuffle) {
         managedShuffleRef.current = true;
+        modeGuardUntilRef.current = performance.now() + 3200;
       }
 
       void invokeTauri("spotify_play_queue_track", {
-        queueIndex: index,
+        queueIndex: wasStagedReshuffle ? null : index,
         contextUri: mediaRef.current.contextUri ?? null,
         targetUri,
         targetTitle: target.title || null,
@@ -3231,9 +4530,10 @@ export function useMediaBridge(): MediaBridgeApi {
         shuffle: mediaRef.current.shuffle,
       })
         .then(() => {
-          scheduleQueueAutoRefresh([500, 1300]);
+          scheduleQueueAutoRefresh([800, 1650, 2600]);
         })
         .catch((e) => {
+          queueJumpGuardRef.current = null;
           skipGuardRef.current.untilMs = 0;
           showToast(String(e));
           void refreshQueue(true);
@@ -3598,31 +4898,70 @@ export function useMediaBridge(): MediaBridgeApi {
   );
 
   const playUri = useCallback(
-    (uri: string, queueUris?: string[]) => {
+    (uri: string, queueUris?: string[], options?: { preserveQueue?: boolean }) => {
       if (!uri) return;
       if (!isTauri) return;
+      const activeQueue =
+        pendingReshuffledQueueRef.current && pendingReshuffledQueueRef.current.length > 0
+          ? pendingReshuffledQueueRef.current
+          : queueRef.current;
+      pendingReshuffledQueueRef.current = null;
+      if (builtinEnabledRef.current) {
+        sdkEngineRef.current?.kickConnectIfDisconnected();
+      }
+      void sdkEngineRef.current?.activateElement();
 
-      // Build ordered deduplicated URI batch starting with `uri` so Search results & Artist Top Tracks
-      // populate Spotify's Up Next queue instead of stopping after a single track.
+      // Build ordered deduplicated URI batch starting with `uri`:
+      // - When `preserveQueue` is requested (e.g. clicking a track in Recently Played) or no explicit
+      //   list is passed, preserve the live Up Next queue intact behind `uri` (without re-shuffling
+      //   already-ordered items) so playing a history track NEVER wipes the user's queue!
+      // - Otherwise (Search / Artist Top Tracks / empty queue fallback), queue `queueUris` so Spotify's
+      //   Up Next queue stays populated instead of becoming a 1-track session.
       const seen = new Set<string>([uri]);
       const rest: string[] = [];
-      if (Array.isArray(queueUris)) {
-        for (const candidate of queueUris) {
+      const preserveExisting =
+        (Boolean(options?.preserveQueue) || !Array.isArray(queueUris) || queueUris.length === 0) &&
+        activeQueue.length > 0;
+
+      if (preserveExisting) {
+        for (const item of activeQueue) {
+          const candidate = item.uri || (item.id ? `spotify:track:${item.id}` : "");
           if (!candidate || candidate.startsWith("spotify:local:") || seen.has(candidate)) {
             continue;
           }
           seen.add(candidate);
           rest.push(candidate);
         }
-      }
-      if (rest.length > 1 && mediaRef.current.shuffle) {
-        for (let i = rest.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          const tmp = rest[i];
-          rest[i] = rest[j];
-          rest[j] = tmp;
+        // Optimistically keep the visible queue clean if `uri` happened to appear inside it
+        if (queueRef.current.some((it) => (it.uri || (it.id ? `spotify:track:${it.id}` : "")) === uri)) {
+          setQueue((prev) =>
+            prev.filter((it) => (it.uri || (it.id ? `spotify:track:${it.id}` : "")) !== uri)
+          );
         }
-        managedShuffleRef.current = true;
+        if (mediaRef.current.shuffle) {
+          managedShuffleRef.current = true;
+          modeGuardUntilRef.current = performance.now() + 3200;
+        }
+      } else {
+        if (Array.isArray(queueUris)) {
+          for (const candidate of queueUris) {
+            if (!candidate || candidate.startsWith("spotify:local:") || seen.has(candidate)) {
+              continue;
+            }
+            seen.add(candidate);
+            rest.push(candidate);
+          }
+        }
+        if (rest.length > 1 && mediaRef.current.shuffle) {
+          for (let i = rest.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            const tmp = rest[i];
+            rest[i] = rest[j];
+            rest[j] = tmp;
+          }
+          managedShuffleRef.current = true;
+          modeGuardUntilRef.current = performance.now() + 3200;
+        }
       }
       const batch = [uri, ...rest].slice(0, 75);
 
@@ -3639,6 +4978,11 @@ export function useMediaBridge(): MediaBridgeApi {
     (albumUri: string, offsetPosition: number) => {
       if (!albumUri) return;
       if (!isTauri) return;
+      pendingReshuffledQueueRef.current = null;
+      if (builtinEnabledRef.current) {
+        sdkEngineRef.current?.kickConnectIfDisconnected();
+      }
+      void sdkEngineRef.current?.activateElement();
       void invokeTauri("spotify_play_context", {
         contextUri: albumUri,
         offsetPosition,
@@ -3661,21 +5005,54 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
       if (!isTauri) return;
-      // If user clicks an upcoming song inside the SAME active playlist/album that is already
-      // in the live Play Queue, jump via queue-preserving step-skip so Spotify won't re-shuffle!
-      if (offsetUri && mediaRef.current.contextUri === contextUri) {
+      seqPlayedUrisRef.current.clear();
+      if (builtinEnabledRef.current) {
+        sdkEngineRef.current?.kickConnectIfDisconnected();
+      }
+      void sdkEngineRef.current?.activateElement();
+      // 1. If user clicks an upcoming song inside the SAME active playlist/album that is already
+      //    in the live (or freshly reshuffled!) Play Queue, jump via `playQueueTrack` BEFORE clearing
+      //    `pendingReshuffledQueueRef` so the freshly rolled queue slides up cleanly!
+      const sameContext = Boolean(offsetUri && mediaRef.current.contextUri === contextUri);
+      if (sameContext && offsetUri) {
         const liveIdx = queueRef.current.findIndex((item) => item.uri === offsetUri);
         if (liveIdx >= 0) {
           playQueueTrack(liveIdx);
           return;
         }
+        // 2. If user JUST rolled a brand-new reshuffled queue on this playlist and clicks another
+        //    track in this playlist outside the top 75, keep the newly rolled queue right behind it!
+        const staged = pendingReshuffledQueueRef.current;
+        if (staged && staged.length > 0) {
+          pendingReshuffledQueueRef.current = null;
+          const restUris = staged
+            .map((it) => it.uri || (it.id ? `spotify:track:${it.id}` : ""))
+            .filter((u) => Boolean(u) && !u.startsWith("spotify:local:") && u !== offsetUri);
+          const batch = [offsetUri, ...restUris].slice(0, 75);
+          if (mediaRef.current.shuffle) {
+            managedShuffleRef.current = true;
+            modeGuardUntilRef.current = performance.now() + 3200;
+          }
+          void invokeTauri("spotify_play_uris", { uris: batch })
+            .then(() => {
+              scheduleQueueAutoRefresh([550, 1400]);
+            })
+            .catch((e) => showToast(String(e)));
+          return;
+        }
+      }
+      pendingReshuffledQueueRef.current = null;
+      if (mediaRef.current.shuffle) {
+        managedShuffleRef.current = true;
+        modeGuardUntilRef.current = performance.now() + 3200;
       }
       const isColdIdle =
         !mediaRef.current.title ||
         mediaRef.current.title === "等待播放..." ||
         mediaRef.current.title === "Waiting for playback...";
       if (isColdIdle) {
-        showToast(t("wakingSpotifyPlayToast"));
+        const usingBuiltin = builtinEnabledRef.current;
+        showToast(usingBuiltin ? t("wakingBuiltinToast") : t("wakingSpotifyPlayToast"));
       }
       void invokeTauri("spotify_play_context", {
         contextUri,
@@ -4103,6 +5480,9 @@ export function useMediaBridge(): MediaBridgeApi {
         return;
       }
       const keepPlaying = mediaRef.current.isPlaying;
+      if (deviceId === sdkDeviceIdRef.current) {
+        void sdkEngineRef.current?.activateElement();
+      }
       void invokeTauri("spotify_transfer_playback", { deviceId, play: keepPlaying })
         .then(() => {
           showToast(`${t("switchedDevicePrefix")}${deviceName}`);
@@ -4591,6 +5971,8 @@ export function useMediaBridge(): MediaBridgeApi {
         if (status) {
           setByokStatus(status);
           byokRef.current = status;
+          sdkNeedsReauthShownRef.current = false;
+          setByokSessionSeq((n) => n + 1);
           showToast(t("byokConnectedToast"));
           void syncSpotifyExtra();
           void refreshQueue(true);
@@ -4611,6 +5993,7 @@ export function useMediaBridge(): MediaBridgeApi {
     if (!isTauri) return;
     const status = await invokeTauri<ByokStatus>("spotify_byok_disconnect");
     if (status) {
+      pendingReshuffledQueueRef.current = null;
       setByokStatus(status);
       byokRef.current = status;
       setQueue([]);

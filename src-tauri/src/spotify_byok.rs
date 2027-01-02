@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Semaphore};
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 const SCOPES: &str =
-    "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+    "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public streaming user-read-email user-read-private";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredAuth {
@@ -62,6 +62,14 @@ pub struct QueueTrackItem {
 pub struct QueueResponse {
     pub currently_playing: Option<QueueTrackItem>,
     pub queue: Vec<QueueTrackItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReshuffleResult {
+    /// Non-empty when Spotify has no live native `context_uri` (e.g. Liked Songs or `uris`-only
+    /// batch): returned directly so the frontend displays the newly shuffled queue with ZERO
+    /// mid-song `PUT /play` reload/stutter and activates it on Next / Queue Click / Track End.
+    pub staged_queue: Option<Vec<QueueTrackItem>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -249,6 +257,7 @@ struct CachedHttpClient {
     checked_at: Instant,
 }
 
+#[derive(Clone)]
 pub struct SpotifyByokClient {
     config_path: PathBuf,
     index_path: PathBuf,
@@ -258,6 +267,7 @@ pub struct SpotifyByokClient {
     auth: Arc<Mutex<StoredAuth>>,
     last_context_uri: Arc<Mutex<Option<String>>>,
     context_tracks_cache: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    context_items_cache: Arc<Mutex<HashMap<String, Vec<QueueTrackItem>>>>,
     playlist_snapshots: Arc<Mutex<(u64, Vec<PlaylistSnapshotMeta>)>>,
     playlist_index: Arc<Mutex<HashMap<String, PlaylistIndexEntry>>>,
     index_sync_lock: Arc<Mutex<()>>,
@@ -270,6 +280,10 @@ pub struct SpotifyByokClient {
     /// Opportunistically cached active Spotify Connect device ID (updated from /me/player, /devices, transfer).
     /// Passed on player mode PUTs (shuffle/repeat) to target the exact device without Connect broadcast ambiguity.
     active_device_id: Arc<Mutex<Option<String>>>,
+    /// Built-in Web Playback SDK device ID (when enabled & connected inside Cymic's WebView2).
+    builtin_device_id: Arc<Mutex<Option<String>>>,
+    /// Whether the built-in lightweight playback engine is enabled (default true).
+    builtin_player_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn build_spotify_http(accept_lang: &str, proxy: &ProxySnapshot) -> reqwest::Client {
@@ -353,6 +367,7 @@ impl SpotifyByokClient {
             auth: Arc::new(Mutex::new(loaded)),
             last_context_uri: Arc::new(Mutex::new(initial_last_ctx)),
             context_tracks_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_items_cache: Arc::new(Mutex::new(HashMap::new())),
             playlist_snapshots: Arc::new(Mutex::new((0, Vec::new()))),
             playlist_index: Arc::new(Mutex::new(loaded_index)),
             index_sync_lock: Arc::new(Mutex::new(())),
@@ -360,7 +375,32 @@ impl SpotifyByokClient {
             embed_track_cache: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             active_device_id: Arc::new(Mutex::new(None)),
+            builtin_device_id: Arc::new(Mutex::new(None)),
+            builtin_player_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    pub async fn get_sdk_access_token(&self) -> Result<String, String> {
+        self.valid_access_token().await
+    }
+
+    pub async fn set_builtin_player(&self, enabled: bool, device_id: Option<String>) {
+        self.builtin_player_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let clean = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = self.builtin_device_id.lock().await;
+        *guard = if enabled { clean } else { None };
+    }
+
+    pub fn is_builtin_player_enabled(&self) -> bool {
+        self.builtin_player_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub async fn builtin_device_id(&self) -> Option<String> {
+        self.builtin_device_id.lock().await.clone()
     }
 
     pub fn set_locale(&self, locale: &str) {
@@ -888,14 +928,103 @@ impl SpotifyByokClient {
             .await
     }
 
-    /// Forces Spotify to generate a fresh shuffled queue without restarting the current track:
-    /// if shuffle is already active, briefly toggle `false -> true` so Spotify reseeds the queue.
-    pub async fn reshuffle_queue(&self, currently_shuffled: bool) -> Result<(), String> {
-        if currently_shuffled {
-            self.set_shuffle(false).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+    /// Forces a brand-new uniformly shuffled queue with ZERO audio stutter and NEVER sends `shuffle=false`:
+    /// - Resolves the verified full playlist / album / Liked Songs pool (`context_items_cache`, 0ms warm hit),
+    ///   uniformly Fisher-Yates shuffles up to 75 tracks excluding the current track, and returns them as
+    ///   `staged_queue` so the UI reveals them strictly AFTER the 3D die lands and activates them seamlessly
+    ///   on Next Track / Queue Click / End-of-Track (zero mid-song `PUT /play`, zero `set_shuffle(false)`!).
+    /// - Only falls back to `set_shuffle(true)` (never `false`) if the active context is an unreadable
+    ///   editorial/radio playlist whose track list Dev Mode blocks.
+    pub async fn reshuffle_queue(
+        &self,
+        _currently_shuffled: bool,
+        current_track_uri: Option<String>,
+        _current_position_ms: Option<u64>,
+        context_uri: Option<String>,
+        _has_live_context: bool,
+        current_title: Option<String>,
+        current_artist: Option<String>,
+        queue_probe_uris: Vec<String>,
+    ) -> Result<ReshuffleResult, String> {
+        let cur_clean = current_track_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+            .map(|s| s.to_string());
+        let cur_title_norm = current_title
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let cur_primary_artist = current_artist
+            .as_deref()
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut probes: Vec<String> = Vec::with_capacity(1 + queue_probe_uris.len());
+        if let Some(ref u) = cur_clean {
+            probes.push(u.clone());
         }
-        self.set_shuffle(true).await
+        for u in queue_probe_uris.into_iter().take(6) {
+            let trimmed = u.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("spotify:local:")
+                && !probes.iter().any(|p| p == trimmed)
+            {
+                probes.push(trimmed.to_string());
+            }
+        }
+
+        let pool_items = self
+            .resolve_verified_context_items(
+                &context_uri,
+                &probes,
+                cur_title_norm.as_deref(),
+                cur_primary_artist.as_deref(),
+            )
+            .await;
+        let is_current_track = |t: &QueueTrackItem| -> bool {
+            if cur_clean.as_deref() == Some(t.uri.as_str()) {
+                return true;
+            }
+            if let (Some(ct), Some(ca)) = (cur_title_norm.as_deref(), cur_primary_artist.as_deref()) {
+                let tt = t.title.trim().to_lowercase();
+                let ta = t
+                    .artist
+                    .split(',')
+                    .next()
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+                if !tt.is_empty() && tt == ct && !ta.is_empty() && ta == ca {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut candidates: Vec<QueueTrackItem> = pool_items
+            .into_iter()
+            .filter(|t| {
+                !t.is_local
+                    && !t.uri.is_empty()
+                    && !t.uri.starts_with("spotify:local:")
+                    && !is_current_track(t)
+            })
+            .collect();
+        if candidates.len() >= 2 {
+            let mut rng = rand::thread_rng();
+            for i in (1..candidates.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                candidates.swap(i, j);
+            }
+            candidates.truncate(75);
+            return Ok(ReshuffleResult {
+                staged_queue: Some(candidates),
+            });
+        }
+
+        // Fallback for unreadable editorial/radio contexts: ensure shuffle stays ON (never send `false`)
+        let _ = self.set_shuffle(true).await;
+        Ok(ReshuffleResult { staged_queue: None })
     }
 
     pub async fn set_repeat(&self, mode: &str) -> Result<(), String> {
@@ -1234,7 +1363,18 @@ impl SpotifyByokClient {
         if valid.is_empty() {
             return Err("缺少可播放的曲目 URI".to_string());
         }
-        let mut body = serde_json::json!({ "uris": valid });
+        // Always include explicit `offset: { position: 0 }` and ensure native shuffle is OFF
+        // on Built-in Web Playback SDK so Spotify plays `valid[0]` verbatim and preserves the
+        // exact queue order of `valid[1..]` without randomly picking another track!
+        if self.is_builtin_player_enabled() {
+            if self.set_shuffle(false).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
+        let mut body = serde_json::json!({
+            "uris": valid,
+            "offset": { "position": 0 }
+        });
         if let Some(pos_ms) = position_ms.filter(|&ms| ms > 0) {
             body["position_ms"] = serde_json::json!(pos_ms);
         }
@@ -1301,22 +1441,33 @@ impl SpotifyByokClient {
             return Err("已点赞中暂无可播曲目".to_string());
         }
 
-        // Sequential playback on a playlist: follow our newest-added-first (`added_at DESC`) order
-        // instead of Spotify Web API's raw oldest-first `context_uri` order!
+        // Readable user/followed playlist playback (BOTH sequential & shuffle):
+        // - Sequential: follows our newest-added-first (`added_at DESC`) order instead of Spotify's raw oldest-first order.
+        // - Shuffle: builds a brand-new uniform Fisher-Yates 75-track batch starting at `clean_uri` (or a random
+        //   track if none chosen), preventing Spotify Connect from reverting to its cached/frozen server-side
+        //   shuffle seed after the user previously reshuffled or clicked a song inside the playlist!
         // Skip track fetch for Spotify editorial/algorithmic (`37i9d...`) playlists since Dev Mode
         // blocks GET /v1/playlists/{id} with 404, going straight to direct `context_uri` playback.
         let want_shuffle = shuffle.unwrap_or(false);
         let is_spotify_curated = context_uri.starts_with("spotify:playlist:37i9d");
-        if !want_shuffle && !is_spotify_curated && context_uri.starts_with("spotify:playlist:") {
+        if !is_spotify_curated && context_uri.starts_with("spotify:playlist:") {
             let pool = self.get_context_cloud_uris(&context_uri).await;
             if !pool.is_empty() {
-                let start_idx = clean_uri
-                    .and_then(|u| pool.iter().position(|p| p == u))
-                    .unwrap_or(0);
-                let mut ordered: Vec<String> = Vec::with_capacity(75);
-                for step in 0..pool.len().min(75) {
-                    ordered.push(pool[(start_idx + step) % pool.len()].clone());
-                }
+                let ordered = if want_shuffle {
+                    let seed = clean_uri
+                        .map(|u| vec![u.to_string()])
+                        .unwrap_or_default();
+                    Self::extend_uris_from_pool(seed, &pool, true, 75)
+                } else {
+                    let start_idx = clean_uri
+                        .and_then(|u| pool.iter().position(|p| p == u))
+                        .unwrap_or(0);
+                    let mut seq: Vec<String> = Vec::with_capacity(75);
+                    for step in 0..pool.len().min(75) {
+                        seq.push(pool[(start_idx + step) % pool.len()].clone());
+                    }
+                    seq
+                };
                 if !ordered.is_empty() {
                     return self.play_uris(ordered).await;
                 }
@@ -2183,7 +2334,9 @@ impl SpotifyByokClient {
 
     async fn remember_context(&self, ctx: &Option<String>) -> Option<String> {
         if let Some(c) = ctx.as_deref().map(str::trim).filter(|s| {
-            s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:")
+            s.starts_with("spotify:playlist:")
+                || s.starts_with("spotify:album:")
+                || *s == "spotify:collection:tracks"
         }) {
             self.persist_last_context(c).await;
             return Some(c.to_string());
@@ -2191,9 +2344,172 @@ impl SpotifyByokClient {
         self.last_context_uri.lock().await.clone()
     }
 
+    /// Cached cloud `QueueTrackItem`s for the active playlist/album/Liked Songs (0ms hit after first fetch).
+    /// Also populates `context_tracks_cache` so URI-only callers share the exact same fetch.
+    async fn get_context_cloud_items(&self, context_uri: &str) -> Vec<QueueTrackItem> {
+        {
+            let cache = self.context_items_cache.lock().await;
+            if let Some(hit) = cache.get(context_uri) {
+                if !hit.is_empty() {
+                    return hit.clone();
+                }
+            }
+        }
+
+        let mut items: Vec<QueueTrackItem> = Vec::new();
+        if context_uri == "spotify:collection:tracks" {
+            if let Ok(detail) = self.get_playlist_detail("__liked__".to_string()).await {
+                items = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| {
+                        !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:")
+                    })
+                    .collect();
+            }
+        } else if let Some(pl_id) = context_uri.strip_prefix("spotify:playlist:") {
+            if let Ok(detail) = self.get_playlist_detail(pl_id.to_string()).await {
+                items = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| {
+                        !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:")
+                    })
+                    .collect();
+            }
+        } else if let Some(alb_id) = context_uri.strip_prefix("spotify:album:") {
+            if let Ok(detail) = self.get_album_detail(alb_id.to_string()).await {
+                let alb_name = detail.name.clone();
+                let alb_id_owned = detail.id.clone();
+                let alb_artist_id = detail.artist_id.clone();
+                let alb_cover = detail.cover_url.clone();
+                items = detail
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
+                    .map(|t| {
+                        let first_artist_id = t
+                            .artists
+                            .first()
+                            .map(|a| a.id.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| alb_artist_id.clone());
+                        QueueTrackItem {
+                            id: t.id,
+                            uri: t.uri,
+                            title: t.title,
+                            artist: t.artist,
+                            artist_id: first_artist_id,
+                            artists: t.artists,
+                            album: alb_name.clone(),
+                            album_id: alb_id_owned.clone(),
+                            cover_url: alb_cover.clone(),
+                            hd_cover_url: alb_cover.clone(),
+                            duration_sec: t.duration_sec,
+                            is_local: false,
+                            added_at: String::new(),
+                            context_uri: context_uri.to_string(),
+                            playlist_position: None,
+                        }
+                    })
+                    .collect();
+            }
+        }
+
+        if !items.is_empty() {
+            let uris: Vec<String> = items.iter().map(|t| t.uri.clone()).collect();
+            {
+                let mut ucache = self.context_tracks_cache.lock().await;
+                if ucache.len() > 16 {
+                    ucache.clear();
+                }
+                ucache.insert(context_uri.to_string(), uris);
+            }
+            {
+                let mut icache = self.context_items_cache.lock().await;
+                if icache.len() > 16 {
+                    icache.clear();
+                }
+                icache.insert(context_uri.to_string(), items.clone());
+            }
+        }
+        items
+    }
+
+    async fn resolve_verified_context_items(
+        &self,
+        hint_ctx: &Option<String>,
+        probe_uris: &[String],
+        title_norm: Option<&str>,
+        primary_artist_norm: Option<&str>,
+    ) -> Vec<QueueTrackItem> {
+        let probes: Vec<&str> = probe_uris
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+            .collect();
+
+        // Match either by exact track URI (current track or any queued track) OR by normalized
+        // (title, primary_artist) so Spotify Track Relinking (`linked_from` changing track IDs
+        // between playlist storage and regional playback) NEVER breaks playlist verification!
+        let matches_probes = |items: &[QueueTrackItem]| -> bool {
+            if items.is_empty() {
+                return false;
+            }
+            if probes.is_empty() && title_norm.is_none() {
+                return true;
+            }
+            if probes.iter().any(|u| items.iter().any(|it| it.uri == *u)) {
+                return true;
+            }
+            if let (Some(ct), Some(ca)) = (title_norm, primary_artist_norm) {
+                if items.iter().any(|it| {
+                    let tt = it.title.trim().to_lowercase();
+                    let ta = it
+                        .artist
+                        .split(',')
+                        .next()
+                        .map(|s| s.trim().to_lowercase())
+                        .unwrap_or_default();
+                    !tt.is_empty() && tt == ct && !ta.is_empty() && ta == ca
+                }) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let hinted = self.remember_context(hint_ctx).await;
+        if let Some(ref ctx) = hinted {
+            let items = self.get_context_cloud_items(ctx).await;
+            if matches_probes(&items) {
+                return items;
+            }
+        }
+
+        if let Ok(extra) = self.get_extra_state().await {
+            if let Some(live_ctx) = extra
+                .context_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:"))
+            {
+                if hinted.as_deref() != Some(live_ctx) {
+                    let items = self.get_context_cloud_items(live_ctx).await;
+                    if matches_probes(&items) {
+                        self.persist_last_context(live_ctx).await;
+                        return items;
+                    }
+                }
+            }
+        }
+
+        Vec::new()
+    }
+
     /// Cached cloud track URIs for the active playlist/album (0ms hit after first fetch).
-    /// Reuses `get_playlist_detail` (Spotify 2026 `/items` + `/tracks` fallback, sorted newest-added-first!)
-    /// and `get_album_detail` so it NEVER fails on Spotify Dev Mode's deprecated `/tracks` endpoint!
+    /// Reuses `get_context_cloud_items` so URI-only and rich-item callers share one cache.
     async fn get_context_cloud_uris(&self, context_uri: &str) -> Vec<String> {
         {
             let cache = self.context_tracks_cache.lock().await;
@@ -2203,45 +2519,11 @@ impl SpotifyByokClient {
                 }
             }
         }
-
-        let mut out: Vec<String> = Vec::new();
-        if context_uri == "spotify:collection:tracks" {
-            if let Ok(detail) = self.get_playlist_detail("__liked__".to_string()).await {
-                out = detail
-                    .tracks
-                    .into_iter()
-                    .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
-                    .map(|t| t.uri)
-                    .collect();
-            }
-        } else if let Some(pl_id) = context_uri.strip_prefix("spotify:playlist:") {
-            if let Ok(detail) = self.get_playlist_detail(pl_id.to_string()).await {
-                out = detail
-                    .tracks
-                    .into_iter()
-                    .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
-                    .map(|t| t.uri)
-                    .collect();
-            }
-        } else if let Some(alb_id) = context_uri.strip_prefix("spotify:album:") {
-            if let Ok(detail) = self.get_album_detail(alb_id.to_string()).await {
-                out = detail
-                    .tracks
-                    .into_iter()
-                    .filter(|t| !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
-                    .map(|t| t.uri)
-                    .collect();
-            }
-        }
-
-        if !out.is_empty() {
-            let mut cache = self.context_tracks_cache.lock().await;
-            if cache.len() > 16 {
-                cache.clear();
-            }
-            cache.insert(context_uri.to_string(), out.clone());
-        }
-        out
+        self.get_context_cloud_items(context_uri)
+            .await
+            .into_iter()
+            .map(|t| t.uri)
+            .collect()
     }
 
     /// Verifies that a candidate playlist/album pool actually owns at least one of `probe_uris`.
@@ -2378,13 +2660,47 @@ impl SpotifyByokClient {
         out
     }
 
+    /// 0ms non-blocking RAM-only verified pool lookup (used by `play_queue_track_preserving_context`
+    /// so the very first manual queue jump after cold boot NEVER blocks 2-4s waiting for 300+ playlist tracks!).
+    async fn resolve_cached_context_pool_fast(
+        &self,
+        hint_ctx: &Option<String>,
+        probe_uris: &[String],
+    ) -> (Vec<String>, Option<String>) {
+        let probes: Vec<&str> = probe_uris
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:local:"))
+            .collect();
+
+        let hinted = self.remember_context(hint_ctx).await;
+        if let Some(ref ctx) = hinted {
+            let cached = {
+                let cache = self.context_tracks_cache.lock().await;
+                cache.get(ctx).cloned()
+            };
+            if let Some(pool) = cached {
+                let matched = !pool.is_empty()
+                    && (probes.is_empty() || probes.iter().any(|u| pool.iter().any(|p| p == u)));
+                if matched {
+                    return (pool, None);
+                }
+            } else {
+                // Return context URI so caller can warm cache in the background after starting playback!
+                return (Vec::new(), Some(ctx.clone()));
+            }
+        }
+        (Vec::new(), None)
+    }
+
     /// Option B+ — Instant, order-preserving Play Queue jump WITH same-playlist tail extension:
     /// - Index 0 (the immediate next track): single 1-hop `POST /me/player/next` -> instant,
     ///   zero re-shuffle, keeps full playlist context AND handles local files.
     /// - Index >= 1 (jumping over tracks): single 1-hop `PUT /me/player/play { uris }` starting
     ///   with exact remaining visible queue tracks + extended tracks ONLY from the verified SAME active
     ///   playlist/album (up to 75 total) — NEVER pulls from Liked Songs or another playlist,
-    ///   and NEVER pollutes Spotify's persistent User Queue (`POST /me/player/queue`)!
+    ///   and NEVER blocks cold-start playback waiting to paginate a 300-track playlist!
     pub async fn play_queue_track_preserving_context(
         &self,
         queue_index: Option<usize>,
@@ -2440,10 +2756,17 @@ impl SpotifyByokClient {
             );
         }
 
-        // Extend ONLY from a verified playlist/album that genuinely contains these tracks (NEVER cross playlists!)
-        let pool = self
-            .resolve_verified_context_pool(&context_uri, &fallback_uris)
+        // 0ms non-blocking RAM pool lookup: if cold on first boot, start playback IMMEDIATELY with
+        // the visible queue URIs (up to 20 tracks) and warm the full playlist cache in the background!
+        let (pool, cold_ctx_to_warm) = self
+            .resolve_cached_context_pool_fast(&context_uri, &fallback_uris)
             .await;
+        if let Some(ctx_to_warm) = cold_ctx_to_warm {
+            let bg = self.clone();
+            tokio::spawn(async move {
+                let _ = bg.get_context_cloud_items(&ctx_to_warm).await;
+            });
+        }
         let extended = Self::extend_uris_from_pool(
             fallback_uris,
             &pool,
@@ -2528,15 +2851,22 @@ impl SpotifyByokClient {
     }
 
     async fn pick_best_device_id(&self) -> Option<String> {
-        let devices = self.get_devices().await.ok()?;
+        let builtin_id = if self.is_builtin_player_enabled() {
+            self.builtin_device_id().await
+        } else {
+            None
+        };
+        let devices = self.get_devices().await.unwrap_or_default();
+        if let Some(active) = devices.iter().find(|d| d.is_active) {
+            return Some(active.id.clone());
+        }
+        // Prefer Cymic's built-in lightweight WebView2 player when enabled and online (avoids waking Desktop)
+        if let Some(ref bid) = builtin_id {
+            return Some(bid.clone());
+        }
         devices
             .iter()
-            .find(|d| d.is_active)
-            .or_else(|| {
-                devices
-                    .iter()
-                    .find(|d| d.device_type.eq_ignore_ascii_case("computer"))
-            })
+            .find(|d| d.device_type.eq_ignore_ascii_case("computer"))
             .or_else(|| devices.first())
             .map(|d| d.id.clone())
     }
@@ -2625,11 +2955,39 @@ impl SpotifyByokClient {
             return Err(format!("{} ({})", err_prefix, status));
         }
 
-        // 404: No active device (or cold idle device). Check if an idle device is already online.
+        // 404: No active device (or cold idle device). Check if an idle device (or built-in Cymic SDK) is online.
         let mut target_dev = self.pick_best_device_id().await;
 
-        if target_dev.is_none() {
-            // Silently launch local Spotify Desktop minimized (only if process isn't already running)
+        // When Built-in Player is enabled, NEVER silently spawn Spotify Desktop (`Spotify.exe`)!
+        // Give the embedded Web Playback SDK up to 8s to finish loading/connecting on cold boot.
+        if self.is_builtin_player_enabled() {
+            if target_dev.is_none() {
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !self.is_builtin_player_enabled() {
+                        break;
+                    }
+                    if let Some(bid) = self.builtin_device_id().await {
+                        target_dev = Some(bid);
+                        break;
+                    }
+                }
+            }
+            if target_dev.is_none() {
+                self.log_error(
+                    "put_play",
+                    &format!(
+                        "builtin enabled but no online device after 8s wait (first_msg={})",
+                        first_brief
+                    ),
+                );
+                return Err(
+                    "内置播放器仍在连接中，请稍候重试，或在托盘关闭「内置播放」使用客户端"
+                        .to_string(),
+                );
+            }
+        } else if target_dev.is_none() {
+            // Desktop mode explicitly selected: silently launch local Spotify Desktop minimized
             if !is_spotify_process_running() {
                 launch_spotify_minimized()?;
             }
@@ -2652,24 +3010,33 @@ impl SpotifyByokClient {
             return Err("已后台唤醒 Spotify，但暂未检测到在线播放设备，请稍候再试".to_string());
         };
 
-        // Up to 3 attempts across ~2.2s; on first 404/502, send an explicit Connect session wake
-        // (`PUT /v1/me/player { device_ids, play: false }`) which activates freshly booted clients.
+        // Up to 5 attempts across ~4.1s (built-in SDK Connect propagation after cold boot can take
+        // 1.5-3.5s after local `ready` fires). Re-checks live `builtin_device_id()` each iteration
+        // and issues explicit Connect session wake (`PUT /v1/me/player { device_ids, play: false }`).
         let mut last_status = status;
         let mut last_brief = first_brief;
-        let mut woke_session = false;
-        for attempt in 0..3 {
+        let mut cur_dev = dev_id;
+        let max_attempts = if self.is_builtin_player_enabled() { 5 } else { 3 };
+        for attempt in 0..max_attempts {
             let wait_ms = match attempt {
                 0 => 250,
-                1 => 650,
-                _ => 1100,
+                1 => 550,
+                2 => 850,
+                3 => 1100,
+                _ => 1350,
             };
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if self.is_builtin_player_enabled() {
+                if let Some(fresh_bid) = self.builtin_device_id().await {
+                    cur_dev = fresh_bid;
+                }
+            }
             let (retry_status, retry_brief) = self
-                .send_play_request(&token, Some(&dev_id), body)
+                .send_play_request(&token, Some(&cur_dev), body)
                 .await?;
             if retry_status.is_success() || retry_status.as_u16() == 204 {
                 let mut guard = self.active_device_id.lock().await;
-                *guard = Some(dev_id);
+                *guard = Some(cur_dev);
                 return Ok(());
             }
             last_status = retry_status;
@@ -2679,14 +3046,13 @@ impl SpotifyByokClient {
                     "put_play",
                     &format!(
                         "dev={} attempt={} status={} msg={}",
-                        dev_id, attempt, last_status, last_brief
+                        cur_dev, attempt, last_status, last_brief
                     ),
                 );
                 return Err(format!("{} ({})", err_prefix, retry_status));
             }
-            if !woke_session {
-                woke_session = true;
-                self.wake_connect_device(&token, &dev_id).await;
+            if attempt == 0 || attempt == 2 {
+                self.wake_connect_device(&token, &cur_dev).await;
             }
         }
 
@@ -2694,7 +3060,7 @@ impl SpotifyByokClient {
             "put_play",
             &format!(
                 "exhausted retries dev={} status={} msg={}",
-                dev_id, last_status, last_brief
+                cur_dev, last_status, last_brief
             ),
         );
         Err(format!("{} (设备已上线但尚未就绪，请重试一次)", err_prefix))
@@ -3730,18 +4096,28 @@ impl SpotifyByokClient {
                 .then_with(|| b.playlist_position.cmp(&a.playlist_position))
         });
 
-        // Pre-warm newest-first cloud URI cache so instant sequential playback / queue extension takes 0ms!
-        let cloud_uris: Vec<String> = tracks
+        // Pre-warm newest-first cloud URI & item caches so instant sequential playback / zero-stutter reshuffle takes 0ms!
+        let cloud_items: Vec<QueueTrackItem> = tracks
             .iter()
             .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
-            .map(|t| t.uri.clone())
+            .cloned()
             .collect();
+        let cloud_uris: Vec<String> = cloud_items.iter().map(|t| t.uri.clone()).collect();
         if !cloud_uris.is_empty() {
-            let mut cache = self.context_tracks_cache.lock().await;
-            if cache.len() > 16 {
-                cache.clear();
+            {
+                let mut cache = self.context_tracks_cache.lock().await;
+                if cache.len() > 16 {
+                    cache.clear();
+                }
+                cache.insert(uri.clone(), cloud_uris.clone());
             }
-            cache.insert(uri.clone(), cloud_uris.clone());
+            {
+                let mut icache = self.context_items_cache.lock().await;
+                if icache.len() > 16 {
+                    icache.clear();
+                }
+                icache.insert(uri.clone(), cloud_items);
+            }
         }
 
         // Also update the persistent membership index for free whenever a playlist detail is loaded
@@ -3881,7 +4257,9 @@ impl SpotifyByokClient {
         }
 
         let mut last_status = None;
-        for attempt in 0..2 {
+        let mut last_detail = String::new();
+        let retry_delays_ms = [450u64, 650, 850, 1050];
+        for attempt in 0..=retry_delays_ms.len() {
             let resp = self
                 .client()
                 .put("https://api.spotify.com/v1/me/player")
@@ -3905,20 +4283,347 @@ impl SpotifyByokClient {
                 *guard = Some(device_id);
                 return Ok(());
             }
+            let raw_body = resp.text().await.unwrap_or_default();
+            last_detail = extract_spotify_error_msg(&raw_body);
             last_status = Some(status);
-            // Retry once on transient 502/503/504 when waking a sleeping Connect device
-            if attempt == 0 && matches!(status.as_u16(), 502 | 503 | 504) {
-                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            // Retry on 404 (freshly registered Web Playback SDK device still propagating across
+            // Spotify Connect REST nodes) and transient 500/502/503/504 server errors.
+            if attempt < retry_delays_ms.len()
+                && matches!(status.as_u16(), 404 | 500 | 502 | 503 | 504)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(retry_delays_ms[attempt])).await;
                 continue;
             }
             break;
         }
+        self.log_error(
+            "transfer_playback",
+            &format!(
+                "dev={} status={:?} msg={}",
+                device_id, last_status, last_detail
+            ),
+        );
         Err(format!(
             "切换播放设备失败 ({})",
             last_status
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
         ))
+    }
+
+    /// Plays `[cur_uri, ...queue_uris]` (or native `context_uri` when live) directly on a specific
+    /// `device_id` at `position_ms` — used as a zero-queue-loss fallback when Spotify Connect's
+    /// `PUT /v1/me/player` transfer returns `500 Server error` on temporary `uris`-only sessions!
+    async fn play_handoff_directly_on_device(
+        &self,
+        device_id: &str,
+        fallback_context_uri: Option<String>,
+        fallback_uris: Vec<String>,
+        fallback_position_ms: Option<u64>,
+        shuffle: bool,
+        has_live_context: bool,
+    ) -> Result<(), String> {
+        let token = self.valid_access_token().await?;
+        let clean_uris: Vec<String> = fallback_uris
+            .into_iter()
+            .filter(|u| !u.trim().is_empty() && !u.starts_with("spotify:local:"))
+            .take(75)
+            .collect();
+
+        let mut tried_context = false;
+        let body = if has_live_context {
+            if let Some(ctx) = fallback_context_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:"))
+            {
+                tried_context = true;
+                let mut obj = serde_json::json!({ "context_uri": ctx });
+                if let Some(cur_u) = clean_uris.first() {
+                    obj["offset"] = serde_json::json!({ "uri": cur_u });
+                }
+                if let Some(pos) = fallback_position_ms.filter(|&ms| ms > 0) {
+                    obj["position_ms"] = serde_json::json!(pos);
+                }
+                obj
+            } else if !clean_uris.is_empty() {
+                let mut obj = serde_json::json!({
+                    "uris": clean_uris,
+                    "offset": { "position": 0 }
+                });
+                if let Some(pos) = fallback_position_ms.filter(|&ms| ms > 0) {
+                    obj["position_ms"] = serde_json::json!(pos);
+                }
+                obj
+            } else {
+                return Err("缺少可续播的曲目信息".to_string());
+            }
+        } else if !clean_uris.is_empty() {
+            // Extend remaining queue up to 75 tracks from warm RAM pool so queue stays full & never loops 1 track!
+            let (pool, _) = self
+                .resolve_cached_context_pool_fast(&fallback_context_uri, &clean_uris)
+                .await;
+            let extended = Self::extend_uris_from_pool(clean_uris.clone(), &pool, shuffle, 75);
+            let mut obj = serde_json::json!({
+                "uris": extended,
+                "offset": { "position": 0 }
+            });
+            if let Some(pos) = fallback_position_ms.filter(|&ms| ms > 0) {
+                obj["position_ms"] = serde_json::json!(pos);
+            }
+            obj
+        } else {
+            return Err("缺少可续播的曲目信息".to_string());
+        };
+
+        let mut last_status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+        let mut last_brief = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(350 * attempt as u64)).await;
+            }
+            let (st, brief) = self
+                .send_play_request(&token, Some(device_id), Some(&body))
+                .await?;
+            if st.is_success() || st.as_u16() == 204 {
+                let mut guard = self.active_device_id.lock().await;
+                *guard = Some(device_id.to_string());
+                if tried_context && shuffle {
+                    let _ = self.set_shuffle(true).await;
+                }
+                return Ok(());
+            }
+            last_status = st;
+            last_brief = brief;
+            if !matches!(st.as_u16(), 404 | 500 | 502 | 503 | 504) {
+                break;
+            }
+        }
+        // Fallback: if `context_uri + offset` failed (e.g. relinked track URI or editorial playlist
+        // rejected offset), immediately launch the same track + cached queue via direct `uris`!
+        if tried_context && !clean_uris.is_empty() {
+            let (pool, _) = self
+                .resolve_cached_context_pool_fast(&fallback_context_uri, &clean_uris)
+                .await;
+            let extended = Self::extend_uris_from_pool(clean_uris, &pool, shuffle, 75);
+            let mut uris_body = serde_json::json!({
+                "uris": extended,
+                "offset": { "position": 0 }
+            });
+            if let Some(pos) = fallback_position_ms.filter(|&ms| ms > 0) {
+                uris_body["position_ms"] = serde_json::json!(pos);
+            }
+            let (st2, brief2) = self
+                .send_play_request(&token, Some(device_id), Some(&uris_body))
+                .await?;
+            if st2.is_success() || st2.as_u16() == 204 {
+                let mut guard = self.active_device_id.lock().await;
+                *guard = Some(device_id.to_string());
+                return Ok(());
+            }
+            last_status = st2;
+            last_brief = brief2;
+        }
+        self.log_error(
+            "play_handoff_direct",
+            &format!("dev={} status={} msg={}", device_id, last_status, last_brief),
+        );
+        Err(format!("切换播放设备失败 ({})", last_status))
+    }
+
+    /// Seamlessly hot-switches active playback from Spotify Desktop (or any other device) to
+    /// Cymic's embedded `"Cymic"` Web Playback SDK device: verifies the device actually appears in
+    /// `GET /v1/me/player/devices`, uses native transfer for live contexts, and seamlessly falls
+    /// back to direct `PUT /play` (preserving full queue & position) if Spotify Connect 500s.
+    pub async fn hot_switch_to_builtin(
+        &self,
+        device_id: Option<String>,
+        play: bool,
+        fallback_context_uri: Option<String>,
+        fallback_uris: Vec<String>,
+        fallback_position_ms: Option<u64>,
+        shuffle: bool,
+        has_live_context: bool,
+        force_direct_play: bool,
+    ) -> Result<(), String> {
+        let hinted = device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or(self.builtin_device_id().await);
+
+        let pick_cymic = |devices: Vec<DeviceItem>, hint: &Option<String>| -> Option<String> {
+            if let Some(ref h) = hint {
+                if let Some(exact) = devices.iter().find(|d| d.id == *h) {
+                    return Some(exact.id.clone());
+                }
+            }
+            devices
+                .into_iter()
+                .find(|d| d.name.eq_ignore_ascii_case("cymic"))
+                .map(|d| d.id)
+        };
+
+        let mut verified_id = pick_cymic(self.get_devices().await.unwrap_or_default(), &hinted);
+        if verified_id.is_none() {
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let fresh_hint = self.builtin_device_id().await.or_else(|| hinted.clone());
+                if let Some(found) =
+                    pick_cymic(self.get_devices().await.unwrap_or_default(), &fresh_hint)
+                {
+                    verified_id = Some(found);
+                    break;
+                }
+            }
+        }
+
+        let Some(target_id) = verified_id.or(hinted) else {
+            return Err("内置播放器尚未就绪，请稍候重试".to_string());
+        };
+        {
+            let mut guard = self.builtin_device_id.lock().await;
+            *guard = Some(target_id.clone());
+        }
+
+        // Cold-start Built-in Play MUST use direct `PUT /v1/me/player/play?device_id={target_id}`
+        // instead of `PUT /v1/me/player` (`transfer_playback`), because Spotify Connect's cold
+        // transfer onto a fresh Web Playback SDK device often returns 204 while leaving the Widevine
+        // audio decoder frozen at the initial position (0 PCM, 0 spectrum, Pause snaps back to start!).
+        let has_playable_fallback = !fallback_uris.is_empty()
+            || fallback_context_uri
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.starts_with("spotify:playlist:") || s.starts_with("spotify:album:"));
+        if play && force_direct_play && has_playable_fallback {
+            return self
+                .play_handoff_directly_on_device(
+                    &target_id,
+                    fallback_context_uri,
+                    fallback_uris,
+                    fallback_position_ms,
+                    shuffle,
+                    has_live_context,
+                )
+                .await;
+        }
+
+        // For `uris`-only sessions, go straight to queue-preserving direct play (avoids Spotify
+        // Connect's 500 Server Error & queue wipe on `PUT /v1/me/player` transfer!).
+        if play && !has_live_context && !fallback_uris.is_empty() {
+            let _ = self.set_shuffle(false).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return self
+                .play_handoff_directly_on_device(
+                    &target_id,
+                    fallback_context_uri,
+                    fallback_uris,
+                    fallback_position_ms,
+                    shuffle,
+                    false,
+                )
+                .await;
+        }
+
+        match self.transfer_playback(target_id.clone(), Some(play)).await {
+            Ok(()) => Ok(()),
+            Err(err) if play && !fallback_uris.is_empty() => {
+                let _ = err;
+                self.play_handoff_directly_on_device(
+                    &target_id,
+                    fallback_context_uri,
+                    fallback_uris,
+                    fallback_position_ms,
+                    shuffle,
+                    has_live_context,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Seamlessly hot-switches active playback from Cymic's built-in Web Playback SDK to local
+    /// Spotify Desktop: keeps built-in audio streaming while finding (or silently launching minimized)
+    /// `Spotify.exe`, waits until Desktop registers on Spotify Connect, and transfers playback
+    /// WITHOUT hitting Spotify Connect's 500-error / queue-wipe bug on `uris`-only sessions!
+    pub async fn hot_switch_to_desktop(
+        &self,
+        play: bool,
+        exclude_device_id: Option<String>,
+        fallback_context_uri: Option<String>,
+        fallback_uris: Vec<String>,
+        fallback_position_ms: Option<u64>,
+        shuffle: bool,
+        has_live_context: bool,
+    ) -> Result<String, String> {
+        let exclude = exclude_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let find_desktop = |devices: Vec<DeviceItem>| -> Option<DeviceItem> {
+            devices.into_iter().find(|d| {
+                let not_excluded = exclude.as_deref() != Some(d.id.as_str());
+                let not_cymic_name = !d.name.eq_ignore_ascii_case("cymic");
+                not_excluded && not_cymic_name && d.device_type.eq_ignore_ascii_case("computer")
+            })
+        };
+
+        let mut desktop = find_desktop(self.get_devices().await.unwrap_or_default());
+
+        if desktop.is_none() {
+            if !is_spotify_process_running() {
+                launch_spotify_minimized()?;
+            }
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if let Some(found) = find_desktop(self.get_devices().await.unwrap_or_default()) {
+                    desktop = Some(found);
+                    break;
+                }
+            }
+        }
+
+        let Some(target) = desktop else {
+            return Err("未检测到 Spotify 桌面端上线，请稍候手动在设备列表中切换".to_string());
+        };
+
+        // Spotify Connect's `PUT /v1/me/player` reliably crashes with `500 Server error` AND wipes
+        // the queue down to 1 looping track when transferring a `uris`-only Web Playback SDK session
+        // to Desktop. Send queue-preserving `PUT /play?device_id={desktop}` directly in that case!
+        if play && !has_live_context && !fallback_uris.is_empty() {
+            self.play_handoff_directly_on_device(
+                &target.id,
+                fallback_context_uri,
+                fallback_uris,
+                fallback_position_ms,
+                shuffle,
+                false,
+            )
+            .await?;
+            return Ok(target.name);
+        }
+
+        match self.transfer_playback(target.id.clone(), Some(play)).await {
+            Ok(()) => Ok(target.name),
+            Err(err) if play && !fallback_uris.is_empty() => {
+                let _ = err;
+                self.play_handoff_directly_on_device(
+                    &target.id,
+                    fallback_context_uri,
+                    fallback_uris,
+                    fallback_position_ms,
+                    shuffle,
+                    has_live_context,
+                )
+                .await?;
+                Ok(target.name)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn create_playlist(
@@ -4058,8 +4763,9 @@ impl SpotifyByokClient {
                     .ok()
                     .and_then(|v| v.get("snapshot_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
                 {
-                    let mut cache = self.context_tracks_cache.lock().await;
-                    cache.remove(&format!("spotify:playlist:{}", playlist_id));
+                    let key = format!("spotify:playlist:{}", playlist_id);
+                    self.context_tracks_cache.lock().await.remove(&key);
+                    self.context_items_cache.lock().await.remove(&key);
                 }
                 {
                     let mut idx = self.playlist_index.lock().await;
@@ -4102,8 +4808,14 @@ impl SpotifyByokClient {
                 .strip_prefix("spotify:track:")
                 .unwrap_or(track_uri.as_str());
             self.toggle_like(track_id, false).await?;
-            let mut cache = self.context_tracks_cache.lock().await;
-            cache.remove("spotify:collection:tracks");
+            self.context_tracks_cache
+                .lock()
+                .await
+                .remove("spotify:collection:tracks");
+            self.context_items_cache
+                .lock()
+                .await
+                .remove("spotify:collection:tracks");
             return Ok(());
         }
 
@@ -4152,8 +4864,9 @@ impl SpotifyByokClient {
                     .ok()
                     .and_then(|v| v.get("snapshot_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
                 {
-                    let mut cache = self.context_tracks_cache.lock().await;
-                    cache.remove(&format!("spotify:playlist:{}", playlist_id));
+                    let key = format!("spotify:playlist:{}", playlist_id);
+                    self.context_tracks_cache.lock().await.remove(&key);
+                    self.context_items_cache.lock().await.remove(&key);
                 }
                 {
                     let mut idx = self.playlist_index.lock().await;
@@ -4652,14 +5365,21 @@ impl SpotifyByokClient {
             tracks.append(&mut page_tracks);
         }
 
-        let cloud_uris: Vec<String> = tracks
+        let cloud_items: Vec<QueueTrackItem> = tracks
             .iter()
             .filter(|t| !t.is_local && !t.uri.is_empty() && !t.uri.starts_with("spotify:local:"))
-            .map(|t| t.uri.clone())
+            .cloned()
             .collect();
+        let cloud_uris: Vec<String> = cloud_items.iter().map(|t| t.uri.clone()).collect();
         if !cloud_uris.is_empty() {
-            let mut cache = self.context_tracks_cache.lock().await;
-            cache.insert("spotify:collection:tracks".to_string(), cloud_uris);
+            self.context_tracks_cache
+                .lock()
+                .await
+                .insert("spotify:collection:tracks".to_string(), cloud_uris);
+            self.context_items_cache
+                .lock()
+                .await
+                .insert("spotify:collection:tracks".to_string(), cloud_items);
         }
 
         let is_zh = self

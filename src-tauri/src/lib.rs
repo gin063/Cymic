@@ -12,8 +12,8 @@ use serde::Serialize;
 use smtc::{MediaStatePayload, SmtcController};
 use spotify_byok::{
     AlbumDetail, ArtistDetail, ArtistReleasesPage, ByokStatus, DeviceItem, PlaylistDetail,
-    PlaylistItem, QueueResponse, QueueTrackItem, SearchResultPayload, SpotifyByokClient,
-    SpotifyExtraState, TrackSavedProbe,
+    PlaylistItem, QueueResponse, QueueTrackItem, ReshuffleResult, SearchResultPayload,
+    SpotifyByokClient, SpotifyExtraState, TrackSavedProbe,
 };
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +83,7 @@ struct AppState {
     tray_opened_ms: Arc<AtomicU64>,
     tray_last_closed_ms: Arc<AtomicU64>,
     island_visible: Arc<AtomicBool>,
+    builtin_playing: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +109,29 @@ struct ControlReply {
 }
 
 #[tauri::command]
+async fn spotify_get_access_token(state: State<'_, AppState>) -> Result<String, String> {
+    state.spotify.get_sdk_access_token().await
+}
+
+#[tauri::command]
+async fn spotify_set_builtin_player(
+    state: State<'_, AppState>,
+    enabled: bool,
+    device_id: Option<String>,
+) -> Result<(), String> {
+    state.spotify.set_builtin_player(enabled, device_id).await;
+    if !enabled {
+        state.builtin_playing.store(false, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn media_set_builtin_playing(state: State<'_, AppState>, playing: bool) {
+    state.builtin_playing.store(playing, Ordering::Relaxed);
+}
+
+#[tauri::command]
 fn media_get_state(state: State<'_, AppState>) -> Option<MediaStatePayload> {
     state.smtc.latest_state()
 }
@@ -119,9 +143,40 @@ async fn media_toggle_play(
     fallback_track_uri: Option<String>,
     fallback_uris: Option<Vec<String>>,
     fallback_position_ms: Option<u64>,
+    fallback_shuffle: Option<bool>,
 ) -> Result<(), String> {
+    // If Built-in Player is enabled while Spotify Desktop is closed/paused, start directly on the
+    // embedded `"Cymic"` Web Playback SDK device via `PUT /play?device_id=...` (`force_direct_play = true`),
+    // NEVER via cold `PUT /v1/me/player` transfer (which leaves cold Widevine EME decoder frozen silent!).
+    // (When Desktop is actively playing, still let SMTC pause it immediately in 0ms.)
+    let prefer_builtin_start = state.spotify.is_connected().await
+        && state.spotify.is_builtin_player_enabled()
+        && !state.smtc.is_playing();
+
+    if prefer_builtin_start {
+        if state
+            .spotify
+            .hot_switch_to_builtin(
+                None,
+                true,
+                fallback_context_uri.clone(),
+                fallback_uris.clone().unwrap_or_default(),
+                fallback_position_ms,
+                fallback_shuffle.unwrap_or(false),
+                fallback_context_uri
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("spotify:playlist:") || c.starts_with("spotify:album:")),
+                true,
+            )
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
     // Fast path: active SMTC session already exists (0ms)
-    if state.smtc.toggle_play().is_ok() {
+    if !prefer_builtin_start && state.smtc.toggle_play().is_ok() {
         return Ok(());
     }
 
@@ -134,7 +189,16 @@ async fn media_toggle_play(
             Ok(()) => return Ok(()),
             Err(resume_err) => {
                 if let Some(ctx) = fallback_context_uri {
-                    if state
+                    if ctx == "spotify:collection:tracks" {
+                        if state
+                            .spotify
+                            .play_context(ctx, None, fallback_track_uri.clone(), None)
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    } else if state
                         .spotify
                         .play_context_at_position(ctx, fallback_track_uri, fallback_position_ms)
                         .await
@@ -521,8 +585,27 @@ async fn spotify_get_artist_releases(
 async fn spotify_reshuffle_queue(
     state: State<'_, AppState>,
     currently_shuffled: bool,
-) -> Result<(), String> {
-    state.spotify.reshuffle_queue(currently_shuffled).await
+    current_track_uri: Option<String>,
+    current_position_ms: Option<u64>,
+    context_uri: Option<String>,
+    has_live_context: bool,
+    current_title: Option<String>,
+    current_artist: Option<String>,
+    queue_probe_uris: Option<Vec<String>>,
+) -> Result<ReshuffleResult, String> {
+    state
+        .spotify
+        .reshuffle_queue(
+            currently_shuffled,
+            current_track_uri,
+            current_position_ms,
+            context_uri,
+            has_live_context,
+            current_title,
+            current_artist,
+            queue_probe_uris.unwrap_or_default(),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -572,6 +655,57 @@ async fn spotify_transfer_playback(
     play: Option<bool>,
 ) -> Result<(), String> {
     state.spotify.transfer_playback(device_id, play).await
+}
+
+#[tauri::command]
+async fn spotify_hot_switch_to_desktop(
+    state: State<'_, AppState>,
+    play: bool,
+    exclude_device_id: Option<String>,
+    fallback_context_uri: Option<String>,
+    fallback_uris: Option<Vec<String>>,
+    fallback_position_ms: Option<u64>,
+    shuffle: Option<bool>,
+    has_live_context: Option<bool>,
+) -> Result<String, String> {
+    state
+        .spotify
+        .hot_switch_to_desktop(
+            play,
+            exclude_device_id,
+            fallback_context_uri,
+            fallback_uris.unwrap_or_default(),
+            fallback_position_ms,
+            shuffle.unwrap_or(false),
+            has_live_context.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn spotify_hot_switch_to_builtin(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+    play: bool,
+    fallback_context_uri: Option<String>,
+    fallback_uris: Option<Vec<String>>,
+    fallback_position_ms: Option<u64>,
+    shuffle: Option<bool>,
+    has_live_context: Option<bool>,
+) -> Result<(), String> {
+    state
+        .spotify
+        .hot_switch_to_builtin(
+            device_id,
+            play,
+            fallback_context_uri,
+            fallback_uris.unwrap_or_default(),
+            fallback_position_ms,
+            shuffle.unwrap_or(false),
+            has_live_context.unwrap_or(false),
+            true,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1146,6 +1280,7 @@ pub fn run() {
             let tray_opened_ms = Arc::new(AtomicU64::new(0));
             let tray_last_closed_ms = Arc::new(AtomicU64::new(0));
             let island_visible = Arc::new(AtomicBool::new(true));
+            let builtin_playing = Arc::new(AtomicBool::new(false));
 
             let app_handle = app.handle().clone();
             let media_playing = smtc.media_playing_flag();
@@ -1154,6 +1289,7 @@ pub fn run() {
                 app_handle,
                 Arc::clone(&island_visible),
                 media_playing,
+                Arc::clone(&builtin_playing),
             );
 
             let bounds_for_poller = Arc::clone(&bounds);
@@ -1175,6 +1311,7 @@ pub fn run() {
                 tray_opened_ms,
                 tray_last_closed_ms,
                 island_visible,
+                builtin_playing,
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -1221,18 +1358,17 @@ pub fn run() {
                 );
             });
 
-            // Delay background Spotify warm-launch by 650ms so Pulse Island's own window
-            // renders first without competing for cold-start CPU & disk I/O.
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(650));
-                if !spotify_byok::is_spotify_process_running() {
-                    let _ = spotify_byok::launch_spotify_minimized();
-                }
-            });
+            // Note: Do NOT auto-launch Spotify Desktop on cold boot.
+            // With Built-in Player enabled (default), Cymic streams directly inside WebView2
+            // with zero Desktop RAM overhead; Desktop is only woken on-demand if Built-in Player
+            // is disabled or unavailable.
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            spotify_get_access_token,
+            spotify_set_builtin_player,
+            media_set_builtin_playing,
             media_get_state,
             media_toggle_play,
             media_next,
@@ -1271,6 +1407,8 @@ pub fn run() {
             spotify_get_playlist_tail,
             spotify_get_devices,
             spotify_transfer_playback,
+            spotify_hot_switch_to_desktop,
+            spotify_hot_switch_to_builtin,
             spotify_add_to_playlist,
             spotify_create_playlist,
             spotify_remove_from_playlist,

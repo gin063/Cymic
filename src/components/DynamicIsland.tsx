@@ -65,6 +65,11 @@ import { WaterRefractFilter, type RefractWaveImpulse } from "./WaterRefractFilte
 import { SmoothScrollArea } from "./SmoothScrollArea";
 import { ExpandedSpectrum, MiniSpectrum } from "./SpectrumVisualizer";
 import {
+  QueueReshuffleDieButton,
+  type DieFace,
+  type ReshuffleRollHandle,
+} from "./QueueReshuffleDie";
+import {
   formatDeviceType,
   formatMonthlyListenersParts,
   formatTrackCount,
@@ -135,7 +140,7 @@ interface DynamicIslandProps {
   onVolumeChange: (volume: number) => void;
   onToggleMute: () => void;
   onToggleShuffle: () => void;
-  onReshuffleQueue?: () => Promise<boolean>;
+  onReshuffleQueue?: () => Promise<ReshuffleRollHandle>;
   onCycleRepeat: () => void;
   onToggleLike: () => void;
   onCheckTrackLiked: (trackId: string, forceFresh?: boolean) => Promise<boolean>;
@@ -197,7 +202,7 @@ interface DynamicIslandProps {
     addCurrentTrack: boolean,
     trackUriOverride?: string
   ) => Promise<boolean>;
-  onPlayUri: (uri: string, queueUris?: string[]) => void;
+  onPlayUri: (uri: string, queueUris?: string[], options?: { preserveQueue?: boolean }) => void;
   onPlayAlbumTrack: (albumUri: string, offsetPosition: number) => void;
   onPlayContext: (contextUri: string, offsetPosition?: number, offsetUri?: string) => void;
   onConnectByok: (clientId: string) => Promise<boolean>;
@@ -208,9 +213,17 @@ interface DynamicIslandProps {
 
 const SPRING_TRANSITION = {
   type: "spring" as const,
-  stiffness: 295,
-  damping: 32,
-  mass: 0.92,
+  stiffness: 300,
+  damping: 34,
+  mass: 0.9,
+};
+
+// Smooth S-curve 420ms drawer unfold: gentle ~56ms takeoff lets the cover corner unfurl cleanly
+// (instead of snapping 26px in <14ms) with zero sluggish end-crawl; drawer collapse keeps exact
+// v1.0.13 `SPRING_TRANSITION` so the 90° -> 26px rounded-corner wipe stays buttery smooth!
+const DRAWER_OPEN_TRANSITION = {
+  duration: 0.42,
+  ease: [0.36, 0.06, 0.24, 1] as const,
 };
 
 // Agile, feather-light 120-240fps magnetic rebound spring (nimble release, silky ~340ms landing)
@@ -452,12 +465,17 @@ function computeRestRect(
   posterSideOpen: boolean,
   smallDrawerBaseH = 0,
   posterBaseW = 300,
-  posterUnfoldLeft = false
+  posterUnfoldLeft = false,
+  dpr = 1
 ): { left: number; top: number } {
-  const maxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - width);
-  const maxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - height);
-  const cx = Math.max(EDGE_MARGIN, Math.min(viewW - EDGE_MARGIN, dock.cxRatio * viewW));
-  const cy = Math.max(EDGE_MARGIN, Math.min(viewH - EDGE_MARGIN, dock.cyRatio * viewH));
+  const snap = (v: number) => Math.round(v * dpr) / dpr;
+  const edgeSnap = snap(EDGE_MARGIN);
+  const rightEdge = snap(viewW - EDGE_MARGIN);
+  const bottomEdge = snap(viewH - EDGE_MARGIN);
+  const maxLeft = Math.max(edgeSnap, rightEdge - width);
+  const maxTop = Math.max(edgeSnap, bottomEdge - height);
+  const cx = Math.max(edgeSnap, Math.min(rightEdge, dock.cxRatio * viewW));
+  const cy = Math.max(edgeSnap, Math.min(bottomEdge, dock.cyRatio * viewH));
 
   let left: number;
   if (
@@ -465,7 +483,7 @@ function computeRestRect(
     dock.dockEdge === "top-left" ||
     dock.dockEdge === "bottom-left"
   ) {
-    left = EDGE_MARGIN;
+    left = edgeSnap;
   } else if (
     dock.dockEdge === "right" ||
     dock.dockEdge === "top-right" ||
@@ -475,13 +493,13 @@ function computeRestRect(
   } else if (isPoster && posterSideOpen) {
     // Keep the Big Card anchored in place (respecting effectiveScale!) while the side drawer unfolds
     // right or left; shift by the exact shortfall ONLY when the chosen side lacks space
-    const collapsedMaxLeft = Math.max(EDGE_MARGIN, viewW - EDGE_MARGIN - posterBaseW);
-    const baseLeft = Math.max(EDGE_MARGIN, Math.min(collapsedMaxLeft, cx - posterBaseW / 2));
+    const collapsedMaxLeft = Math.max(edgeSnap, rightEdge - posterBaseW);
+    const baseLeft = Math.max(edgeSnap, Math.min(collapsedMaxLeft, cx - posterBaseW / 2));
     const drawerW = Math.max(0, width - posterBaseW);
     const desiredLeft = posterUnfoldLeft ? baseLeft - drawerW : baseLeft;
-    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, desiredLeft));
+    left = Math.max(edgeSnap, Math.min(maxLeft, desiredLeft));
   } else {
-    left = Math.max(EDGE_MARGIN, Math.min(maxLeft, cx - width / 2));
+    left = Math.max(edgeSnap, Math.min(maxLeft, cx - width / 2));
   }
 
   let top: number;
@@ -490,7 +508,7 @@ function computeRestRect(
     dock.dockEdge === "top-left" ||
     dock.dockEdge === "top-right"
   ) {
-    top = Math.min(maxTop, EDGE_MARGIN);
+    top = Math.min(maxTop, edgeSnap);
   } else if (
     dock.dockEdge === "bottom" ||
     dock.dockEdge === "bottom-left" ||
@@ -500,14 +518,14 @@ function computeRestRect(
   } else if (smallDrawerBaseH > 0) {
     // Keep Small Card playback controls anchored in place while drawer expands downward;
     // shift upward by the exact shortfall ONLY when available space below is insufficient
-    const collapsedMaxTop = Math.max(EDGE_MARGIN, viewH - EDGE_MARGIN - smallDrawerBaseH);
-    const baseTop = Math.max(EDGE_MARGIN, Math.min(collapsedMaxTop, cy - smallDrawerBaseH / 2));
-    top = Math.max(EDGE_MARGIN, Math.min(maxTop, baseTop));
+    const collapsedMaxTop = Math.max(edgeSnap, bottomEdge - smallDrawerBaseH);
+    const baseTop = Math.max(edgeSnap, Math.min(collapsedMaxTop, cy - smallDrawerBaseH / 2));
+    top = Math.max(edgeSnap, Math.min(maxTop, baseTop));
   } else {
-    top = Math.max(EDGE_MARGIN, Math.min(maxTop, cy - height / 2));
+    top = Math.max(edgeSnap, Math.min(maxTop, cy - height / 2));
   }
 
-  return { left: Math.round(left), top: Math.round(top) };
+  return { left: snap(left), top: snap(top) };
 }
 
 function computeMagneticSnap(
@@ -602,74 +620,66 @@ function computeMagneticSnap(
   };
 }
 
+// Calm 420ms S-curve drawer unfold & exact v1.0.13 spring collapse for Under-Card Sliding Drawers
+const POSTER_DRAWER_SLIDE_VARIANTS = {
+  initial: (offset: number) => ({ x: offset }),
+  animate: { x: 0, transition: DRAWER_OPEN_TRANSITION },
+  exit: (offset: number) => ({ x: offset, transition: SPRING_TRANSITION }),
+};
+
+const COMPACT_DRAWER_SLIDE_VARIANTS = {
+  initial: { y: -254 },
+  animate: { y: 0, transition: SPRING_TRANSITION },
+  exit: { y: -254, transition: SPRING_TRANSITION },
+};
+
+const DRAWER_CLIP_VARIANTS = {
+  initial: { opacity: 1 },
+  animate: { opacity: 1 },
+  exit: {
+    opacity: 0.999,
+    pointerEvents: "none" as const,
+    transition: { duration: 0.48, ease: "linear" as const },
+  },
+};
+
 const PANEL_DISSOLVE_TRANSITION = {
   duration: 0.38,
   ease: [0.32, 0.08, 0.24, 1] as const,
 };
 
-function getDirectionalMorphVariants(dockEdge: DockEdge) {
-  let enterX = 0;
-  let enterY = 0;
-  if (dockEdge === "top" || dockEdge === "top-left" || dockEdge === "top-right") {
-    enterY = -3;
-  } else if (dockEdge === "bottom" || dockEdge === "bottom-left" || dockEdge === "bottom-right") {
-    enterY = 4;
-  } else if (dockEdge === "left") {
-    enterX = -5;
-  } else if (dockEdge === "right") {
-    enterX = 5;
-  }
-  const exitX = Math.round(enterX * 0.6);
-  const exitY = Math.round(enterY * 0.6);
+function getDirectionalMorphVariants(_dockEdge: DockEdge) {
+  // Zero-displacement pure opacity crossfade (matches MORPH_CONTENT_VARIANTS):
+  // completely eliminates the 1-2px vertical/horizontal post-morph nudge across Pill <-> Small <-> Big Card!
   return {
-    initial: { opacity: 0, scale: 0.965, x: enterX, y: enterY },
+    initial: { opacity: 0 },
     animate: {
       opacity: 1,
-      scale: 1,
-      x: 0,
-      y: 0,
       transition: {
-        opacity: { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] as const },
-        scale: { duration: 0.34, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
-        x: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
-        y: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+        opacity: { duration: 0.24, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
       },
     },
     exit: {
       opacity: 0,
-      scale: 0.97,
-      x: exitX,
-      y: exitY,
       transition: {
-        opacity: { duration: 0.13, ease: [0.4, 0, 1, 1] as const },
-        scale: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
-        x: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
-        y: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+        opacity: { duration: 0.12, ease: [0.4, 0, 1, 1] as const },
       },
     },
   };
 }
 
 const MORPH_CONTENT_VARIANTS = {
-  initial: { opacity: 0, scale: 0.965, y: -3 },
+  initial: { opacity: 0 },
   animate: {
     opacity: 1,
-    scale: 1,
-    y: 0,
     transition: {
-      opacity: { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] as const },
-      scale: { duration: 0.34, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
-      y: { duration: 0.32, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
+      opacity: { duration: 0.24, delay: 0.03, ease: [0.22, 1, 0.36, 1] as const },
     },
   },
   exit: {
     opacity: 0,
-    scale: 0.97,
-    y: -2,
     transition: {
-      opacity: { duration: 0.13, ease: [0.4, 0, 1, 1] as const },
-      scale: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
-      y: { duration: 0.14, ease: [0.4, 0, 1, 1] as const },
+      opacity: { duration: 0.12, ease: [0.4, 0, 1, 1] as const },
     },
   },
 };
@@ -915,7 +925,6 @@ function LyricConcentricIcon({
   );
 }
 
-type DieFace = 1 | 2 | 3 | 4 | 5 | 6;
 type ReleaseLayoutMode = "grid" | "list";
 
 const DIE_FACE_STORAGE_KEY = "cymic_queue_die_face_v1";
@@ -955,69 +964,6 @@ function saveReleaseLayout(mode: ReleaseLayoutMode): void {
   } catch {
     // ignore
   }
-}
-
-const DIE_PIPS: Record<DieFace, Array<[number, number]>> = {
-  1: [[12, 12]],
-  2: [
-    [8.4, 8.4],
-    [15.6, 15.6],
-  ],
-  3: [
-    [8.2, 8.2],
-    [12, 12],
-    [15.8, 15.8],
-  ],
-  4: [
-    [8.4, 8.4],
-    [15.6, 8.4],
-    [8.4, 15.6],
-    [15.6, 15.6],
-  ],
-  5: [
-    [8.2, 8.2],
-    [15.8, 8.2],
-    [12, 12],
-    [8.2, 15.8],
-    [15.8, 15.8],
-  ],
-  6: [
-    [8.4, 7.8],
-    [15.6, 7.8],
-    [8.4, 12],
-    [15.6, 12],
-    [8.4, 16.2],
-    [15.6, 16.2],
-  ],
-};
-
-/** Custom 6-sided Cymic Reshuffle Die SVG — crisp 14px pip geometry across faces 1..6 */
-function QueueReshuffleDieIcon({
-  face,
-  size = 14,
-}: {
-  face: DieFace;
-  size?: number;
-}) {
-  const r = face === 1 ? 1.65 : face === 6 ? 1.15 : 1.28;
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width={size}
-      height={size}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="3.2" y="3.2" width="17.6" height="17.6" rx="4.2" />
-      {DIE_PIPS[face].map(([cx, cy], idx) => (
-        <circle key={idx} cx={cx} cy={cy} r={r} fill="currentColor" stroke="none" />
-      ))}
-    </svg>
-  );
 }
 
 /** Custom Minimal Split-Grid / Dot-Track List SVG (Scheme 2) for Artist All Releases view toggle */
@@ -1087,23 +1033,24 @@ function HoverGlideText({
   const [overflowPx, setOverflowPx] = useState(0);
   const [gliding, setGliding] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const measure = () => {
       const w = wrapRef.current;
       const inner = innerRef.current;
       if (!w || !inner) return;
       const diff = Math.ceil(inner.scrollWidth - w.clientWidth);
-      setOverflowPx(diff > 2 ? diff : 0);
+      setOverflowPx((prev) => {
+        const next = diff > 2 ? diff : 0;
+        return prev === next ? prev : next;
+      });
     };
     measure();
-    const id = window.setTimeout(measure, 120);
     const ro =
       typeof ResizeObserver !== "undefined" && wrapRef.current
         ? new ResizeObserver(measure)
         : null;
     if (ro && wrapRef.current) ro.observe(wrapRef.current);
     return () => {
-      window.clearTimeout(id);
       ro?.disconnect();
     };
   }, [text]);
@@ -1366,7 +1313,7 @@ function SmoothProgressBar({
   }
   anchorRef.current.draggingPct = draggingPct;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const trackEl = trackRef.current;
     let cachedW = trackEl?.clientWidth || 0;
     const ro =
@@ -1858,7 +1805,7 @@ const RecentTrackList = memo(function RecentTrackList({
 }: {
   items: Array<{ key: string; item: QueueTrackItem }>;
   activeMenuUri: string | null;
-  onPlayUri: (uri: string, queueUris?: string[]) => void;
+  onPlayUri: (uri: string, queueUris?: string[], options?: { preserveQueue?: boolean }) => void;
   onOpenMenu: (e: React.MouseEvent<HTMLButtonElement>, item: QueueTrackItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -1867,7 +1814,7 @@ const RecentTrackList = memo(function RecentTrackList({
 
   return (
     <div ref={listRef} className="queue-list-inner">
-      {items.map(({ key, item }) => {
+      {items.map(({ key, item }, idx) => {
         const trUri = item.uri || (item.id ? `spotify:track:${item.id}` : "");
         return (
           <div key={key} data-flip-key={key} className="queue-item is-cover-play-only">
@@ -1877,14 +1824,21 @@ const RecentTrackList = memo(function RecentTrackList({
               ) : (
                 <div className="queue-cover queue-cover-empty" />
               )}
-              {item.uri && (
+              {trUri && !item.is_local && (
                 <button
                   type="button"
                   className="queue-cover-play"
                   onClick={(e) => {
                     e.stopPropagation();
                     e.currentTarget.blur();
-                    onPlayUri(item.uri!);
+                    onPlayUri(
+                      trUri,
+                      buildOrderedQueueUris(
+                        items.map((x) => x.item),
+                        idx
+                      ),
+                      { preserveQueue: true }
+                    );
                   }}
                   aria-label={`播放 ${item.title}`}
                 >
@@ -2180,8 +2134,6 @@ export function DynamicIsland({
     >
   >([]);
   const [queueDieFace, setQueueDieFace] = useState<DieFace>(loadSavedDieFace);
-  const [queueDieRollTick, setQueueDieRollTick] = useState(0);
-  const [queueReshuffling, setQueueReshuffling] = useState(false);
   const [artistReleasesTarget, setArtistReleasesTarget] = useState<{
     id: string;
     name: string;
@@ -2303,6 +2255,15 @@ export function DynamicIsland({
   const leaveTimerRef = useRef<number | null>(null);
   const spectrumBtnTimerRef = useRef<number | null>(null);
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
+  const lyricsSheetRef = useRef<HTMLDivElement | null>(null);
+  const lyricsAnimRef = useRef<Animation | null>(null);
+  const posterCardRef = useRef<HTMLDivElement | null>(null);
+  const posterSidePanelRef = useRef<HTMLDivElement | null>(null);
+  const posterSwapAnimsRef = useRef<Animation[]>([]);
+  const prevPosterSwapRef = useRef<{ open: boolean; unfoldLeft: boolean }>({
+    open: false,
+    unfoldLeft: false,
+  });
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
   const wasLyricsVisibleRef = useRef<boolean>(false);
   const lyricUserScrollUntilRef = useRef<number>(0);
@@ -2479,30 +2440,46 @@ export function DynamicIsland({
     const wasAnyOpen = prevAnyPanelOpenRef.current;
     prevAnyPanelOpenRef.current = anyPanelOpen;
     if (wasAnyOpen && !anyPanelOpen) {
-      setCatalogSearchOpen(false);
-      setCatalogSearchQuery("");
-      setSearchTab("tracks");
-      onClearSearch();
-      setPlaylistSearchOpen(false);
-      setPlaylistSearchQuery("");
-      onClearPlaylistDetail();
-      setShortcutBarOpen(false);
-      setShortcutLinkInput("");
-      setCreatingPlaylist(false);
-      setNewPlName("");
-      setNewPlDesc("");
-      setNewPlPublic(false);
-      setEditingPlaylist(null);
-      setPendingAddTrack(null);
-      setAddSheetMode("add");
-      setQueueTab("queue");
-      setNavStack([]);
+      // Immediately clear interactive overlays/focus, but defer visual sub-state resets until
+      // the 430ms curtain-cover collapse finishes so closing from Recent / Playlist Detail / Search
+      // stays frozen and crisp behind the closing curtain instead of jumping mid-animation!
       setTrackMenu(null);
       setShortcutMenu(null);
       setConfirmAction(null);
       setInputFocused(false);
+      const resetTimer = window.setTimeout(() => {
+        setCatalogSearchOpen(false);
+        setCatalogSearchQuery("");
+        setSearchTab("tracks");
+        onClearSearch();
+        setPlaylistSearchOpen(false);
+        setPlaylistSearchQuery("");
+        onClearPlaylistDetail();
+        setShortcutBarOpen(false);
+        setShortcutLinkInput("");
+        setCreatingPlaylist(false);
+        setNewPlName("");
+        setNewPlDesc("");
+        setNewPlPublic(false);
+        setEditingPlaylist(null);
+        setPendingAddTrack(null);
+        setAddSheetMode("add");
+        setQueueTab("queue");
+        setNavStack([]);
+      }, 480);
+      return () => window.clearTimeout(resetTimer);
     }
   }, [anyPanelOpen, onClearSearch, onClearPlaylistDetail]);
+
+  // Retain last active side panel / compact drawer during curtain-cover exit so content stays
+  // 100% crisp while `.island-shell` smoothly sweeps closed over it (never erasing into a blank box!)
+  const lastSidePanelRef = useRef<SidePanelMode>("none");
+  if (sidePanel !== "none") lastSidePanelRef.current = sidePanel;
+  const renderedSidePanel = sidePanel !== "none" ? sidePanel : lastSidePanelRef.current;
+
+  const lastDrawerRef = useRef<ActiveDrawer>("none");
+  if (drawer !== "none") lastDrawerRef.current = drawer;
+  const renderedDrawer = drawer !== "none" ? drawer : lastDrawerRef.current;
 
   // Keep `.has-drawer` top-anchored while a drawer closes (468px -> 214px) on left/right/free
   // so `.island-expanded` never jumps +127px downward for 1 frame before shrinking!
@@ -2524,7 +2501,7 @@ export function DynamicIsland({
       drawerCloseTimerRef.current = window.setTimeout(() => {
         drawerCloseTimerRef.current = null;
         setDrawerClosing(false);
-      }, 420);
+      }, 500);
     } else if (drawerOpen || effectiveMode !== "expanded") {
       setDrawerClosing(false);
     }
@@ -2659,7 +2636,6 @@ export function DynamicIsland({
       setConfirmAction(null);
       setArtistReleasesGroup("album");
       setArtistTopTracksExpanded(false);
-      setQueueDieRollTick(0);
     }
   }, [sidePanel, drawer]);
 
@@ -2876,10 +2852,43 @@ export function DynamicIsland({
 
   const displayCover = media.hdCoverUrl || media.coverUrl;
   const keyedQueue = useMemo(() => withStableQueueKeys(queue), [queue]);
-  const keyedRecent = useMemo(
-    () => withStableQueueKeys(recentTracks.length > 0 ? recentTracks : history),
-    [recentTracks, history]
-  );
+  const keyedRecent = useMemo(() => {
+    // Merge real-time local play history (newest first, immune to Spotify's 30s threshold & API lag)
+    // ahead of Spotify cloud `/recently-played`, enriching any metadata-sparse local entries from cloud!
+    const normKey = (t: QueueTrackItem) => {
+      const title = (t.title || "").trim().toLowerCase();
+      const artist = (t.artist || "").split(",")[0].trim().toLowerCase();
+      return `${title}|${artist}`;
+    };
+    const cloudByKey = new Map<string, QueueTrackItem>();
+    for (const c of recentTracks) {
+      const k = normKey(c);
+      if (k !== "|" && !cloudByKey.has(k)) cloudByKey.set(k, c);
+    }
+    const merged: QueueTrackItem[] = [];
+    const seenUri = new Set<string>();
+    const seenKey = new Set<string>();
+    const pushDedup = (raw: QueueTrackItem, enrichFromCloud: boolean) => {
+      const k = normKey(raw);
+      const cloudMatch = enrichFromCloud && !raw.uri ? cloudByKey.get(k) : undefined;
+      const item: QueueTrackItem = cloudMatch
+        ? {
+            ...cloudMatch,
+            cover_url: raw.cover_url || cloudMatch.cover_url,
+            hd_cover_url: raw.hd_cover_url || cloudMatch.hd_cover_url,
+            added_at: raw.added_at || cloudMatch.added_at,
+          }
+        : raw;
+      const u = item.uri || (item.id && !item.id.startsWith("local-") ? `spotify:track:${item.id}` : "");
+      if ((u && seenUri.has(u)) || (k !== "|" && seenKey.has(k))) return;
+      if (u) seenUri.add(u);
+      if (k !== "|") seenKey.add(k);
+      merged.push(item);
+    };
+    for (const h of history) pushDedup(h, true);
+    for (const r of recentTracks) pushDedup(r, false);
+    return withStableQueueKeys(merged.slice(0, 40));
+  }, [recentTracks, history]);
 
   const baseDims = useMemo(() => {
     if (effectiveMode === "idle") {
@@ -2914,19 +2923,29 @@ export function DynamicIsland({
 
   const effectiveScale = effectiveMode === "expanded" ? Math.min(uiScale, maxFitScale) : 1;
 
+  const currentDpr = Math.max(
+    1,
+    typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1
+  );
+
+  // Single-source-of-truth exact physical-pixel shell dimensions (floored so shell NEVER exceeds
+  // inner zoomed content by +1px on fractional uiScale x DPI, eliminating both 1px cover seams
+  // and `restRect` vs `targetW/H` endpoint snaps across every mode & dock position!)
   const dims = useMemo(() => {
     if (effectiveScale === 1) return baseDims;
     return {
-      width: Math.round(baseDims.width * effectiveScale),
-      height: Math.round(baseDims.height * effectiveScale),
+      width: Math.floor(baseDims.width * effectiveScale * currentDpr + 1e-6) / currentDpr,
+      height: Math.floor(baseDims.height * effectiveScale * currentDpr + 1e-6) / currentDpr,
       borderRadius: Math.round(baseDims.borderRadius * effectiveScale),
       offsetX: Math.round(baseDims.offsetX * effectiveScale),
     };
-  }, [baseDims, effectiveScale]);
+  }, [baseDims, effectiveScale, currentDpr]);
 
-  const smallDrawerBaseH = drawerOpen ? Math.round(214 * effectiveScale) : 0;
-  const posterBaseW = Math.round(300 * effectiveScale);
-  const posterDrawerW = Math.round(328 * effectiveScale);
+  const smallDrawerBaseH = drawerOpen
+    ? Math.floor(214 * effectiveScale * currentDpr + 1e-6) / currentDpr
+    : 0;
+  const posterBaseW = Math.floor(300 * effectiveScale * currentDpr + 1e-6) / currentDpr;
+  const posterDrawerW = Math.floor(328 * effectiveScale * currentDpr + 1e-6) / currentDpr;
   const posterUnfoldLeft = useMemo(
     () =>
       isTauri
@@ -2947,7 +2966,8 @@ export function DynamicIsland({
         posterSideOpen,
         smallDrawerBaseH,
         posterBaseW,
-        posterUnfoldLeft
+        posterUnfoldLeft,
+        currentDpr
       ),
     [
       dockPos,
@@ -2960,6 +2980,7 @@ export function DynamicIsland({
       smallDrawerBaseH,
       posterBaseW,
       posterUnfoldLeft,
+      currentDpr,
     ]
   );
 
@@ -2968,6 +2989,13 @@ export function DynamicIsland({
   const wMV = useMotionValue(dims.width);
   const hMV = useMotionValue(dims.height);
   const rMV = useMotionValue(dims.borderRadius);
+  // Raw spring drivers snapped to exact physical device pixels (`Math.round(v * dpr) / dpr`)
+  // before committing to `xMV/yMV/wMV/hMV`, eliminating Blink layout vs GPU compositor ±1px jitter!
+  const xRawMV = useMotionValue(isTauri ? restRect.left : dims.offsetX);
+  const yRawMV = useMotionValue(isTauri ? restRect.top : 0);
+  const wRawMV = useMotionValue(dims.width);
+  const hRawMV = useMotionValue(dims.height);
+  const prevMorphShapeRef = useRef({ effectiveMode, isPoster, posterSideOpen, drawerOpen });
 
   const visScaleMV = useMotionValue(visible ? 1 : 0.72);
   const visOpacityMV = useMotionValue(visible ? 1 : 0);
@@ -2997,88 +3025,247 @@ export function DynamicIsland({
     };
   }, [visible, visScaleMV, visOpacityMV]);
 
-  // Track overlay work-area viewport size (DPI / monitor changes) without flying across screen on resize
+  // Track overlay work-area viewport size (DPI / monitor changes) without flying across screen on resize.
+  // CRITICAL: Only arm `skipAnimNextRef` when dimensions ACTUALLY change — never on cold-start mount
+  // when `window.innerWidth/innerHeight` already matches initial state, otherwise the very first Pill
+  // hover consumes the stale flag and hard-cuts instead of animating smoothly!
   useEffect(() => {
     if (!isTauri) return;
     const onResize = () => {
-      skipAnimNextRef.current = true;
-      setViewSize({ w: window.innerWidth, h: window.innerHeight });
+      const nextW = window.innerWidth;
+      const nextH = window.innerHeight;
+      setViewSize((prev) => {
+        if (prev.w === nextW && prev.h === nextH) return prev;
+        skipAnimNextRef.current = true;
+        return { w: nextW, h: nextH };
+      });
     };
     onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [isTauri]);
 
-  // Single-engine synchronous 120-240fps geometry + right/bottom edge lock-step morphing:
-  // Eliminates dual-spring phase lag (`x` vs `width`) that caused right-edge jitter & ghosting!
+  // Single-engine physical-pixel-locked 120-240fps geometry morphing:
+  // Snaps both layout (`width`/`height`) and GPU transform (`x`/`y`) to exact integer physical pixels
+  // on every frame (`Math.round(v * dpr) / dpr`) with exact edge/center anchoring so Small↔Big Card
+  // switches and Big Card side-panel unfolds NEVER jitter by ±1px at 100%/125%/150%/200% DPI!
   useLayoutEffect(() => {
     if (isDraggingRef.current) return;
+
+    const dpr = currentDpr;
+    const snapPhys = (v: number) => Math.round(v * dpr) / dpr;
+    const targetW = dims.width;
+    const targetH = dims.height;
+    const targetX = isTauri ? restRect.left : dims.offsetX;
+    const targetY = isTauri ? restRect.top : 0;
+    const targetWPhys = Math.round(targetW * dpr);
+    const targetHPhys = Math.round(targetH * dpr);
+    const targetXPhys = Math.round(targetX * dpr);
+    const targetYPhys = Math.round(targetY * dpr);
+    const targetRightPhys = targetXPhys + targetWPhys;
+    const targetBottomPhys = targetYPhys + targetHPhys;
+    const targetWSnapped = targetWPhys / dpr;
+    const targetHSnapped = targetHPhys / dpr;
+    const targetXSnapped = targetXPhys / dpr;
+    const targetYSnapped = targetYPhys / dpr;
 
     if (!hasMountedPosRef.current || skipAnimNextRef.current || promoPreset?.instantGeometry) {
       hasMountedPosRef.current = true;
       skipAnimNextRef.current = false;
-      xMV.set(isTauri ? restRect.left : dims.offsetX);
-      yMV.set(isTauri ? restRect.top : 0);
-      wMV.set(dims.width);
-      hMV.set(dims.height);
+      prevMorphShapeRef.current = { effectiveMode, isPoster, posterSideOpen, drawerOpen };
+      xRawMV.jump(targetXSnapped);
+      yRawMV.jump(targetYSnapped);
+      wRawMV.jump(targetWSnapped);
+      hRawMV.jump(targetHSnapped);
+      xMV.set(targetXSnapped);
+      yMV.set(targetYSnapped);
+      wMV.set(targetWSnapped);
+      hMV.set(targetHSnapped);
       rMV.set(dims.borderRadius);
       return;
     }
 
+    // Re-sync raw drivers cleanly to exact current values so sub-pixel residuals (<1.5px)
+    // can NEVER cause a 1px micro-jump on stationary axes (e.g. Small Card `yMV` on drawer open!)
+    if (Math.abs(xRawMV.get() - xMV.get()) > 0.05) xRawMV.jump(xMV.get());
+    if (Math.abs(yRawMV.get() - yMV.get()) > 0.05) yRawMV.jump(yMV.get());
+    if (Math.abs(wRawMV.get() - wMV.get()) > 0.05) wRawMV.jump(wMV.get());
+    if (Math.abs(hRawMV.get() - hMV.get()) > 0.05) hRawMV.jump(hMV.get());
+
+    const prevShape = prevMorphShapeRef.current;
+    const isPosterDrawerOpen =
+      !reboundPendingRef.current &&
+      prevShape.effectiveMode === effectiveMode &&
+      prevShape.isPoster === isPoster &&
+      isPoster &&
+      !prevShape.posterSideOpen &&
+      posterSideOpen;
+    prevMorphShapeRef.current = { effectiveMode, isPoster, posterSideOpen, drawerOpen };
+
     const useRebound = reboundPendingRef.current;
     reboundPendingRef.current = false;
-    // Use the exact same spring across all 5 axes during magnetic snap rebound so edge-dock morphs stay in harmonic lockstep
-    const activeSpring = useRebound ? REBOUND_SPRING : SPRING_TRANSITION;
+    // DPI-matched spring rest thresholds (`< 0.5` physical px) stop the spring the instant
+    // quantization lands on the final physical pixel — eliminating delayed 1px post-morph tail ticks!
+    const geomSpring = useRebound
+      ? { ...REBOUND_SPRING, restDelta: 0.45 / dpr, restSpeed: 2.2 }
+      : isPosterDrawerOpen
+        ? DRAWER_OPEN_TRANSITION
+        : { ...SPRING_TRANSITION, restDelta: 0.45 / dpr, restSpeed: 2.2 };
+    const radiusSpring = useRebound
+      ? REBOUND_SPRING
+      : isPosterDrawerOpen
+        ? DRAWER_OPEN_TRANSITION
+        : SPRING_TRANSITION;
     const anims: Array<{ stop: () => void }> = [];
 
-    const rightAnchorX =
-      isPoster && posterUnfoldLeft ? restRect.left + dims.width : viewSize.w - EDGE_MARGIN;
-    const bottomAnchorY = viewSize.h - EDGE_MARGIN;
+    const rightAnchorX = targetRightPhys / dpr;
+    const bottomAnchorY = targetBottomPhys / dpr;
 
-    // Exact sub-pixel right-edge lock: couple `x(t) = rightAnchorX - w(t)` on every animation frame
-    // Covers BOTH right-docked cards AND free-floating Big Cards unfolding their drawer to the left!
+    // Exact integer physical right-edge lock: `xPhys + wPhys === targetRightPhys` (0.000px drift & 0px endpoint snap!)
     const lockRightEdge =
       isTauri &&
       (isRightDocked || (isPoster && posterUnfoldLeft)) &&
       !useRebound &&
-      Math.abs(xMV.get() + wMV.get() - rightAnchorX) <= 4;
+      Math.abs(xMV.get() + wMV.get() - rightAnchorX) <= 4 &&
+      Math.abs(wMV.get() - targetWSnapped) > 0.5;
 
-    // Exact sub-pixel bottom-edge lock: couple `y(t) = bottomAnchorY - h(t)` on every animation frame
+    // Symmetric even-delta horizontal-center lock: `wPhys = targetWPhys + 2k` and `xPhys = targetXPhys - k`
+    // so BOTH edges move symmetrically by 1 physical px per tick, `wPhys` preserves exact target parity
+    // on every frame, and `xPhys + wPhys/2` cancels `k` to 0.000px against CSS `left: 50%` at all DPIs!
+    const curCenterX = xMV.get() + wMV.get() / 2;
+    const targetCenterX = targetXSnapped + targetWSnapped / 2;
+    const lockCenterX =
+      isTauri &&
+      !lockRightEdge &&
+      !useRebound &&
+      Math.abs(curCenterX - targetCenterX) <= 4 &&
+      Math.abs(wMV.get() - targetWSnapped) > 0.5;
+
+    // Exact integer physical bottom-edge lock: `yPhys + hPhys === targetBottomPhys` (0.000px drift & 0px endpoint snap!)
     const lockBottomEdge =
       isTauri &&
       isBottomDocked &&
       !useRebound &&
-      Math.abs(yMV.get() + hMV.get() - bottomAnchorY) <= 3;
+      Math.abs(yMV.get() + hMV.get() - bottomAnchorY) <= 4 &&
+      Math.abs(hMV.get() - targetHSnapped) > 0.5;
 
-    anims.push(
-      animate(wMV, dims.width, {
-        ...activeSpring,
-        onUpdate: lockRightEdge
-          ? (latestW) => {
-              if (!isDraggingRef.current) xMV.set(rightAnchorX - latestW);
+    // Symmetric even-delta vertical-center lock: `hPhys = targetHPhys + 2k` and `yPhys = targetYPhys - k`
+    const curCenterY = yMV.get() + hMV.get() / 2;
+    const targetCenterY = targetYSnapped + targetHSnapped / 2;
+    const lockCenterY =
+      isTauri &&
+      !lockBottomEdge &&
+      !useRebound &&
+      Math.abs(curCenterY - targetCenterY) <= 4 &&
+      Math.abs(hMV.get() - targetHSnapped) > 0.5;
+
+    if (Math.abs(wMV.get() - targetWSnapped) > 0.05) {
+      anims.push(
+        animate(wRawMV, targetWSnapped, {
+          ...geomSpring,
+          onUpdate: (latestW) => {
+            if (isDraggingRef.current) return;
+            if (lockCenterX) {
+              const diffPhys = Math.round(((latestW - targetWSnapped) * dpr) / 2) * 2;
+              const wPhys = Math.max(2, targetWPhys + diffPhys);
+              wMV.set(wPhys / dpr);
+              const nextX = (targetXPhys - diffPhys / 2) / dpr;
+              xMV.set(nextX);
+              xRawMV.jump(nextX);
+            } else {
+              const wPhys = Math.round(latestW * dpr);
+              wMV.set(wPhys / dpr);
+              if (lockRightEdge) {
+                const nextX = (targetRightPhys - wPhys) / dpr;
+                xMV.set(nextX);
+                xRawMV.jump(nextX);
+              }
             }
-          : undefined,
-      })
-    );
-
-    anims.push(
-      animate(hMV, dims.height, {
-        ...activeSpring,
-        onUpdate: lockBottomEdge
-          ? (latestH) => {
-              if (!isDraggingRef.current) yMV.set(bottomAnchorY - latestH);
+          },
+          onComplete: () => {
+            if (isDraggingRef.current) return;
+            wMV.set(targetWSnapped);
+            wRawMV.jump(targetWSnapped);
+            if (lockRightEdge || lockCenterX) {
+              xMV.set(targetXSnapped);
+              xRawMV.jump(targetXSnapped);
             }
-          : undefined,
-      })
-    );
-
-    anims.push(animate(rMV, dims.borderRadius, activeSpring));
-
-    if (!lockRightEdge) {
-      anims.push(animate(xMV, isTauri ? restRect.left : dims.offsetX, activeSpring));
+          },
+        })
+      );
     }
-    if (isTauri && !lockBottomEdge) {
-      anims.push(animate(yMV, restRect.top, activeSpring));
+
+    if (Math.abs(hMV.get() - targetHSnapped) > 0.05) {
+      anims.push(
+        animate(hRawMV, targetHSnapped, {
+          ...geomSpring,
+          onUpdate: (latestH) => {
+            if (isDraggingRef.current) return;
+            if (lockCenterY) {
+              const diffPhys = Math.round(((latestH - targetHSnapped) * dpr) / 2) * 2;
+              const hPhys = Math.max(2, targetHPhys + diffPhys);
+              hMV.set(hPhys / dpr);
+              const nextY = (targetYPhys - diffPhys / 2) / dpr;
+              yMV.set(nextY);
+              yRawMV.jump(nextY);
+            } else {
+              const hPhys = Math.round(latestH * dpr);
+              hMV.set(hPhys / dpr);
+              if (lockBottomEdge) {
+                const nextY = (targetBottomPhys - hPhys) / dpr;
+                yMV.set(nextY);
+                yRawMV.jump(nextY);
+              }
+            }
+          },
+          onComplete: () => {
+            if (isDraggingRef.current) return;
+            hMV.set(targetHSnapped);
+            hRawMV.jump(targetHSnapped);
+            if (lockBottomEdge || lockCenterY) {
+              yMV.set(targetYSnapped);
+              yRawMV.jump(targetYSnapped);
+            }
+          },
+        })
+      );
+    }
+
+    if (Math.abs(rMV.get() - dims.borderRadius) > 0.05) {
+      anims.push(animate(rMV, dims.borderRadius, radiusSpring));
+    }
+
+    if (!lockRightEdge && !lockCenterX && Math.abs(xMV.get() - targetXSnapped) > 0.05) {
+      anims.push(
+        animate(xRawMV, targetXSnapped, {
+          ...geomSpring,
+          onUpdate: (latestX) => {
+            if (!isDraggingRef.current) xMV.set(snapPhys(latestX));
+          },
+          onComplete: () => {
+            if (!isDraggingRef.current) {
+              xMV.set(targetXSnapped);
+              xRawMV.jump(targetXSnapped);
+            }
+          },
+        })
+      );
+    }
+    if (isTauri && !lockBottomEdge && !lockCenterY && Math.abs(yMV.get() - targetYSnapped) > 0.05) {
+      anims.push(
+        animate(yRawMV, targetYSnapped, {
+          ...geomSpring,
+          onUpdate: (latestY) => {
+            if (!isDraggingRef.current) yMV.set(snapPhys(latestY));
+          },
+          onComplete: () => {
+            if (!isDraggingRef.current) {
+              yMV.set(targetYSnapped);
+              yRawMV.jump(targetYSnapped);
+            }
+          },
+        })
+      );
     }
 
     return () => {
@@ -3088,7 +3275,10 @@ export function DynamicIsland({
     isTauri,
     isRightDocked,
     isBottomDocked,
+    effectiveMode,
     isPoster,
+    posterSideOpen,
+    drawerOpen,
     posterUnfoldLeft,
     viewSize.w,
     viewSize.h,
@@ -3098,12 +3288,17 @@ export function DynamicIsland({
     dims.height,
     dims.borderRadius,
     dims.offsetX,
+    currentDpr,
     snapTick,
     xMV,
     yMV,
     wMV,
     hMV,
     rMV,
+    xRawMV,
+    yRawMV,
+    wRawMV,
+    hRawMV,
   ]);
 
   // Sync exact logical hitbox rect to Rust click-through poller
@@ -3111,6 +3306,82 @@ export function DynamicIsland({
     if (!isTauri) return;
     onBoundsChange?.(restRect.left, restRect.top, dims.width, dims.height);
   }, [isTauri, restRect.left, restRect.top, dims.width, dims.height, onBoundsChange]);
+
+  // Dual-Track 120fps GPU FLIP Cross-Glide when an open Big Card + Side Drawer swaps left <-> right
+  // on magnetic edge snap: Main Poster glides cleanly across the upper track (328px, solid) while the
+  // Side Drawer tucks behind and re-emerges from the opposite edge with zero transparent text overlap!
+  useLayoutEffect(() => {
+    const nowOpen = isPoster && posterSideOpen;
+    const prev = prevPosterSwapRef.current;
+    prevPosterSwapRef.current = { open: nowOpen, unfoldLeft: posterUnfoldLeft };
+
+    if (!nowOpen) {
+      for (const a of posterSwapAnimsRef.current) a.cancel();
+      posterSwapAnimsRef.current = [];
+      return;
+    }
+
+    if (
+      !prev.open ||
+      prev.unfoldLeft === posterUnfoldLeft ||
+      promoPreset?.instantGeometry
+    ) {
+      return;
+    }
+
+    for (const a of posterSwapAnimsRef.current) a.cancel();
+    posterSwapAnimsRef.current = [];
+
+    const posterEl = posterCardRef.current;
+    const sideEl = posterSidePanelRef.current;
+    const running: Animation[] = [];
+
+    const posterStartX = posterUnfoldLeft ? -328 : 328;
+    if (posterEl) {
+      posterEl.style.zIndex = "4";
+      const anim = posterEl.animate(
+        [
+          { transform: `translate3d(${posterStartX}px, 0, 0)` },
+          { transform: "translate3d(0px, 0, 0)" },
+        ],
+        {
+          duration: 420,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          fill: "none",
+        }
+      );
+      const resetZ = () => {
+        if (posterCardRef.current === posterEl) {
+          posterEl.style.zIndex = "";
+        }
+      };
+      anim.onfinish = resetZ;
+      anim.oncancel = resetZ;
+      running.push(anim);
+    }
+
+    if (sideEl) {
+      const oldStartX = posterUnfoldLeft ? 300 : -300;
+      const oldTuckX = posterUnfoldLeft ? 246 : -246;
+      const newEmergeX = posterUnfoldLeft ? 44 : -44;
+      const anim = sideEl.animate(
+        [
+          { transform: `translate3d(${oldStartX}px, 0, 0)`, opacity: 1, offset: 0 },
+          { transform: `translate3d(${oldTuckX}px, 0, 0)`, opacity: 0, offset: 0.28 },
+          { transform: `translate3d(${newEmergeX}px, 0, 0)`, opacity: 0, offset: 0.5 },
+          { transform: "translate3d(0px, 0, 0)", opacity: 1, offset: 1 },
+        ],
+        {
+          duration: 440,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          fill: "none",
+        }
+      );
+      running.push(anim);
+    }
+
+    posterSwapAnimsRef.current = running;
+  }, [isPoster, posterSideOpen, posterUnfoldLeft, promoPreset?.instantGeometry]);
 
   // Listen for tray "Reset Position to Top-Center"
   useEffect(() => {
@@ -3433,6 +3704,8 @@ export function DynamicIsland({
       isDraggingRef.current = true;
       xMV.stop();
       yMV.stop();
+      xRawMV.stop();
+      yRawMV.stop();
       if (enterTimerRef.current !== null) {
         window.clearTimeout(enterTimerRef.current);
         enterTimerRef.current = null;
@@ -3529,20 +3802,29 @@ export function DynamicIsland({
     return idx;
   }, [lyrics.lines, lyrics.synced, media.positionSec, lyricOffsetSec]);
 
-  // Unified 120fps GPU FLIP Lyric Motion Engine across ALL 3 styles (Beam / Wave / Center):
-  // - Eliminates main-thread integer scrollTop stepping & scroll-event layout thrashing
-  // - Every visible line starts at its exact previous screen pixel and glides purely on GPU translate3d
+  // Unified Cohesive Whole-Canvas GPU Lyric Scroll Engine across ALL 3 styles (Beam / Wave / Sweep):
+  // - Treats every lyric line in the viewport as ONE single floating sheet (`.lyrics-sheet`)
+  // - Uses Web Animations API (`780ms`, gentle S-curve `cubic-bezier(0.38, 0.04, 0.22, 1)`) so rapid
+  //   consecutive lines seamlessly blend from the exact live interpolated Y (`m42`) with ZERO frame-jump
+  //   or visual shock, while top/bottom CSS alpha feather masks dissolve entering/exiting lines softly!
   useLayoutEffect(() => {
     const lyricsVisible =
       (isPoster && sidePanel === "lyrics") || (!isPoster && drawer === "lyrics");
     const justOpened = lyricsVisible && !wasLyricsVisibleRef.current;
     wasLyricsVisibleRef.current = lyricsVisible;
 
-    if (!lyricsVisible) return;
+    if (!lyricsVisible) {
+      if (lyricsAnimRef.current) {
+        lyricsAnimRef.current.cancel();
+        lyricsAnimRef.current = null;
+      }
+      return;
+    }
 
     const container = lyricsScrollRef.current;
+    const sheet = lyricsSheetRef.current;
     const target = activeLyricRef.current;
-    if (!container || !target) return;
+    if (!container || !sheet || !target) return;
 
     if (
       !justOpened &&
@@ -3552,81 +3834,95 @@ export function DynamicIsland({
     }
 
     const z = effectiveScale;
-    const cRect = container.getBoundingClientRect();
-    const tRect = target.getBoundingClientRect();
-    const targetCenterInScroll =
-      container.scrollTop + (tRect.top - cRect.top) / z + tRect.height / (2 * z);
-
     const settledH = isPoster ? 416 : 216;
     const viewH = justOpened ? Math.max(container.clientHeight, settledH) : container.clientHeight;
     if (viewH < 40) return;
 
+    // Capture exact live visual Y offset BEFORE cancelling any in-flight glide so consecutive
+    // lyric transitions blend seamlessly at 120fps with zero jump!
+    let liveOffsetY = 0;
+    if (!justOpened && lyricsAnimRef.current) {
+      const m = new DOMMatrixReadOnly(window.getComputedStyle(sheet).transform);
+      if (Number.isFinite(m.m42)) {
+        liveOffsetY = m.m42;
+      }
+    }
+    if (lyricsAnimRef.current) {
+      lyricsAnimRef.current.cancel();
+      lyricsAnimRef.current = null;
+    }
+    sheet.style.transform = "";
+
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const targetCenterInScroll =
+      container.scrollTop + (tRect.top - cRect.top) / z + tRect.height / (2 * z);
     const maxScroll = Math.max(0, container.scrollHeight - viewH);
     const nextTop = Math.max(0, Math.min(maxScroll, targetCenterInScroll - viewH / 2));
 
-    const rows = Array.from(container.querySelectorAll<HTMLElement>(".lyric-row"));
-    const clipTop = cRect.top;
-    const clipBottom = cRect.top + viewH * z;
-    const clipMargin = 4 * z;
-    const syncClippedRows = () => {
-      for (const el of rows) {
-        if (el === target) {
-          el.classList.remove("is-edge-clipped");
-          continue;
-        }
-        const r = el.getBoundingClientRect();
-        // Hide any whole lyric line whose text ink would be sliced at the top or bottom edge
-        // (immune to 2-line/3-line wrapped lyrics on BOTH Small Card and Big Card across all 3 styles!)
-        const clipped = r.top + clipMargin < clipTop || r.bottom - clipMargin > clipBottom;
-        el.classList.toggle("is-edge-clipped", clipped);
+    if (justOpened) {
+      container.scrollTop = nextTop;
+      return;
+    }
+
+    const scrollDelta = nextTop - container.scrollTop;
+    const startOffsetY = Math.max(-280, Math.min(280, liveOffsetY + scrollDelta));
+    if (Math.abs(startOffsetY) < 0.5) {
+      container.scrollTop = nextTop;
+      return;
+    }
+
+    container.scrollTop = nextTop;
+    const anim = sheet.animate(
+      [
+        { transform: `translate3d(0, ${startOffsetY.toFixed(2)}px, 0)` },
+        { transform: "translate3d(0, 0px, 0)" },
+      ],
+      {
+        duration: 780,
+        easing: "cubic-bezier(0.38, 0.04, 0.22, 1)",
+        fill: "none",
+      }
+    );
+    lyricsAnimRef.current = anim;
+    anim.onfinish = () => {
+      if (lyricsAnimRef.current === anim) {
+        lyricsAnimRef.current = null;
+      }
+    };
+    anim.oncancel = () => {
+      if (lyricsAnimRef.current === anim) {
+        lyricsAnimRef.current = null;
       }
     };
 
-    if (justOpened) {
-      container.scrollTop = nextTop;
-      syncClippedRows();
-      return;
-    }
-
-    const delta = nextTop - container.scrollTop;
-    if (Math.abs(delta) < 0.5) {
-      syncClippedRows();
-      return;
-    }
-
-    const minIdx = Math.max(0, activeLyricIdx - 8);
-    const maxIdx = Math.min(rows.length - 1, activeLyricIdx + 10);
-    const visible = rows.slice(minIdx, maxIdx + 1);
-
-    // 1. FIRST: capture exact current on-screen Y of every visible line
-    const prevTops = visible.map((el) => el.getBoundingClientRect().top);
-
-    // 2. LAST: commit new scrollTop synchronously before paint
-    container.scrollTop = nextTop;
-    for (const el of visible) {
-      el.style.transition = "none";
-      el.style.transform = "translate3d(0, 0px, 0)";
-    }
-
-    // Evaluate final resting visibility while rows sit at exact destination scroll coordinates
-    syncClippedRows();
-
-    // 3. INVERT: compensate back to exact previous pixel (0.0px jump, zero dip!)
-    const deltas = visible.map((el, i) => {
-      const newTop = el.getBoundingClientRect().top;
-      return Math.max(-240, Math.min(240, prevTops[i] - newTop));
-    });
-    for (let i = 0; i < visible.length; i++) {
-      visible[i].style.transform = `translate3d(0, ${deltas[i].toFixed(2)}px, 0)`;
-    }
-
-    // Flush inverted state before paint, then release into pure GPU compositor transition
-    void container.offsetHeight;
-
-    // 4. PLAY: smooth GPU-composited sub-pixel glide to resting position
-    for (const el of visible) {
-      el.style.transition = "";
-      el.style.transform = "";
+    // Wave (涟漪) signature overlay: on top of the silky whole-sheet glide, propagate a soft
+    // liquid ripple outward from the newly sung line so Style 2 stays unmistakably distinct from Beam!
+    if (lyricMotionMode === "wave") {
+      const dir = scrollDelta >= 0 ? 1 : -1;
+      const rows = Array.from(sheet.querySelectorAll<HTMLElement>(".lyric-row"));
+      const minI = Math.max(0, activeLyricIdx - 5);
+      const maxI = Math.min(rows.length - 1, activeLyricIdx + 6);
+      for (let i = minI; i <= maxI; i++) {
+        const dist = Math.abs(i - activeLyricIdx);
+        if (dist === 0) continue;
+        const rowEl = rows[i];
+        const amp = Math.min(11, 4.5 + dist * 1.45) * dir;
+        const delayMs = Math.min(150, dist * 28);
+        rowEl.animate(
+          [
+            { transform: "translate3d(0, 0px, 0)" },
+            { transform: `translate3d(0, ${amp.toFixed(1)}px, 0)`, offset: 0.34 },
+            { transform: "translate3d(0, 0px, 0)" },
+          ],
+          {
+            duration: 840,
+            delay: delayMs,
+            easing: "cubic-bezier(0.37, 0, 0.22, 1)",
+            fill: "none",
+          }
+        );
+      }
     }
   }, [
     isPoster,
@@ -3636,6 +3932,7 @@ export function DynamicIsland({
     lyrics.lines.length,
     lyricMotionMode,
     lyricReturnTick,
+    effectiveScale,
   ]);
 
   const clearTimers = () => {
@@ -3702,11 +3999,13 @@ export function DynamicIsland({
   }, []);
 
   const pauseLyricsAutoScroll = (scheduleReturn: boolean) => {
-    // Reveal all rows cleanly while user manually scrolls/browses lyrics
-    if (lyricsScrollRef.current) {
-      for (const el of lyricsScrollRef.current.querySelectorAll<HTMLElement>(".lyric-row.is-edge-clipped")) {
-        el.classList.remove("is-edge-clipped");
-      }
+    // Immediately yield the unified WAAPI sheet glide back to native manual scroll
+    if (lyricsAnimRef.current) {
+      lyricsAnimRef.current.cancel();
+      lyricsAnimRef.current = null;
+    }
+    if (lyricsSheetRef.current) {
+      lyricsSheetRef.current.style.transform = "";
     }
     if (lyricReturnTimerRef.current !== null) {
       window.clearTimeout(lyricReturnTimerRef.current);
@@ -4773,7 +5072,8 @@ export function DynamicIsland({
             )}
           </div>
         ) : (
-          lyrics.lines.map((line, idx) => {
+          <div ref={lyricsSheetRef} className="lyrics-sheet">
+            {lyrics.lines.map((line, idx) => {
             const isCurrent = idx === activeLyricIdx;
             const rel = activeLyricIdx >= 0 ? idx - activeLyricIdx : 0;
             const absDist = Math.abs(rel);
@@ -4823,12 +5123,6 @@ export function DynamicIsland({
               sweepPosPct = +(100 * (1 - prog)).toFixed(1);
             }
 
-            // Wave mode staggered delay (lines cascade up sequentially like Apple Music)
-            const waveStaggerMs =
-              lyricMotionMode === "wave" && absDist <= 8
-                ? Math.max(0, Math.min(240, (rel + 3) * 32))
-                : 0;
-
             return (
               <button
                 key={`${line.time_sec}-${idx}`}
@@ -4840,7 +5134,6 @@ export function DynamicIsland({
                 style={
                   {
                     "--lyric-op": rowOpacity,
-                    "--wave-delay": `${waveStaggerMs}ms`,
                     "--sweep-pos": `${sweepPosPct}%`,
                   } as React.CSSProperties
                 }
@@ -4859,24 +5152,12 @@ export function DynamicIsland({
                 <span className="lyric-line-text">{line.text}</span>
               </button>
             );
-          })
+          })}
+          </div>
         )}
       </SmoothScrollArea>
     </>
   );
-
-  const handleReshuffleQueue = () => {
-    if (queueReshuffling || !onReshuffleQueue) return;
-    const candidates = ([1, 2, 3, 4, 5, 6] as DieFace[]).filter((f) => f !== queueDieFace);
-    const nextFace = candidates[Math.floor(Math.random() * candidates.length)];
-    setQueueDieFace(nextFace);
-    saveDieFace(nextFace);
-    setQueueDieRollTick((n) => n + 1);
-    setQueueReshuffling(true);
-    void onReshuffleQueue().finally(() => {
-      setQueueReshuffling(false);
-    });
-  };
 
   const openArtistAllReleases = (artistId: string, artistName: string) => {
     pushNavHistory();
@@ -4934,21 +5215,18 @@ export function DynamicIsland({
         </div>
         <div className="drawer-header-actions">
           {byokStatus.connected && queueTab === "queue" && onReshuffleQueue && (
-            <button
-              type="button"
-              className={`flat-icon-btn queue-die-btn ${queueReshuffling ? "is-rolling" : ""}`}
-              onClick={handleReshuffleQueue}
-              disabled={queueReshuffling}
+            <QueueReshuffleDieButton
+              face={queueDieFace}
+              size={inSideCard ? 14 : 13.5}
               title={t("reshuffleQueue", locale)}
-              aria-label={t("reshuffleQueue", locale)}
-            >
-              <span
-                key={queueDieRollTick}
-                className={`queue-die-glyph ${queueDieRollTick > 0 ? "is-tumble" : ""}`}
-              >
-                <QueueReshuffleDieIcon face={queueDieFace} size={inSideCard ? 14 : 13.5} />
-              </span>
-            </button>
+              shuffleEnabled={media.shuffle}
+              onBlockedWhenShuffleOff={() => onShowToast(t("enableShuffleFirstToast", locale))}
+              onFaceChange={(nextFace) => {
+                setQueueDieFace(nextFace);
+                saveDieFace(nextFace);
+              }}
+              onReshuffle={onReshuffleQueue}
+            />
           )}
           {inSideCard && (
             <button
@@ -6694,28 +6972,28 @@ export function DynamicIsland({
   );
 
   const sidePanelDissolveKey =
-    sidePanel === "playlists"
+    renderedSidePanel === "playlists"
       ? playlistDetail
         ? `playlists-detail-${playlistDetail.id}`
         : "playlists-list"
-      : sidePanel === "queue"
+      : renderedSidePanel === "queue"
         ? `queue-${queueTab}`
-        : sidePanel === "artist"
+        : renderedSidePanel === "artist"
           ? `artist-${artistDetail?.id ?? "loading"}`
-          : sidePanel === "artist_releases"
+          : renderedSidePanel === "artist_releases"
             ? `artist-releases-${artistReleasesTarget?.id ?? "loading"}-${artistReleasesGroup}`
-            : sidePanel === "album"
+            : renderedSidePanel === "album"
               ? `album-${albumDetail?.id ?? "loading"}`
-              : sidePanel;
+              : renderedSidePanel;
 
   const compactDrawerDissolveKey =
-    drawer === "playlists"
+    renderedDrawer === "playlists"
       ? playlistDetail
         ? `playlists-detail-${playlistDetail.id}`
         : "playlists-list"
-      : drawer === "queue"
+      : renderedDrawer === "queue"
         ? `queue-${queueTab}`
-        : drawer;
+        : renderedDrawer;
 
   const renderToastOverlay = (anchorSidePanel = false) => {
     const confirmOpen = Boolean(confirmAction);
@@ -6838,6 +7116,7 @@ export function DynamicIsland({
               ? 0.38
               : 0.14
         }
+        surfaceMode={isPoster || effectiveMode === "expanded" ? "card" : "pill"}
         isPlaying={visible && media.isPlaying}
         waterEnabled={visible && liquidActive}
         dropQueueRef={dropQueueRef}
@@ -6967,13 +7246,15 @@ export function DynamicIsland({
           {isPoster && (
             <motion.div
               key="poster-layout"
-              className={`poster-shell-row ${posterUnfoldLeft ? "is-dock-right" : ""}`}
+              className={`poster-shell-row ${posterSideOpen ? "has-side-panel" : ""} ${
+                posterUnfoldLeft ? "is-dock-right" : ""
+              } ${promoPreset?.instantGeometry ? "is-instant-geo" : ""}`}
               style={
-                uiScale !== 1
+                effectiveScale !== 1
                   ? ({
-                      width: baseDims.width,
-                      height: baseDims.height,
-                      zoom: uiScale,
+                      minWidth: 300,
+                      height: 494,
+                      zoom: effectiveScale,
                     } as MotionStyle)
                   : undefined
               }
@@ -6982,16 +7263,13 @@ export function DynamicIsland({
               animate="animate"
               exit="exit"
             >
-              <div className="island-poster">
+              <div ref={posterCardRef} className="island-poster">
                 <div className="poster-hero">
                   <div className="poster-hero-mask">
                     <div className="poster-hero-main">
                       <div className="poster-hero-zoom">
                         {renderDissolveCover("poster-hero-img", "poster-hero-placeholder")}
                       </div>
-                    </div>
-                    <div className="poster-hero-bleed" aria-hidden="true">
-                      {renderDissolveCover("poster-hero-bleed-img", "poster-hero-placeholder")}
                     </div>
                   </div>
                   <div className="poster-hero-fade" />
@@ -7209,47 +7487,55 @@ export function DynamicIsland({
                 </div>
               </div>
 
-              <AnimatePresence>
+              <AnimatePresence custom={posterUnfoldLeft ? 328 : -328}>
                 {posterSideOpen && (
                   <motion.div
+                    ref={posterSidePanelRef}
                     key="poster-side-shell"
-                    className="poster-side-panel"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    className="poster-side-clip"
+                    custom={posterUnfoldLeft ? 328 : -328}
+                    initial={promoPreset?.instantGeometry ? false : "initial"}
+                    animate="animate"
+                    exit="exit"
+                    variants={DRAWER_CLIP_VARIANTS}
                   >
-                    <div className="panel-dissolve-stage">
-                      <AnimatePresence mode="sync" initial={false}>
-                        <motion.div
-                          key={sidePanelDissolveKey}
-                          className="panel-dissolve-layer"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={PANEL_DISSOLVE_TRANSITION}
-                        >
-                          {sidePanel === "lyrics" && (
-                            <div className="side-panel-inner">{renderLyricsBody(true)}</div>
-                          )}
-                          {sidePanel === "queue" && (
-                            <div className="side-panel-inner">{renderQueueBody(true)}</div>
-                          )}
-                          {sidePanel === "playlists" && (
-                            <div className="side-panel-inner">{renderPlaylistsBody(true)}</div>
-                          )}
-                          {sidePanel === "devices" && (
-                            <div className="side-panel-inner">{renderDevicesBody(true)}</div>
-                          )}
-                          {sidePanel === "add_playlist" && (
-                            <div className="side-panel-inner">{renderAddToPlaylistBody(true)}</div>
-                          )}
-                          {sidePanel === "artist" && renderArtistSideCard()}
-                          {sidePanel === "artist_releases" && renderArtistReleasesSideCard()}
-                          {sidePanel === "album" && renderAlbumSideCard()}
-                        </motion.div>
-                      </AnimatePresence>
-                    </div>
+                    <motion.div
+                      className="poster-side-panel"
+                      custom={posterUnfoldLeft ? 328 : -328}
+                      variants={POSTER_DRAWER_SLIDE_VARIANTS}
+                    >
+                      <div className="panel-dissolve-stage">
+                        <AnimatePresence mode="sync" initial={false}>
+                          <motion.div
+                            key={sidePanelDissolveKey}
+                            className="panel-dissolve-layer"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={PANEL_DISSOLVE_TRANSITION}
+                          >
+                            {renderedSidePanel === "lyrics" && (
+                              <div className="side-panel-inner">{renderLyricsBody(true)}</div>
+                            )}
+                            {renderedSidePanel === "queue" && (
+                              <div className="side-panel-inner">{renderQueueBody(true)}</div>
+                            )}
+                            {renderedSidePanel === "playlists" && (
+                              <div className="side-panel-inner">{renderPlaylistsBody(true)}</div>
+                            )}
+                            {renderedSidePanel === "devices" && (
+                              <div className="side-panel-inner">{renderDevicesBody(true)}</div>
+                            )}
+                            {renderedSidePanel === "add_playlist" && (
+                              <div className="side-panel-inner">{renderAddToPlaylistBody(true)}</div>
+                            )}
+                            {renderedSidePanel === "artist" && renderArtistSideCard()}
+                            {renderedSidePanel === "artist_releases" && renderArtistReleasesSideCard()}
+                            {renderedSidePanel === "album" && renderAlbumSideCard()}
+                          </motion.div>
+                        </AnimatePresence>
+                      </div>
+                    </motion.div>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -7264,11 +7550,11 @@ export function DynamicIsland({
               key="expanded"
               className={`island-expanded ${keepDrawerLayout ? "has-drawer" : ""}`}
               style={
-                uiScale !== 1
+                effectiveScale !== 1
                   ? ({
                       width: baseDims.width,
                       height: keepDrawerLayout ? 468 : baseDims.height,
-                      zoom: uiScale,
+                      zoom: effectiveScale,
                     } as MotionStyle)
                   : undefined
               }
@@ -7546,30 +7832,35 @@ export function DynamicIsland({
                 {drawer !== "none" && (
                   <motion.div
                     key="compact-drawer-shell"
-                    className="island-drawer"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    className="compact-drawer-clip"
+                    initial={promoPreset?.instantGeometry ? false : "initial"}
+                    animate="animate"
+                    exit="exit"
+                    variants={DRAWER_CLIP_VARIANTS}
                   >
-                    <div className="panel-dissolve-stage">
-                      <AnimatePresence mode="sync" initial={false}>
-                        <motion.div
-                          key={compactDrawerDissolveKey}
-                          className="panel-dissolve-layer"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={PANEL_DISSOLVE_TRANSITION}
-                        >
-                          {drawer === "lyrics" && renderLyricsBody(false)}
-                          {drawer === "queue" && renderQueueBody(false)}
-                          {drawer === "playlists" && renderPlaylistsBody(false)}
-                          {drawer === "devices" && renderDevicesBody(false)}
-                          {drawer === "add_playlist" && renderAddToPlaylistBody(false)}
-                        </motion.div>
-                      </AnimatePresence>
-                    </div>
+                    <motion.div
+                      className="island-drawer"
+                      variants={COMPACT_DRAWER_SLIDE_VARIANTS}
+                    >
+                      <div className="panel-dissolve-stage">
+                        <AnimatePresence mode="sync" initial={false}>
+                          <motion.div
+                            key={compactDrawerDissolveKey}
+                            className="panel-dissolve-layer"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={PANEL_DISSOLVE_TRANSITION}
+                          >
+                            {renderedDrawer === "lyrics" && renderLyricsBody(false)}
+                            {renderedDrawer === "queue" && renderQueueBody(false)}
+                            {renderedDrawer === "playlists" && renderPlaylistsBody(false)}
+                            {renderedDrawer === "devices" && renderDevicesBody(false)}
+                            {renderedDrawer === "add_playlist" && renderAddToPlaylistBody(false)}
+                          </motion.div>
+                        </AnimatePresence>
+                      </div>
+                    </motion.div>
                   </motion.div>
                 )}
               </AnimatePresence>

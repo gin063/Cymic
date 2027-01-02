@@ -4,7 +4,7 @@
 
 **An Obsidian Floating Acoustic Companion for Spotify on Windows**
 
-Built with **Tauri v2 · Rust · React 19 · TypeScript · Motion · WebGL2 · Windows SMTC · WASAPI Loopback · Spotify BYOK (PKCE)**
+Built with **Tauri v2 · Rust · React 19 · TypeScript · Motion · WebGL2 · Spotify Web Playback SDK · Windows SMTC · WASAPI Loopback · Spotify BYOK (PKCE)**
 
 [简体中文](README.md) · **English**
 
@@ -46,16 +46,17 @@ Zero generic system white menus or legacy install wizards. Both the right-click 
 
 ## Key Features
 
-- **Four-State Fluid Island & 9-Anchor Magnetic Snapping**: Horizontal Pill, Left/Right Vertical Edge Pill, Compact Acoustic Card, and 1:1 Full-Bleed Poster Card. Free drag across the desktop, 9-point edge/corner snapping, corner drag-to-scale (`75%–125%`), and click-through empty space.
+- **Built-in Lightweight Playback Engine (Default ON in v1.1, Zero Spotify Desktop Required)**: Embeds the official Spotify Web Playback SDK (Widevine DRM, up to 256 kbps AAC) directly inside Cymic as a `"Cymic"` Spotify Connect device—eliminating Spotify Desktop's heavy RAM footprint. Supports **live queue-preserving hot-switching** from the tray between Built-in Playback and Spotify Desktop (Lossless FLAC / offline cache), independent persisted volume, automatic handoff if Desktop closes mid-playback, and hardware media keys.
+- **Four-State Fluid Island & 9-Anchor Magnetic Snapping**: Horizontal Pill, Left/Right Vertical Edge Pill, Compact Acoustic Card, and 1:1 Full-Bleed Poster Card. Free drag across the desktop, 9-point edge/corner snapping, corner drag-to-scale (`75%–125%`), smooth under-card sliding drawers, physical-pixel-locked jitter-free morphing, click-through empty space, and single-instance process protection.
 - **Real-Time Audio Spectrums (WASAPI 2048-FFT)**:
   - Compact Pill: 7-bar horizontal / 5-bar vertical flat gradient mini spectrum;
-  - Small Card: Gravity Caps, Hi-Fi VFD Matrix, and Mirror Needles (hover the spectrum to switch).
-- **Multi-Source Synced Lyrics**: Local disk cache + LRCLIB concurrent timeline consensus + Kugou + NetEase fallback, supporting 3 centered styles (`Beam` / `Ripple` / `Sweep`), `±0.5s` cumulative sync nudge, wheel browsing with auto-return, and instrumental detection.
+  - Small Card: Gravity Caps, Hi-Fi VFD Matrix, and Mirror Needles (synced seamlessly in both Built-in and Desktop playback modes).
+- **Multi-Source Synced Lyrics**: Local disk cache + LRCLIB concurrent timeline consensus + Kugou + NetEase fallback, supporting 3 centered styles (`Beam` / `Ripple` / `Sweep`) with cohesive whole-canvas smooth scrolling, `±0.5s` cumulative sync nudge, wheel browsing with auto-return, and instrumental detection.
 - **Spotify BYOK (PKCE, Zero Third-Party Servers)**: Enter your own free Spotify Client ID (all credentials stay strictly on your machine) to unlock:
-  - Real-time Queue & Cloud Recent History, order-preserving queue jumps, and automatic local-track interleaving in sequential mode;
+  - **One-Click 3D Physical Reshuffle Die** in the Queue header (corner-pivot physics roll + zero-stutter full-playlist reshuffle), real-time local + cloud merged Recent History, order-preserving queue jumps, and automatic local-track interleaving in sequential mode;
   - Recently-played sorted Library with pinned Liked Songs, multi-playlist membership picker, cross-field playlist search (title / artist / album), and external playlist shortcuts;
-  - Artist & Album detail pages, seamless Spotify Connect device switching, window-scoped Spotify keyboard shortcuts, and silent background Spotify wake-up.
-- **Obsidian Craft & In-App Auto-Updater**: Opaque flat obsidian surfaces + WebGL2 dithered fluid glow (optional 180Hz shallow-water click ripples), adaptive corner badge contrast shield, custom right-click obsidian tray menu with GitHub Releases atomic hot-swap updater, and full English / Chinese localization.
+  - **Upgraded Artist & Album Experience**: Official real-time Top 10 tracks (expandable 5 → 10), All Releases secondary page with Albums/Singles filter and Grid ↔ List layout toggle, monthly listeners, individually clickable multi-artist credits & side-cascading context submenus, Spotify Connect device switching, and window-scoped keyboard shortcuts.
+- **Hybrid Obsidian Craft & In-App Auto-Updater**: Sculpted 3D pill highlights that smoothly fade into uniform restrained jewel-toned obsidian on cards (optional 180Hz shallow-water click ripples), adaptive corner badge contrast shield, custom right-click obsidian tray menu (with Built-in Player toggle and GitHub Releases atomic hot-swap updater), and full English / Chinese localization.
 
 ---
 
@@ -63,8 +64,8 @@ Zero generic system white menus or legacy install wizards. Both the right-click 
 
 Download the latest binaries from **[Releases](../../releases)**:
 
-- **Installer (Recommended)**: `Cymic_1.0.13_x64-setup.exe` — Borderless obsidian WebView2 installer with custom directory, desktop/Start Menu shortcuts, and standard Windows uninstall support.
-- **Portable (No Install)**: `Cymic_1.0.13_x64_portable.exe` — Run directly with zero registry writes; also supports in-app updates.
+- **Installer (Recommended)**: `Cymic_1.1.0_x64-setup.exe` — Borderless obsidian WebView2 installer with custom directory, desktop/Start Menu shortcuts, and standard Windows uninstall support.
+- **Portable (No Install)**: `Cymic_1.1.0_x64_portable.exe` — Run directly with zero registry writes; also supports in-app updates.
 
 > Requires Microsoft Edge WebView2 Runtime (built into Windows 11; automatically prompted on Windows 10 if absent).
 

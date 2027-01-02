@@ -1,6 +1,6 @@
 [package]
 name = "cymic-setup"
-version = "1.0.13"
+version = "1.1.0"
 edition = "2021"
 authors = ["Levi"]
 license = "MIT"

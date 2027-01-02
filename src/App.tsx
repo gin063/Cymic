@@ -12,6 +12,7 @@ import type { IslandMode, SpectrumStyle, StageBackdrop } from "./types/media";
 
 const SPECTRUM_ORDER: SpectrumStyle[] = ["caps", "matrix", "needles"];
 const LIQUID_STORAGE_KEY = "cymic_liquid_effect_v2";
+const BUILTIN_PLAYER_STORAGE_KEY = "cymic_builtin_player_v1";
 
 function loadLiquidEnabled(): boolean {
   try {
@@ -21,6 +22,16 @@ function loadLiquidEnabled(): boolean {
     // ignore
   }
   return false;
+}
+
+function loadBuiltinPlayerEnabled(): boolean {
+  try {
+    const v = window.localStorage.getItem(BUILTIN_PLAYER_STORAGE_KEY);
+    if (v === "0" || v === "false") return false;
+  } catch {
+    // ignore
+  }
+  return true;
 }
 
 const CLOSED_TRAY_MENU: TrayMenuState = {
@@ -37,7 +48,10 @@ const INITIAL_UPDATE_STATE: AppUpdateState = {
 };
 
 export function App() {
-  const bridge = useMediaBridge();
+  const [builtinPlayerEnabled, setBuiltinPlayerEnabled] = useState<boolean>(
+    loadBuiltinPlayerEnabled
+  );
+  const bridge = useMediaBridge({ builtinPlayerEnabled });
   const [backdrop, setBackdrop] = useState<StageBackdrop>("dark-desktop");
   const [forcedMode, setForcedMode] = useState<IslandMode | null>(null);
   const [spectrumStyle, setSpectrumStyle] = useState<SpectrumStyle>("caps");
@@ -265,6 +279,18 @@ export function App() {
       const next = !cur;
       try {
         window.localStorage.setItem(LIQUID_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleTrayToggleBuiltinPlayer = useCallback(() => {
+    setBuiltinPlayerEnabled((cur) => {
+      const next = !cur;
+      try {
+        window.localStorage.setItem(BUILTIN_PLAYER_STORAGE_KEY, next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -516,11 +542,13 @@ export function App() {
           palette={bridge.media.palette}
           isPlaying={bridge.media.isPlaying}
           liquidEnabled={liquidEnabled}
+          builtinPlayerEnabled={builtinPlayerEnabled}
           byokConnected={bridge.byokStatus.connected}
           onClose={closeTrayMenu}
           onToggleIsland={handleTrayToggleIsland}
           onResetPosition={handleTrayResetPos}
           onToggleSpotifyOnly={handleTrayToggleSpotifyOnly}
+          onToggleBuiltinPlayer={handleTrayToggleBuiltinPlayer}
           onToggleLiquid={handleTrayToggleLiquid}
           onSelectLocale={handleTraySelectLocale}
           onConnectSpotify={handleTrayConnectSpotify}
@@ -565,11 +593,13 @@ export function App() {
           palette={bridge.media.palette}
           isPlaying={bridge.media.isPlaying}
           liquidEnabled={true}
+          builtinPlayerEnabled={true}
           byokConnected={true}
           onClose={() => {}}
           onToggleIsland={() => {}}
           onResetPosition={() => {}}
           onToggleSpotifyOnly={() => {}}
+          onToggleBuiltinPlayer={() => {}}
           onToggleLiquid={() => {}}
           onSelectLocale={() => {}}
           onConnectSpotify={() => {}}

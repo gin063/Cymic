@@ -178,6 +178,7 @@ pub fn spawn_audio_spectrum_worker(
     app: AppHandle,
     island_visible: Arc<AtomicBool>,
     media_playing: Arc<AtomicBool>,
+    builtin_playing: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let host = cpal::default_host();
@@ -238,7 +239,9 @@ pub fn spawn_audio_spectrum_worker(
                 }
 
                 // Track how long audio has been actively playing for silent-stall detection
-                if media_playing.load(Ordering::Relaxed) {
+                if media_playing.load(Ordering::Relaxed)
+                    || builtin_playing.load(Ordering::Relaxed)
+                {
                     playing_since_ms.get_or_insert(now_ms);
                 } else {
                     playing_since_ms = None;
@@ -276,8 +279,16 @@ pub fn spawn_audio_spectrum_worker(
                 }
 
                 let mut input_peak = 0.0f32;
+                let last_cb = last_callback_ms.load(Ordering::Relaxed);
+                let audio_stalled = last_cb == 0 || now_ms.saturating_sub(last_cb) > 120;
                 {
-                    let Ok(samples) = ring.lock() else { continue };
+                    let Ok(mut samples) = ring.lock() else { continue };
+                    // Windows WASAPI loopback stops firing callbacks during total silence (e.g. when
+                    // Spotify Desktop closes). Clear stale samples after 120ms so smoothed bars decay
+                    // smoothly to 0 instead of freezing on the final frame forever!
+                    if audio_stalled {
+                        samples.fill(0.0);
+                    }
                     for &s in samples.iter() {
                         let a = s.abs();
                         if a > input_peak {

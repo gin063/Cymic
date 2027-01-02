@@ -10,6 +10,8 @@ interface FluidAmbientCanvasProps {
   spectrumRef: MutableRefObject<SpectrumFrame>;
   intensity: number; // 0..1
   isPlaying: boolean;
+  /** Explicit surface mode decoupled from play/pause intensity so Cards NEVER leak Pill lighting when paused or buffering */
+  surfaceMode?: "pill" | "card";
   waterEnabled?: boolean;
   dropQueueRef?: MutableRefObject<WaterDropImpulse[]>;
   dropSignal?: number;
@@ -41,6 +43,54 @@ function hexToVec3(hex: string): [number, number, number] {
   ];
 }
 
+function smoothstepJs(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Calibrate target palette colors BEFORE RGB interpolation (NOT on RGB midpoints inside the shader!):
+ * - Two vivid opposite-hue covers (e.g. Red -> Cyan) pass through a low-chroma RGB midpoint; running
+ *   chroma gating in the shader caused that midpoint to dip to pure black on every track switch!
+ * - Pre-calibrating targets here guarantees direct, seamless color-to-color glides with ZERO black dip,
+ *   while low-chroma B&W palettes (#eef1f6 / #9ca4b3 / #4a5160) still stay pure jet-black obsidian!
+ */
+function hexToJewelTarget(palette: [string, string, string]): {
+  c1: [number, number, number];
+  c2: [number, number, number];
+  c3: [number, number, number];
+  isMono: number;
+} {
+  const raw1 = hexToVec3(palette[0]);
+  const raw2 = hexToVec3(palette[1]);
+  const raw3 = hexToVec3(palette[2]);
+
+  const chromaOf = (c: [number, number, number]) =>
+    Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
+
+  const prep = (c: [number, number, number]): [number, number, number] => {
+    const ch = chromaOf(c);
+    const factor = smoothstepJs(0.095, 0.22, ch);
+    const luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+    const jr = Math.max(0, Math.min(1, luma + (c[0] - luma) * 1.04));
+    const jg = Math.max(0, Math.min(1, luma + (c[1] - luma) * 1.04));
+    const jb = Math.max(0, Math.min(1, luma + (c[2] - luma) * 1.04));
+    return [
+      0.045 + (jr - 0.045) * factor,
+      0.048 + (jg - 0.048) * factor,
+      0.056 + (jb - 0.056) * factor,
+    ];
+  };
+
+  const maxCh = Math.max(chromaOf(raw1), chromaOf(raw2));
+  return {
+    c1: prep(raw1),
+    c2: prep(raw2),
+    c3: prep(raw3),
+    isMono: 1 - smoothstepJs(0.095, 0.2, maxCh),
+  };
+}
+
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;
 out vec2 v_uv;
@@ -65,19 +115,16 @@ out vec4 outColor;
 uniform float u_time;
 uniform float u_energy;
 uniform float u_intensity;
+uniform float u_cardMode;
+uniform float u_isMono;
 uniform vec3 u_c1;
 uniform vec3 u_c2;
 uniform vec3 u_c3;
 uniform int u_waterActive;
 uniform float u_aspect;
 uniform vec2 u_physSize;
+uniform vec2 u_cssSize;
 uniform sampler2D u_waterTex;
-
-vec3 calmColor(vec3 c) {
-  float luma = dot(c, vec3(0.299, 0.587, 0.114));
-  vec3 soft = mix(vec3(luma), c, 0.78);
-  return clamp(soft * 0.88, 0.0, 0.78);
-}
 
 // Interleaved Gradient Noise (IGN) triangular dithering eliminates 8-bit dark color banding completely
 float ign(vec2 px) {
@@ -88,40 +135,78 @@ float triDither(vec2 px) {
   return (ign(px) + ign(px + vec2(5.588238, 1.371249))) - 1.0;
 }
 
-vec3 evalObsidianBase(vec2 uv, vec3 c1, vec3 c2, vec3 c3, float t) {
-  vec2 p = uv * 2.0 - 1.0;
+// Hybrid Obsidian Surface Shader:
+// - Compact / Mini Pills (u_intensity <= 0.45): restores v1.0.13's sculpted 3D cylindrical glass
+//   depth (overhead topSheen specular bevel, localized cover spill, subtle silk bounce, colored
+//   bottomRim over a deep jet-black obsidian core) so pills look tactile rather than flat solid bars!
+// - Expanded Big / Small Cards (u_intensity >= 0.62): physical-CSS-pixel-anchored Tier A (Restrained
+//   Jewel) spatially uniform obsidian (uv * u_cssSize) so drawer open/close never moves any light
+//   source and the bottom playback deck never washes grey. Smoothly cross-blends during Pill <-> Card morphs!
+vec3 evalObsidianBase(vec2 uv, vec3 c1, vec3 c2, vec3 c3, float t, float isMono) {
+  float cardMode = clamp(u_cardMode, 0.0, 1.0);
 
-  float waveA = sin(p.x * 1.65 + t) * 0.14 + cos(p.x * 0.85 - t * 0.7) * 0.08;
-  float waveB = cos(p.x * 1.35 - t * 0.9) * 0.12;
+  // 1. Sculpted 3D Glass Capsule shading (Compact Pill / Vertical Mini Pill / Idle)
+  vec3 pillCol = vec3(0.0);
+  if (cardMode < 0.999) {
+    vec2 p = uv * 2.0 - 1.0;
+    float waveA = sin(p.x * 1.65 + t) * 0.14 + cos(p.x * 0.85 - t * 0.7) * 0.08;
+    float waveB = cos(p.x * 1.35 - t * 0.9) * 0.12;
+    float silkBandA = exp(-pow((p.y + 0.58 + waveA) * 2.35, 2.0));
+    float silkBandB = exp(-pow((p.y + 0.72 + waveB) * 3.1, 2.0));
 
-  float silkBandA = exp(-pow((p.y + 0.58 + waveA) * 2.35, 2.0));
-  float silkBandB = exp(-pow((p.y + 0.72 + waveB) * 3.1, 2.0));
+    vec2 coverAnchor = vec2(-0.56 + 0.06 * sin(t * 0.7), 0.36 + 0.05 * cos(t * 0.6));
+    float coverSpill = exp(-dot(p - coverAnchor, p - coverAnchor) * 1.65);
 
-  vec2 coverAnchor = vec2(-0.56 + 0.06 * sin(t * 0.7), 0.36 + 0.05 * cos(t * 0.6));
-  float coverSpill = exp(-dot(p - coverAnchor, p - coverAnchor) * 1.65);
+    vec3 pillObsidian = vec3(0.024, 0.026, 0.034);
+    float pillBreath = 0.84 + 0.28 * u_energy;
+    vec3 ambient =
+      c1 * coverSpill * 0.64 +
+      mix(c1, c2, uv.x) * silkBandA * 0.36 +
+      mix(c2, c3, 1.0 - uv.x) * silkBandB * 0.24;
+    float bottomRim = exp(-pow(uv.y * 9.5, 2.0)) * 0.21;
+    vec3 rimTint = mix(c1, c2, uv.x) * bottomRim;
+    float topSheen = exp(-pow((1.0 - uv.y) * 8.2, 2.0)) * 0.095;
+    float monoAtten = mix(1.0, 0.62, isMono);
 
-  vec3 obsidian = vec3(0.028, 0.029, 0.038);
+    pillCol = pillObsidian + (ambient + rimTint) * u_intensity * pillBreath * monoAtten + vec3(topSheen);
+  }
 
-  float breath = 0.82 + 0.26 * u_energy;
-  vec3 ambient =
-    c1 * coverSpill * 0.44 +
-    mix(c1, c2, uv.x) * silkBandA * 0.26 +
-    mix(c2, c3, 1.0 - uv.x) * silkBandB * 0.18;
+  // 2. Spatially uniform, drawer-invariant Tier A (Restrained Jewel) obsidian for Big / Small Cards
+  vec3 cardCol = vec3(0.0);
+  if (cardMode > 0.001) {
+    vec2 cssPx = uv * max(u_cssSize, vec2(1.0));
+    vec2 w = cssPx / 560.0;
 
-  float bottomRim = exp(-pow(uv.y * 10.5, 2.0)) * 0.12;
-  vec3 rimTint = mix(c1, c2, uv.x) * bottomRim;
-  float topSheen = exp(-pow((1.0 - uv.y) * 9.0, 2.0)) * 0.055;
+    float diagMix = 0.5 + 0.5 * sin(w.x * 1.15 - w.y * 0.85 + t * 0.45);
+    float crossMix = 0.5 + 0.5 * cos(w.x * 0.72 + w.y * 1.05 - t * 0.35);
 
-  return obsidian + (ambient + rimTint) * u_intensity * breath + vec3(topSheen);
+    vec3 obsidian = vec3(0.024, 0.025, 0.031);
+    vec3 tint = mix(mix(c1, c2, diagMix * 0.62), c3, crossMix * 0.22);
+
+    float breath = 0.93 + 0.11 * u_energy;
+    float intensityNorm = clamp(u_intensity / 0.72, 0.0, 1.0);
+    float effWeight = mix(0.30, 0.15, isMono) * intensityNorm * breath;
+    cardCol = obsidian + tint * effWeight;
+
+    // Hard perceptual-luminance ceiling (0.115): protects white & secondary grey text readability
+    // on bright yellow / lime / cyan covers while letting red / blue / violet shine at deep jewel richness
+    float outLuma = dot(cardCol, vec3(0.2126, 0.7152, 0.0722));
+    if (outLuma > 0.115) {
+      cardCol *= (0.115 / outLuma);
+    }
+  }
+
+  return mix(pillCol, cardCol, cardMode);
 }
 
 void main() {
   vec2 uv = v_uv;
   float t = u_time * 0.24;
 
-  vec3 c1 = calmColor(u_c1);
-  vec3 c2 = calmColor(u_c2);
-  vec3 c3 = calmColor(u_c3);
+  float isMono = clamp(u_isMono, 0.0, 1.0);
+  vec3 c1 = u_c1;
+  vec3 c2 = u_c2;
+  vec3 c3 = u_c3;
 
   vec3 col;
 
@@ -138,9 +223,9 @@ void main() {
     vec2 refractShift = vec2(slope.x / max(0.35, u_aspect), slope.y) * 0.88;
     vec2 refUv = clamp(uv + refractShift, 0.002, 0.998);
     // Subtle crystalline chromatic dispersion along strong refraction crests
-    float rCh = evalObsidianBase(clamp(uv + refractShift * 1.12, 0.002, 0.998), c1, c2, c3, t).r;
-    vec3 baseCol = evalObsidianBase(refUv, c1, c2, c3, t);
-    float bCh = evalObsidianBase(clamp(uv + refractShift * 0.88, 0.002, 0.998), c1, c2, c3, t).b;
+    float rCh = evalObsidianBase(clamp(uv + refractShift * 1.12, 0.002, 0.998), c1, c2, c3, t, isMono).r;
+    vec3 baseCol = evalObsidianBase(refUv, c1, c2, c3, t, isMono);
+    float bCh = evalObsidianBase(clamp(uv + refractShift * 0.88, 0.002, 0.998), c1, c2, c3, t, isMono).b;
     col = mix(baseCol, vec3(rCh, baseCol.g, bCh), waveMask * 0.85);
 
     // Magnified clear-water normal (15-35 deg liquid tilt on real wave crests, zero tint on flat water)
@@ -166,7 +251,7 @@ void main() {
     vec3 tintRim = mix(vec3(0.88, 0.94, 1.0), clamp(c1 * 1.35 + vec3(0.28), 0.0, 1.0), 0.42);
     col += vec3(0.95, 0.98, 1.0) * (spec1 * 0.86 + fresnelRim * 0.46) + tintRim * (spec2 * 0.52);
   } else {
-    col = evalObsidianBase(uv, c1, c2, c3, t);
+    col = evalObsidianBase(uv, c1, c2, c3, t, isMono);
   }
 
   // Monochrome sub-LSB TPDF dithering aligned to physical screen pixels:
@@ -184,30 +269,37 @@ export function FluidAmbientCanvas({
   spectrumRef,
   intensity,
   isPlaying,
+  surfaceMode,
   waterEnabled = false,
   dropQueueRef,
   dropSignal = 0,
 }: FluidAmbientCanvasProps) {
+  const resolvedCardMode = surfaceMode ? (surfaceMode === "card" ? 1 : 0) : intensity >= 0.55 ? 1 : 0;
+  const jewelTarget = hexToJewelTarget(palette);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wakeRef = useRef<(() => void) | null>(null);
   const clearWaterRef = useRef<(() => void) | null>(null);
   const targetRef = useRef({
-    c1: hexToVec3(palette[0]),
-    c2: hexToVec3(palette[1]),
-    c3: hexToVec3(palette[2]),
+    c1: jewelTarget.c1,
+    c2: jewelTarget.c2,
+    c3: jewelTarget.c3,
+    isMono: jewelTarget.isMono,
     spectrumRef,
     intensity,
+    cardMode: resolvedCardMode,
     isPlaying,
     waterEnabled,
     dropQueueRef,
   });
 
   targetRef.current = {
-    c1: hexToVec3(palette[0]),
-    c2: hexToVec3(palette[1]),
-    c3: hexToVec3(palette[2]),
+    c1: jewelTarget.c1,
+    c2: jewelTarget.c2,
+    c3: jewelTarget.c3,
+    isMono: jewelTarget.isMono,
     spectrumRef,
     intensity,
+    cardMode: resolvedCardMode,
     isPlaying,
     waterEnabled,
     dropQueueRef,
@@ -215,7 +307,7 @@ export function FluidAmbientCanvas({
 
   useEffect(() => {
     wakeRef.current?.();
-  }, [palette[0], palette[1], palette[2], intensity, isPlaying, waterEnabled, dropSignal]);
+  }, [palette[0], palette[1], palette[2], intensity, resolvedCardMode, isPlaying, waterEnabled, dropSignal]);
 
   useEffect(() => {
     if (!waterEnabled) {
@@ -266,12 +358,15 @@ export function FluidAmbientCanvas({
     const uTime = gl.getUniformLocation(program, "u_time");
     const uEnergy = gl.getUniformLocation(program, "u_energy");
     const uIntensity = gl.getUniformLocation(program, "u_intensity");
+    const uCardMode = gl.getUniformLocation(program, "u_cardMode");
+    const uIsMono = gl.getUniformLocation(program, "u_isMono");
     const uC1 = gl.getUniformLocation(program, "u_c1");
     const uC2 = gl.getUniformLocation(program, "u_c2");
     const uC3 = gl.getUniformLocation(program, "u_c3");
     const uWaterActive = gl.getUniformLocation(program, "u_waterActive");
     const uAspect = gl.getUniformLocation(program, "u_aspect");
     const uPhysSize = gl.getUniformLocation(program, "u_physSize");
+    const uCssSize = gl.getUniformLocation(program, "u_cssSize");
     const uWaterTex = gl.getUniformLocation(program, "u_waterTex");
 
     const buf = gl.createBuffer();
@@ -311,9 +406,11 @@ export function FluidAmbientCanvas({
     const curC1 = [...targetRef.current.c1];
     const curC2 = [...targetRef.current.c2];
     const curC3 = [...targetRef.current.c3];
+    let curIsMono = targetRef.current.isMono;
     let curEnergy = 0;
     let playMix = targetRef.current.isPlaying ? 1 : 0;
     let curIntensity = targetRef.current.intensity * (0.44 + 0.56 * playMix);
+    let curCardMode = targetRef.current.cardMode;
     let simTime = AMBIENT_PHASE_LUT.reduce((acc, v) => acc + (v - 1), 0) * 0.01;
     let lastTs = performance.now();
     let lastDrawMs = 0;
@@ -357,7 +454,7 @@ export function FluidAmbientCanvas({
         t.dropQueueRef.current.length = 0;
       }
 
-      const colorLerp = 1 - Math.exp(-dt * 2.2);
+      const colorLerp = 1 - Math.exp(-dt * 4.5);
       let colorDiff = 0;
       for (let i = 0; i < 3; i++) {
         curC1[i] += (t.c1[i] - curC1[i]) * colorLerp;
@@ -368,6 +465,8 @@ export function FluidAmbientCanvas({
           Math.abs(t.c2[i] - curC2[i]) +
           Math.abs(t.c3[i] - curC3[i]);
       }
+      curIsMono += (t.isMono - curIsMono) * colorLerp;
+      colorDiff += Math.abs(t.isMono - curIsMono);
 
       const targetMix = t.isPlaying ? 1 : 0;
       const mixRate = targetMix > playMix ? 1.15 : 0.92;
@@ -380,6 +479,14 @@ export function FluidAmbientCanvas({
 
       const targetInt = t.intensity * (0.44 + 0.56 * smoothPlay);
       curIntensity += (targetInt - curIntensity) * (1 - Math.exp(-dt * 2.4));
+      // Unhurried, silky linear ambient-light fade: Pill -> Card slowly dims out linearly to exact 0
+      // over 1.45s so the glow gently breathes away after expanding; Card -> Pill softly reignites
+      // linearly over 1.25s; strictly independent of play/pause!
+      if (curCardMode < t.cardMode) {
+        curCardMode = Math.min(t.cardMode, curCardMode + dt / 1.45);
+      } else if (curCardMode > t.cardMode) {
+        curCardMode = Math.max(t.cardMode, curCardMode - dt / 1.25);
+      }
 
       simTime +=
         dt * (t.isPlaying ? 0.18 + smoothPlay * (0.72 + curEnergy * 0.45) : 0.12 * smoothPlay);
@@ -394,12 +501,15 @@ export function FluidAmbientCanvas({
       gl.uniform1f(uTime, simTime);
       gl.uniform1f(uEnergy, curEnergy);
       gl.uniform1f(uIntensity, curIntensity);
+      gl.uniform1f(uCardMode, curCardMode);
+      gl.uniform1f(uIsMono, curIsMono);
       gl.uniform3f(uC1, curC1[0], curC1[1], curC1[2]);
       gl.uniform3f(uC2, curC2[0], curC2[1], curC2[2]);
       gl.uniform3f(uC3, curC3[0], curC3[1], curC3[2]);
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       gl.uniform1f(uAspect, aspect);
       gl.uniform2f(uPhysSize, Math.max(1, viewW * dpr), Math.max(1, viewH * dpr));
+      gl.uniform2f(uCssSize, Math.max(1, viewW), Math.max(1, viewH));
       gl.uniform1i(uWaterActive, water && t.waterEnabled && waterBusy ? 1 : 0);
 
       if (water) {
@@ -416,7 +526,8 @@ export function FluidAmbientCanvas({
         playMix < 0.004 &&
         curEnergy < 0.003 &&
         colorDiff < 0.006 &&
-        Math.abs(curIntensity - targetInt) < 0.003
+        Math.abs(curIntensity - targetInt) < 0.003 &&
+        Math.abs(curCardMode - t.cardMode) < 0.002
       ) {
         running = false;
         rafId = 0;
